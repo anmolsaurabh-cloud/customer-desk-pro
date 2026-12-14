@@ -1,0 +1,702 @@
+"""High-Graphics Studio QSS Theme, Circular Avatar Renderer, Animated Buttons & Custom Calendar."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from PySide6.QtCore import QDate, QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QConicalGradient,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTextCharFormat,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCalendarWidget,
+    QGraphicsDropShadowEffect,
+    QGraphicsOpacityEffect,
+    QPushButton,
+    QWidget,
+)
+
+STUDIO_QSS = """
+QMainWindow, QDialog {
+    background-color: #070B14;
+    color: #F1F5F9;
+    font-family: "Noto Sans", "Inter", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+
+QWidget {
+    color: #F1F5F9;
+    font-family: "Noto Sans", "Inter", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+
+QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {
+    background-color: #111A2E;
+    color: #F8FAFC;
+    border: 1px solid #263552;
+    border-radius: 9px;
+    padding: 7px 12px;
+    selection-background-color: #6366F1;
+}
+
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {
+    border: 1.5px solid #38BDF8;
+    background-color: #152038;
+}
+
+QPushButton {
+    background-color: #16213A;
+    color: #E2E8F0;
+    border: 1px solid #2A3A5C;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+
+QPushButton:hover {
+    background-color: #1F2E4F;
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
+QPushButton:pressed {
+    background-color: #0E1629;
+}
+
+QPushButton[accent="primary"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4F46E5, stop:1 #6366F1);
+    border: 1px solid #818CF8;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="primary"]:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366F1, stop:1 #818CF8);
+}
+
+QPushButton[accent="cyan"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0284C7, stop:1 #0EA5E9);
+    border: 1px solid #38BDF8;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="cyan"]:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0EA5E9, stop:1 #38BDF8);
+}
+
+QPushButton[accent="emerald"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #059669, stop:1 #10B981);
+    border: 1px solid #34D399;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="emerald"]:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #10B981, stop:1 #34D399);
+}
+
+QPushButton[accent="danger"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #9F1239, stop:1 #E11D48);
+    border: 1px solid #FB7185;
+    color: #FFFFFF;
+}
+QPushButton[accent="danger"]:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #BE123C, stop:1 #F43F5E);
+}
+
+QGroupBox {
+    background-color: #0E1628;
+    border: 1px solid #1E2D4A;
+    border-radius: 12px;
+    margin-top: 14px;
+    padding: 14px 12px 12px 12px;
+    font-weight: 700;
+    color: #CBD5E1;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 14px;
+    padding: 0 8px;
+    color: #38BDF8;
+}
+
+QTabWidget::pane {
+    border: 1px solid #1E2D4A;
+    border-radius: 10px;
+    background-color: #0E1628;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: #131E36;
+    color: #94A3B8;
+    border: 1px solid #1E2D4A;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 12px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+
+QTabBar::tab:selected {
+    background-color: #0E1628;
+    color: #38BDF8;
+    border-color: #38BDF8;
+}
+
+QTabBar::tab:hover {
+    color: #F8FAFC;
+    background-color: #1A2947;
+}
+
+QTableWidget, QListWidget {
+    background-color: #0B1220;
+    alternate-background-color: #101A2F;
+    border: 1px solid #1F2E4A;
+    border-radius: 10px;
+    gridline-color: #19253D;
+    color: #E2E8F0;
+}
+
+QHeaderView::section {
+    background-color: #131E36;
+    color: #93C5FD;
+    border: none;
+    border-bottom: 1px solid #263859;
+    padding: 7px 9px;
+    font-weight: 700;
+}
+QTableCornerButton::section {
+    background-color: #131E36;
+    border: none;
+}
+
+QListWidget::item {
+    padding: 8px 10px;
+    border-bottom: 1px solid #162238;
+    border-radius: 7px;
+}
+QListWidget::item:selected {
+    background-color: #1E3A8A;
+    color: #FFFFFF;
+}
+QListWidget::item:hover {
+    background-color: #182644;
+}
+
+QCalendarWidget QWidget#qt_calendar_navigationbar {
+    background-color: #111B30;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+    padding: 4px;
+}
+QCalendarWidget QToolButton {
+    color: #38BDF8;
+    background-color: #172542;
+    border: 1px solid #293C64;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-weight: 700;
+}
+QCalendarWidget QToolButton:hover {
+    background-color: #21345C;
+    border-color: #38BDF8;
+}
+QCalendarWidget QMenu {
+    background-color: #111B30;
+    color: #F1F5F9;
+    border: 1px solid #334155;
+}
+QCalendarWidget QSpinBox {
+    background-color: #172542;
+    color: #F8FAFC;
+    border-radius: 6px;
+}
+QCalendarWidget QAbstractItemView:enabled {
+    background-color: #0B1220;
+    color: #E2E8F0;
+    selection-background-color: transparent;
+    selection-color: #FFFFFF;
+}
+QCalendarWidget QTableView {
+    background-color: #0B1220;
+    alternate-background-color: #111B30;
+    color: #93C5FD;
+}
+
+QScrollBar:vertical {
+    background: #090E1A;
+    width: 9px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical {
+    background: #2C3E66;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #38BDF8;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+
+QScrollBar:horizontal {
+    background: #090E1A;
+    height: 9px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: #2C3E66;
+    border-radius: 4px;
+    min-width: 24px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #38BDF8;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+"""
+
+LIGHT_STUDIO_QSS = """
+QMainWindow, QDialog {
+    background-color: #F1F5F9;
+    color: #0F172A;
+    font-family: "Noto Sans", "Inter", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QWidget {
+    color: #0F172A;
+    font-family: "Noto Sans", "Inter", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 9px;
+    padding: 7px 12px;
+    selection-background-color: #4F46E5;
+}
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {
+    border: 1.5px solid #0284C7;
+}
+QPushButton {
+    background-color: #FFFFFF;
+    color: #1E293B;
+    border: 1px solid #CBD5E1;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #E2E8F0;
+    border-color: #0284C7;
+}
+QPushButton[accent="primary"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4F46E5, stop:1 #6366F1);
+    border: 1px solid #4338CA;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="cyan"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0284C7, stop:1 #0EA5E9);
+    border: 1px solid #0369A1;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="emerald"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #059669, stop:1 #10B981);
+    border: 1px solid #047857;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton[accent="danger"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #BE123C, stop:1 #E11D48);
+    border: 1px solid #9F1239;
+    color: #FFFFFF;
+}
+QGroupBox {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 12px;
+    margin-top: 14px;
+    padding: 14px 12px 12px 12px;
+    font-weight: 700;
+    color: #1E293B;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 14px;
+    padding: 0 8px;
+    color: #0284C7;
+}
+QTabWidget::pane {
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+    background-color: #FFFFFF;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #E2E8F0;
+    color: #475569;
+    border: 1px solid #CBD5E1;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 12px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #FFFFFF;
+    color: #0284C7;
+    border-color: #0284C7;
+}
+QTableWidget, QListWidget {
+    background-color: #FFFFFF;
+    alternate-background-color: #F8FAFC;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+    gridline-color: #E2E8F0;
+    color: #0F172A;
+}
+QHeaderView::section {
+    background-color: #E2E8F0;
+    color: #0F172A;
+    border: none;
+    border-bottom: 1px solid #CBD5E1;
+    padding: 7px 9px;
+    font-weight: 700;
+}
+QTableCornerButton::section {
+    background-color: #E2E8F0;
+    border: none;
+}
+QListWidget::item {
+    padding: 8px 10px;
+    border-bottom: 1px solid #E2E8F0;
+    border-radius: 7px;
+}
+QListWidget::item:selected {
+    background-color: #DBEAFE;
+    color: #1E3A8A;
+}
+"""
+
+
+def apply_app_theme(mode: str = "dark") -> str:
+    app = QApplication.instance()
+    chosen = "light" if str(mode).lower() == "light" else "dark"
+    if app is not None:
+        app.setStyleSheet(LIGHT_STUDIO_QSS if chosen == "light" else STUDIO_QSS)
+    return chosen
+
+
+def make_circular_avatar_pixmap(
+    name: str,
+    photo_path: str = "",
+    size: int = 112,
+    ring_width: int = 4,
+) -> QPixmap:
+    """Render a crisp circular profile photo with a glowing multi-stop gradient ring."""
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+    # Outer glowing gradient ring
+    grad = QConicalGradient(size / 2.0, size / 2.0, 45.0)
+    grad.setColorAt(0.0, QColor("#38BDF8"))
+    grad.setColorAt(0.35, QColor("#818CF8"))
+    grad.setColorAt(0.7, QColor("#22D3EE"))
+    grad.setColorAt(1.0, QColor("#38BDF8"))
+
+    outer_rect = QRectF(ring_width / 2.0, ring_width / 2.0, size - ring_width, size - ring_width)
+    painter.setPen(QPen(QBrush(grad), float(ring_width)))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(outer_rect)
+
+    # Inner dark gap + circular photo clip
+    inset = ring_width + 3
+    inner_size = size - 2 * inset
+    inner_rect = QRectF(inset, inset, inner_size, inner_size)
+
+    clip = QPainterPath()
+    clip.addEllipse(inner_rect)
+    painter.setClipPath(clip)
+
+    loaded = False
+    if photo_path and os.path.isfile(photo_path):
+        src = QPixmap(photo_path)
+        if not src.isNull():
+            scaled = src.scaled(
+                inner_size,
+                inner_size,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            ox = (scaled.width() - inner_size) // 2
+            oy = (scaled.height() - inner_size) // 2
+            painter.drawPixmap(inset, inset, scaled, ox, oy, inner_size, inner_size)
+            loaded = True
+
+    if not loaded:
+        bg_grad = QLinearGradient(0, 0, size, size)
+        bg_grad.setColorAt(0.0, QColor("#1E3A8A"))
+        bg_grad.setColorAt(0.55, QColor("#312E81"))
+        bg_grad.setColorAt(1.0, QColor("#0E7490"))
+        painter.fillRect(inner_rect, QBrush(bg_grad))
+        parts = [p[0].upper() for p in name.split() if p]
+        initials = "".join(parts[:2]) or "CU"
+        painter.setPen(QColor("#F0F9FF"))
+        f = QFont()
+        f.setPointSize(max(13, inner_size // 3))
+        f.setBold(True)
+        painter.setFont(f)
+        painter.drawText(inner_rect, Qt.AlignmentFlag.AlignCenter, initials)
+
+    painter.end()
+    return out
+
+
+def make_avatar_pixmap(name: str, photo_path: str = "", size: int = 86) -> QPixmap:
+    """Backward-compatible helper returning circular high-graphics avatar."""
+    return make_circular_avatar_pixmap(name, photo_path, size=size, ring_width=3)
+
+
+def apply_glow_shadow(widget: QWidget, color: str = "#38BDF8", blur: int = 22, alpha: int = 90) -> QGraphicsDropShadowEffect:
+    eff = QGraphicsDropShadowEffect(widget)
+    c = QColor(color)
+    c.setAlpha(alpha)
+    eff.setColor(c)
+    eff.setBlurRadius(float(blur))
+    eff.setOffset(0.0, 2.0)
+    widget.setGraphicsEffect(eff)
+    return eff
+
+
+def animate_window_entrance(window: QWidget, duration: int = 190) -> QPropertyAnimation:
+    """Smooth window-level opacity fade-in (never conflicts with child drop-shadow effects)."""
+    window.setWindowOpacity(0.0)
+    anim = QPropertyAnimation(window, b"windowOpacity", window)
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+    return anim
+
+
+def fade_in_widget(widget: QWidget, duration: int = 210) -> QPropertyAnimation:
+    """Smooth opacity fade-in animation (safely clears effect at end so child shadows work)."""
+    eff = QGraphicsOpacityEffect(widget)
+    eff.setOpacity(0.0)
+    widget.setGraphicsEffect(eff)
+    anim = QPropertyAnimation(eff, b"opacity", widget)
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _cleanup() -> None:
+        if widget.graphicsEffect() is eff:
+            widget.setGraphicsEffect(None)
+
+    anim.finished.connect(_cleanup)
+    anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+    return anim
+
+
+class AnimatedButton(QPushButton):
+    """QPushButton with smooth hover glow and click-pulse feedback animation."""
+
+    def __init__(self, text: str = "", glow_color: str = "#38BDF8", parent=None) -> None:
+        super().__init__(text, parent)
+        self._glow_color = glow_color
+        self._shadow = QGraphicsDropShadowEffect(self)
+        c = QColor(glow_color)
+        c.setAlpha(0)
+        self._shadow.setColor(c)
+        self._shadow.setBlurRadius(6.0)
+        self._shadow.setOffset(0.0, 1.0)
+        self.setGraphicsEffect(self._shadow)
+
+        self._anim = QPropertyAnimation(self._shadow, b"blurRadius", self)
+        self._anim.setDuration(170)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _animate_glow(self, target_blur: float, alpha: int) -> None:
+        c = QColor(self._glow_color)
+        c.setAlpha(alpha)
+        self._shadow.setColor(c)
+        self._anim.stop()
+        self._anim.setStartValue(self._shadow.blurRadius())
+        self._anim.setEndValue(target_blur)
+        self._anim.start()
+
+    def enterEvent(self, event) -> None:
+        self._animate_glow(22.0, 130)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._animate_glow(6.0, 0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        self._animate_glow(30.0, 210)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._animate_glow(20.0 if self.underMouse() else 6.0, 120 if self.underMouse() else 0)
+        super().mouseReleaseEvent(event)
+
+
+class NavSectionButton(AnimatedButton):
+    """Profile section selector button with active state indicator & animated feedback."""
+
+    def __init__(self, title: str, accent_hex: str = "#38BDF8", parent=None) -> None:
+        super().__init__(title, glow_color=accent_hex, parent=parent)
+        self._accent = accent_hex
+        self._active = False
+        self.setMinimumHeight(46)
+        self._apply_style()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self._apply_style()
+        if active:
+            self._animate_glow(26.0, 175)
+        else:
+            self._animate_glow(6.0, 0)
+
+    def leaveEvent(self, event) -> None:
+        if self._active:
+            self._animate_glow(22.0, 145)
+        else:
+            self._animate_glow(6.0, 0)
+        QPushButton.leaveEvent(self, event)
+
+    def _apply_style(self) -> None:
+        if self._active:
+            self.setStyleSheet(
+                f"QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #172554, stop:1 #1E293B); "
+                f"color: #FFFFFF; border: 2px solid {self._accent}; border-radius: 11px; "
+                f"padding: 8px 16px; font-weight: 700; font-size: 13px; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QPushButton {{ background-color: #111A2E; color: #CBD5E1; "
+                f"border: 1px solid #263552; border-radius: 11px; "
+                f"padding: 8px 16px; font-weight: 600; font-size: 13px; }}"
+                f"QPushButton:hover {{ border-color: {self._accent}; color: #FFFFFF; background-color: #182644; }}"
+            )
+
+
+class StudioCalendarWidget(QCalendarWidget):
+    """Custom-painted high-graphics calendar showing per-date pending task badges & payment dots."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._events_map: dict[str, dict[str, int]] = {}
+        self.setGridVisible(False)
+        self.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        hdr_fmt = QTextCharFormat()
+        hdr_fmt.setBackground(QColor("#111B30"))
+        hdr_fmt.setForeground(QColor("#93C5FD"))
+        hdr_fmt.setFontWeight(QFont.Weight.Bold)
+        self.setHeaderTextFormat(hdr_fmt)
+        wk_fmt = QTextCharFormat()
+        wk_fmt.setBackground(QColor("#111B30"))
+        wk_fmt.setForeground(QColor("#FB7185"))
+        wk_fmt.setFontWeight(QFont.Weight.Bold)
+        self.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, wk_fmt)
+        self.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, wk_fmt)
+
+    def set_events_map(self, ev_map: dict[str, dict[str, int]]) -> None:
+        self._events_map = ev_map
+        self.updateCells()
+
+    def paintCell(self, painter: QPainter, rect: QRect, date: QDate) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        dstr = date.toString("yyyy-MM-dd")
+        counts: dict[str, Any] = self._events_map.get(dstr, {})
+        due_cnt = int(counts.get("due_tasks", 0))
+        done_cnt = int(counts.get("done_tasks", 0))
+        pay_cnt = int(counts.get("payments", 0))
+
+        is_selected = date == self.selectedDate()
+        is_today = date == QDate.currentDate()
+        is_curr_month = date.month() == self.monthShown()
+
+        cell = rect.adjusted(3, 3, -3, -3)
+
+        # Base tile fill
+        if is_selected:
+            grad = QLinearGradient(cell.topLeft(), cell.bottomRight())
+            grad.setColorAt(0.0, QColor("#2563EB"))
+            grad.setColorAt(1.0, QColor("#4F46E5"))
+            painter.setBrush(QBrush(grad))
+            painter.setPen(QPen(QColor("#38BDF8"), 1.6))
+            painter.drawRoundedRect(cell, 8, 8)
+        elif due_cnt > 0:
+            painter.setBrush(QColor(120, 53, 15, 115))
+            painter.setPen(QPen(QColor("#F59E0B" if not is_today else "#38BDF8"), 1.2))
+            painter.drawRoundedRect(cell, 8, 8)
+        elif pay_cnt > 0 or done_cnt > 0:
+            painter.setBrush(QColor(6, 78, 59, 105))
+            painter.setPen(QPen(QColor("#10B981" if not is_today else "#38BDF8"), 1.0))
+            painter.drawRoundedRect(cell, 8, 8)
+        else:
+            painter.setBrush(QColor(17, 27, 48, 175 if is_curr_month else 80))
+            painter.setPen(QPen(QColor("#38BDF8") if is_today else QColor("#1E2C47"), 1.4 if is_today else 1.0))
+            painter.drawRoundedRect(cell, 8, 8)
+
+        # Day number
+        txt_color = QColor("#FFFFFF") if is_selected else (QColor("#F1F5F9") if is_curr_month else QColor("#64748B"))
+        painter.setPen(txt_color)
+        f = painter.font()
+        f.setBold(is_selected or is_today or due_cnt > 0)
+        f.setPointSize(10)
+        painter.setFont(f)
+        num_rect = cell.adjusted(4, 2, -4, -12)
+        painter.drawText(num_rect, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, str(date.day()))
+
+        # Pending badge count (bottom-right)
+        if due_cnt > 0:
+            badge_txt = f"{due_cnt} due" if cell.width() >= 58 else str(due_cnt)
+            badge_w = min(cell.width() - 8, 38 if cell.width() >= 58 else 20)
+            badge_rect = QRect(cell.right() - badge_w - 3, cell.bottom() - 16, badge_w, 13)
+            painter.setBrush(QColor("#F59E0B" if dstr >= QDate.currentDate().toString("yyyy-MM-dd") else "#F43F5E"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge_rect, 6, 6)
+            painter.setPen(QColor("#0F172A"))
+            bf = QFont()
+            bf.setPointSize(7)
+            bf.setBold(True)
+            painter.setFont(bf)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+        # Payment / Completed dot (bottom-left)
+        if pay_cnt > 0 or done_cnt > 0:
+            painter.setBrush(QColor("#10B981"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(cell.left() + 5, cell.bottom() - 11, 7, 7)
+
+        painter.restore()

@@ -1,0 +1,54 @@
+name: Build Windows EXE (Customer Desk Pro)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Windows dependencies (PySide6, Pillow, NumPy, pypdf, pypdfium2, PyInstaller)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt
+
+      - name: Run unit & offscreen UI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build standalone CustomerDeskPro.exe
+        run: |
+          pyinstaller --noconfirm --clean CustomerDeskPro.spec
+
+      - name: Package portable Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_pkg | Out-Null
+          Copy-Item dist\CustomerDeskPro.exe release_pkg\CustomerDeskPro.exe
+          Copy-Item README.md release_pkg\README.md
+          Compress-Archive -Path release_pkg\* -DestinationPath CustomerDeskPro-Windows-x64.zip -Force
+
+      - name: Upload Windows EXE & Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CustomerDeskPro-Windows-x64
+          path: |
+            dist/CustomerDeskPro.exe
+            CustomerDeskPro-Windows-x64.zip
+          retention-days: 30

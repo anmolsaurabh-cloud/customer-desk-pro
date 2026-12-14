@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+build/
+dist/
+release_pkg/
+*.spec.bak
+*.db
+*.db-wal
+*.db-shm
+.pre_restore_bak*
+*.zip
+.DS_Store
