@@ -14,6 +14,7 @@ import os
 import secrets
 import sqlite3
 import sys
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -259,10 +260,18 @@ class Database:
             self._ensure_column(conn, "customers", "checklist_profile", "TEXT NOT NULL DEFAULT 'General'")
             self._ensure_column(conn, "documents", "deleted_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "documents", "expiry_date", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "documents", "sync_uid", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "tasks", "discount_amount", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "tasks", "portal_name", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "tasks", "ref_number", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "tasks", "sync_uid", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "payments", "discount", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "payments", "sync_uid", "TEXT NOT NULL DEFAULT ''")
+
+            for tbl in ("documents", "tasks", "payments"):
+                rows = conn.execute(f"SELECT id FROM {tbl} WHERE COALESCE(sync_uid, '') = ''").fetchall()
+                for r in rows:
+                    conn.execute(f"UPDATE {tbl} SET sync_uid = ? WHERE id = ?", (uuid.uuid4().hex, r["id"]))
 
     def _log(self, conn: sqlite3.Connection, customer_id: int, event_type: str, summary: str, details: str = "") -> None:
         conn.execute(
@@ -606,10 +615,10 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO documents (customer_id, title, category, current_version, notes, created_at, updated_at)
-                VALUES (?, ?, ?, 1, ?, ?, ?)
+                INSERT INTO documents (customer_id, title, category, current_version, notes, sync_uid, created_at, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?)
                 """,
-                (customer_id, title.strip(), category.strip() or "Other", notes.strip(), ts, ts),
+                (customer_id, title.strip(), category.strip() or "Other", notes.strip(), uuid.uuid4().hex, ts, ts),
             )
             doc_id = int(cur.lastrowid)
             conn.execute(
@@ -881,8 +890,8 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO tasks (customer_id, title, category, status, fee_amount, discount_amount, due_date, notes, portal_name, ref_number, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (customer_id, title, category, status, fee_amount, discount_amount, due_date, notes, portal_name, ref_number, sync_uid, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     customer_id,
@@ -895,6 +904,7 @@ class Database:
                     notes.strip(),
                     portal_name.strip(),
                     ref_number.strip(),
+                    uuid.uuid4().hex,
                     ts,
                     ts,
                 ),
@@ -1024,8 +1034,8 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO payments (customer_id, task_id, amount, discount, mode, note, paid_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO payments (customer_id, task_id, amount, discount, mode, note, sync_uid, paid_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     customer_id,
@@ -1034,6 +1044,7 @@ class Database:
                     float(discount),
                     mode if mode in PAYMENT_MODES else "Cash",
                     note.strip(),
+                    uuid.uuid4().hex,
                     paid_ts,
                 ),
             )

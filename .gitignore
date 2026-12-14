@@ -12,3 +12,8 @@ release_pkg/
 .pre_restore_bak*
 *.zip
 .DS_Store
+android-app/.gradle/
+android-app/.kotlin/
+android-app/build/
+android-app/app/build/
+android-app/local.properties

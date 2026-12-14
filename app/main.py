@@ -45,6 +45,8 @@ from ui_dashboard_tools import (
 )
 from ui_doc_tools_dialogs import import_file_to_vault
 from ui_profile_dialog import CustomerListDialog, CustomerProfileDialog
+from ui_sync_dialog import SyncDialog
+from sync_engine import sync_with_folder
 from ui_theme import (
     AnimatedButton,
     StudioCalendarWidget,
@@ -96,6 +98,7 @@ class CustomerDeskWindow(QMainWindow):
         self._build_ui()
         self._setup_shortcuts()
         self._setup_hot_folder_watcher()
+        self._run_startup_sync_if_enabled()
         self.refresh_dashboard()
         animate_window_entrance(self, duration=190)
 
@@ -267,10 +270,11 @@ class CustomerDeskWindow(QMainWindow):
         self.btn_hot_folder = QPushButton("📥 Hot Folder")
         self.btn_backup = QPushButton("🛡 Backup/Restore")
         btn_csv = QPushButton("📤 CSV Export")
+        btn_sync = QPushButton("🔄 Sync")
         btn_pin = QPushButton("🔒 PIN Lock")
         self.btn_theme = QPushButton("🌗 Theme")
 
-        for b in (btn_udhaar, btn_reports, self.btn_hot_folder, self.btn_backup, btn_csv, btn_pin, self.btn_theme):
+        for b in (btn_udhaar, btn_reports, self.btn_hot_folder, self.btn_backup, btn_csv, btn_sync, btn_pin, self.btn_theme):
             b.setStyleSheet("padding: 5px 10px; font-size: 12px;")
             tools_bar.addWidget(b)
 
@@ -279,6 +283,7 @@ class CustomerDeskWindow(QMainWindow):
         self.btn_hot_folder.clicked.connect(self.open_hot_folder_dialog)
         self.btn_backup.clicked.connect(self.open_backup_dialog)
         btn_csv.clicked.connect(self.open_csv_dialog)
+        btn_sync.clicked.connect(self.open_sync_dialog)
         btn_pin.clicked.connect(self.open_pin_menu)
         self.btn_theme.clicked.connect(self.toggle_theme)
 
@@ -525,6 +530,20 @@ class CustomerDeskWindow(QMainWindow):
     def open_csv_dialog(self) -> None:
         dlg = CsvExportDialog(self.db, parent=self)
         dlg.exec()
+
+    def _run_startup_sync_if_enabled(self) -> None:
+        if self.db.get_setting("sync_auto_startup", "0") == "1":
+            folder = self.db.get_setting("sync_folder_path", "")
+            if folder and os.path.isdir(folder):
+                try:
+                    sync_with_folder(self.db, folder)
+                except Exception:
+                    pass
+
+    def open_sync_dialog(self) -> None:
+        dlg = SyncDialog(self.db, on_synced=self.refresh_dashboard, parent=self)
+        dlg.exec()
+        self.refresh_dashboard()
 
     def open_pin_menu(self) -> None:
         if self.db.get_setting("pin_hash", ""):
