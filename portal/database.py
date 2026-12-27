@@ -135,7 +135,7 @@ class PortalDatabase:
             ):
                 try:
                     conn.execute(col_sql)
-                except sqlite3.OperationalError:
+                except Exception:
                     pass
             for default_cat in ("ID Proof", "Education", "Finance", "General"):
                 conn.execute(

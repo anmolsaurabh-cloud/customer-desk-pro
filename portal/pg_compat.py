@@ -18,6 +18,7 @@ def _translate_sql(sql: str) -> str:
     s = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", s, flags=re.I)
     s = re.sub(r"\bCOLLATE\s+NOCASE\b", "", s, flags=re.I)
     s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, flags=re.I)
+    s = re.sub(r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS)", r"ALTER TABLE \1 ADD COLUMN IF NOT EXISTS ", s, flags=re.I)
     s = s.replace("?", "%s")
     if "INSERT INTO categories" in s and "ON CONFLICT" not in s.upper():
         s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
