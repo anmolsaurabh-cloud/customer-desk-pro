@@ -392,6 +392,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     password=pw,
                     phone=str(body.get("phone", "")),
                     email=str(body.get("email", "")),
+                    address=str(body.get("address", "")),
+                    dob=str(body.get("dob", "")),
+                    blood_group=str(body.get("blood_group", "")),
                 )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})

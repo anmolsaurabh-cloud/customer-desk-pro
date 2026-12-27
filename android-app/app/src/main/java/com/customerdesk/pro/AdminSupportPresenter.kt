@@ -11,7 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
-import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -32,25 +32,35 @@ import java.util.Calendar
 import java.util.Locale
 
 /**
- * Support Admin (ADMIN-1 ONLY) Android Workspace.
- * Includes: Customers (+New, Search, Password-Gated Unlock Vault, Trash 30-Day Recovery),
- * Tasks & Calendar (Customer-linked, Discount, GST, Complete), Payments & Collection History.
- * Master Owner (ADMIN-2) controls are intentionally excluded on Android.
+ * Full Unified Admin Console (ADMIN-1 Support & ADMIN-2 Master Owner) for Android v2.6.0.
+ * - Fixed 60dp header + 4-tab bottom navigation (Customers, Tasks, Payments, Owner/Settings)
+ * - ADMIN-1: +New Customer, Password-Gated Unlock Vault, Admin Upload Doc, Trash 30-Day Recovery, Tasks, Payments, Backup DB
+ * - ADMIN-2: All of ADMIN-1 PLUS Direct Open Vault, Edit / Reset PW, Manage Admins (ADMIN-1/ADMIN-2), Categories, 5 Themes
  */
 class AdminSupportPresenter(
     private val context: Context,
     private val scope: CoroutineScope,
     private val api: PortalApiClient,
     private val cache: LocalVaultCache,
-    private val admin: JSONObject,
+    private var admin: JSONObject,
+    private val requestFilePick: (onPicked: (String, ByteArray) -> Unit) -> Unit,
+    private val requestGalleryPick: (onPicked: (String, ByteArray) -> Unit) -> Unit,
+    private val requestCameraCapture: (onPicked: (String, ByteArray) -> Unit) -> Unit,
+    private val requestStorageAndCameraPerms: () -> Unit,
     private val onOpenUnlockedCustomer: (PortalApiClient, JSONObject) -> Unit,
-    private val onToggleTheme: () -> Unit,
+    private val onSelectTheme: (String) -> Unit,
     private val onLogout: () -> Unit,
 ) {
 
-    private var palette = UiKit.palette(cache.isDarkMode)
-    private var currentTab = 0 // 0=Customers, 1=Tasks, 2=Payments
+    private var palette = UiKit.paletteByName(cache.themeName)
+    private var currentTab = 0 // 0=Customers, 1=Tasks, 2=Payments, 3=Tools/Settings
+    private val isOwner: Boolean
+        get() = admin.optBoolean("is_owner", false) ||
+            admin.optString("role") == "backup_admin" ||
+            admin.optString("admin_id").equals("ADMIN-2", ignoreCase = true)
+
     private var customers: List<JSONObject> = emptyList()
+    private var categories: List<String> = listOf("ID Proof", "Education", "Finance", "General")
     private var tasks: List<JSONObject> = emptyList()
     private var payments: List<JSONObject> = emptyList()
     private var totalCollection = 0.0
@@ -61,7 +71,7 @@ class AdminSupportPresenter(
     private lateinit var bottomNav: BottomNavigationView
 
     fun buildRootView(): View {
-        palette = UiKit.palette(cache.isDarkMode)
+        palette = UiKit.paletteByName(cache.themeName)
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
 
@@ -74,12 +84,13 @@ class AdminSupportPresenter(
             )
         }
 
-        // Clean Compact Top Bar (never squashes title)
+        // Fixed 60dp Header Bar
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(p.card)
-            setPadding(d(14), d(10), d(14), d(10))
+            setPadding(d(14), d(8), d(14), d(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(60))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
@@ -91,17 +102,18 @@ class AdminSupportPresenter(
                 rightMargin = d(8)
             }
             addView(TextView(context).apply {
-                text = admin.optString("display_name", "Support Desk")
-                textSize = 16f
+                text = admin.optString("display_name", if (isOwner) "Master Owner" else "Support Desk")
+                textSize = 15.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(p.text)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
             addView(TextView(context).apply {
-                text = "${admin.optString("admin_id", "ADMIN-1")} • Support Mode"
-                textSize = 12f
-                setTextColor(p.cyan)
+                val roleLbl = if (isOwner) "Master Owner" else "Support Staff"
+                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl"
+                textSize = 11.5f
+                setTextColor(if (isOwner) p.emerald else p.cyan)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
@@ -110,7 +122,9 @@ class AdminSupportPresenter(
         topBar.addView(titleCol)
         topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber).apply {
             (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
-            setOnClickListener { onToggleTheme() }
+            setOnClickListener {
+                onSelectTheme(if (cache.isDarkMode) "daylight" else "midnight")
+            }
         })
         topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, p.cardAlt, p.cyan).apply {
             (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
@@ -121,21 +135,26 @@ class AdminSupportPresenter(
         })
         rootLayout.addView(topBar)
 
-        // Slim full-width Role / Security Strip
+        // Slim Full-Width Role Indicator Strip
         val roleStrip = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(24, 56, 189, 248))
-            setPadding(d(14), d(6), d(14), d(6))
+            val accent = if (isOwner) p.emerald else p.cyan
+            setBackgroundColor(Color.argb(24, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            setPadding(d(14), d(5), d(14), d(5))
+            addView(TextView(context).apply {
+                text = if (isOwner) {
+                    "ADMIN-2 OWNER  •  Direct Vault, Edit/Reset PW, Categories & Admin Manager"
+                } else {
+                    "ADMIN-1 SUPPORT  •  New Customer, Password-Gated Unlock, Tasks & Payments"
+                }
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(accent)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
         }
-        roleStrip.addView(TextView(context).apply {
-            text = "SUPPORT ACCESS  •  Customer Password Required for Vault Unlock"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(p.cyan)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
         rootLayout.addView(roleStrip)
         rootLayout.addView(UiKit.hairlineDivider(context, p))
 
@@ -149,6 +168,7 @@ class AdminSupportPresenter(
             menu.add(0, 0, 0, "Customers").setIcon(R.drawable.ic_nav_customers)
             menu.add(0, 1, 1, "Tasks").setIcon(R.drawable.ic_nav_tasks)
             menu.add(0, 2, 2, "Payments").setIcon(R.drawable.ic_nav_payments)
+            menu.add(0, 3, 3, if (isOwner) "Owner" else "Settings").setIcon(R.drawable.ic_nav_settings)
             setOnItemSelectedListener { item ->
                 currentTab = item.itemId
                 renderTab()
@@ -157,6 +177,7 @@ class AdminSupportPresenter(
         }
         rootLayout.addView(bottomNav)
 
+        renderTab()
         refreshAll(false)
         return rootLayout
     }
@@ -172,12 +193,16 @@ class AdminSupportPresenter(
                 }
                 val cArr = cRes.optJSONArray("customers") ?: JSONArray()
                 customers = (0 until cArr.length()).map { cArr.getJSONObject(it) }
+                val catArr = cRes.optJSONArray("categories")
+                if (catArr != null) {
+                    categories = (0 until catArr.length()).mapNotNull { catArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                }
                 tasks = (0 until tArr.length()).map { tArr.getJSONObject(it) }
                 val pArr = pRes.optJSONArray("payments") ?: JSONArray()
                 payments = (0 until pArr.length()).map { pArr.getJSONObject(it) }
                 totalCollection = pRes.optDouble("total_amount", 0.0)
                 renderTab()
-                if (showToast) toast("Admin data synced")
+                if (showToast) toast("Synced live data (${customers.size} customers)")
             } catch (ex: Exception) {
                 if (showToast) toast("Sync error: ${ex.message}")
             }
@@ -190,9 +215,14 @@ class AdminSupportPresenter(
         when (currentTab) {
             0 -> bodyContainer.addView(buildCustomersTab())
             1 -> bodyContainer.addView(buildTasksTab())
-            else -> bodyContainer.addView(buildPaymentsTab())
+            2 -> bodyContainer.addView(buildPaymentsTab())
+            else -> bodyContainer.addView(buildSettingsTab())
         }
     }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TAB 1: CUSTOMERS (KPIs, Search, +New, Trash, Open/Unlock, Edit, Upload)
+    // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildCustomersTab(): View {
         val p = palette
@@ -203,7 +233,6 @@ class AdminSupportPresenter(
             setPadding(d(14), d(12), d(14), d(24))
         }
 
-        // Dashboard Overview KPI Strip
         val pendingCount = tasks.count { it.optString("status") != "completed" }
         val kpiRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -264,13 +293,17 @@ class AdminSupportPresenter(
                 c.optString("phone").lowercase().contains(q)
         }
         if (filtered.isEmpty()) {
-            holder.addView(TextView(context).apply {
-                text = "No matching active customers."
-                setTextColor(p.muted)
-                setPadding(d(8), d(16), d(8), d(16))
+            holder.addView(UiKit.card(context, p, 14).apply {
+                addView(TextView(context).apply {
+                    text = if (customers.isEmpty()) "Loading customers from Cloud or none added yet.\nTap '+ New Customer' to add one." else "No customers match '$q'."
+                    setTextColor(p.muted)
+                    gravity = Gravity.CENTER
+                    setPadding(d(16), d(20), d(16), d(20))
+                })
             })
             return
         }
+
         for (c in filtered) {
             val card = UiKit.card(context, p, 14).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -314,38 +347,57 @@ class AdminSupportPresenter(
             headerRow.addView(infoCol)
             inner.addView(headerRow)
 
-            val row = LinearLayout(context).apply {
+            // Action Rows
+            val row1 = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, d(10), 0, 0)
             }
-            row.addView(UiKit.pillBtn(context, "Unlock Vault", p.cyan, Color.WHITE, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f).apply { rightMargin = d(8) }
-                setOnClickListener { promptUnlockCustomer(c) }
+            if (isOwner) {
+                row1.addView(UiKit.pillBtn(context, "Open Vault", p.cyan, Color.WHITE, compact = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+                    setOnClickListener { openVaultDirect(c) }
+                })
+                row1.addView(UiKit.pillBtn(context, "Edit / PW", p.indigo, Color.WHITE, compact = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener { openEditCustomerDialog(c) }
+                })
+            } else {
+                row1.addView(UiKit.pillBtn(context, "Unlock Vault", p.cyan, Color.WHITE, compact = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener { promptUnlockCustomer(c) }
+                })
+            }
+            inner.addView(row1)
+
+            val row2 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, d(6), 0, 0)
+            }
+            row2.addView(UiKit.pillBtn(context, "+ Upload Doc", p.emerald, Color.WHITE, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+                setOnClickListener { openAdminUploadMenu(c) }
             })
-            row.addView(UiKit.pillBtn(context, "Trash", p.rose, Color.WHITE, compact = true).apply {
+            row2.addView(UiKit.pillBtn(context, "Trash", p.rose, Color.WHITE, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener {
-                    MaterialAlertDialogBuilder(context)
-                        .setTitle("Move to Trash?")
-                        .setMessage("Move '${c.optString("full_name")}' to 30-day Trash?")
-                        .setPositiveButton("Move to Trash") { _, _ ->
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) { api.adminSoftDeleteCustomer(c.getInt("id")) }
-                                    toast("Moved to Trash")
-                                    refreshAll()
-                                } catch (ex: Exception) {
-                                    toast("Error: ${ex.message}")
-                                }
-                            }
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
+                setOnClickListener { confirmTrashCustomer(c) }
             })
-            inner.addView(row)
+            inner.addView(row2)
+
             card.addView(inner)
             holder.addView(card)
+        }
+    }
+
+    private fun openVaultDirect(cust: JSONObject) {
+        toast("Opening ${cust.optString("full_name")} vault...")
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { api.adminImpersonateCustomer(cust.getInt("id")) }
+                val custClient = api.cloneWithToken(res.token)
+                onOpenUnlockedCustomer(custClient, res.userJson)
+            } catch (ex: Exception) {
+                toast("Open failed: ${ex.message}")
+            }
         }
     }
 
@@ -380,11 +432,91 @@ class AdminSupportPresenter(
             .show()
     }
 
+    private fun openAdminUploadMenu(cust: JSONObject) {
+        val opts = arrayOf("Choose Document File (PDF / Image)", "Scan with Camera", "Pick from Gallery")
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Upload to ${cust.optString("user_id")}")
+            .setItems(opts) { _, which ->
+                val onPicked: (String, ByteArray) -> Unit = { fname, bytes ->
+                    openAdminUploadConfirm(cust, fname, bytes)
+                }
+                when (which) {
+                    0 -> requestFilePick(onPicked)
+                    1 -> requestCameraCapture(onPicked)
+                    else -> requestGalleryPick(onPicked)
+                }
+            }
+            .show()
+    }
+
+    private fun openAdminUploadConfirm(cust: JSONObject, filename: String, bytes: ByteArray) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val defTitle = filename.substringBeforeLast(".").ifBlank { "Document" }
+        val (tTil, tEd) = UiKit.inputBox(context, p, "Document Title", defTitle)
+        col.addView(tTil)
+        val cats = categories.ifEmpty { listOf("ID Proof", "Education", "Finance", "General") }
+        val cSpin = Spinner(context).apply { adapter = UiKit.spinnerAdapter(context, p, cats) }
+        col.addView(cSpin)
+
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Upload (${(bytes.size / 1024).coerceAtLeast(1)} KB) -> ${cust.optString("user_id")}")
+            .setView(ScrollView(context).apply { addView(col) })
+            .setPositiveButton("Upload Now") { _, _ ->
+                val cat = cats.getOrElse(cSpin.selectedItemPosition) { "General" }
+                toast("Encrypting & uploading...")
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            api.adminUploadForCustomer(
+                                cust.getInt("id"),
+                                filename,
+                                tEd.text?.toString()?.trim().orEmpty().ifBlank { defTitle },
+                                cat,
+                                bytes,
+                            )
+                        }
+                        toast("Uploaded to ${cust.optString("user_id")} vault!")
+                        refreshAll()
+                    } catch (ex: Exception) {
+                        toast("Upload failed: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmTrashCustomer(c: JSONObject) {
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Move to Trash?")
+            .setMessage("Move '${c.optString("full_name")}' to 30-day Trash?")
+            .setPositiveButton("Move to Trash") { _, _ ->
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { api.adminSoftDeleteCustomer(c.getInt("id")) }
+                        toast("Moved to Trash")
+                        refreshAll()
+                    } catch (ex: Exception) {
+                        toast("Error: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun openNewCustomerDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
             setPadding(d(18), d(12), d(18), d(4))
         }
         val (uTil, uEd) = UiKit.inputBox(context, p, "Customer User ID (e.g. CUST-1005)")
@@ -422,6 +554,50 @@ class AdminSupportPresenter(
             .show()
     }
 
+    private fun openEditCustomerDialog(cust: JSONObject) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID", cust.optString("user_id"))
+        val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name", cust.optString("full_name"))
+        val (phTil, phEd) = UiKit.inputBox(context, p, "Phone", cust.optString("phone"))
+        val (emTil, emEd) = UiKit.inputBox(context, p, "Email", cust.optString("email"))
+        val (adTil, adEd) = UiKit.inputBox(context, p, "Address", cust.optString("address"))
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "New Password (optional)", password = true)
+        listOf(uTil, nTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
+
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Edit / Reset Password")
+            .setView(ScrollView(context).apply { addView(col) })
+            .setPositiveButton("Save Changes") { _, _ ->
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            api.adminUpdateCustomer(
+                                cust.getInt("id"),
+                                uEd.text?.toString().orEmpty(),
+                                nEd.text?.toString().orEmpty(),
+                                phEd.text?.toString().orEmpty(),
+                                emEd.text?.toString().orEmpty(),
+                                adEd.text?.toString().orEmpty(),
+                                pwEd.text?.toString().orEmpty(),
+                            )
+                        }
+                        toast("Customer updated!")
+                        refreshAll()
+                    } catch (ex: Exception) {
+                        toast("Update failed: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun openTrashDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
@@ -430,6 +606,7 @@ class AdminSupportPresenter(
                 val deleted = withContext(Dispatchers.IO) { api.adminListTrash() }
                 val col = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(p.card)
                     setPadding(d(16), d(10), d(16), d(10))
                 }
                 if (deleted.length() == 0) {
@@ -476,6 +653,10 @@ class AdminSupportPresenter(
         }
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // TAB 2: TASKS & CALENDAR
+    // ══════════════════════════════════════════════════════════════════════════
+
     private fun buildTasksTab(): View {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
@@ -484,7 +665,7 @@ class AdminSupportPresenter(
             orientation = LinearLayout.VERTICAL
             setPadding(d(14), d(12), d(14), d(24))
         }
-        col.addView(UiKit.pillBtn(context, "+ Add Customer Task (Calendar / GST / Discount)", p.indigo).apply {
+        col.addView(UiKit.pillBtn(context, "+ Add Customer Task (GST / Discount / Due Date)", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -508,7 +689,9 @@ class AdminSupportPresenter(
             val custTag = t.optString("customer_user_id").let { if (it.isNotBlank()) " [$it]" else "" }
             val info = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = d(8)
+                }
                 addView(TextView(context).apply {
                     text = "${t.optString("title")}$custTag"
                     setTextColor(p.text)
@@ -526,7 +709,7 @@ class AdminSupportPresenter(
             if (done) {
                 inner.addView(UiKit.badge(context, "DONE", p.emerald, p))
             } else {
-                inner.addView(UiKit.pillBtn(context, "✓ Done", p.emerald, Color.WHITE, compact = true).apply {
+                inner.addView(UiKit.pillBtn(context, "Done", p.emerald, Color.WHITE, compact = true).apply {
                     setOnClickListener {
                         scope.launch {
                             try {
@@ -552,6 +735,7 @@ class AdminSupportPresenter(
         val d = { v: Int -> UiKit.dp(context, v) }
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
             setPadding(d(18), d(12), d(18), d(4))
         }
         val labels = listOf("— General / Unassigned —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
@@ -598,6 +782,10 @@ class AdminSupportPresenter(
             .setNegativeButton("Cancel", null)
             .show()
     }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TAB 3: PAYMENTS & COLLECTION
+    // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildPaymentsTab(): View {
         val p = palette
@@ -651,6 +839,7 @@ class AdminSupportPresenter(
         val d = { v: Int -> UiKit.dp(context, v) }
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
             setPadding(d(18), d(12), d(18), d(4))
         }
         val cLabels = listOf("— Select Customer —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
@@ -711,6 +900,262 @@ class AdminSupportPresenter(
                         refreshAll()
                     } catch (ex: Exception) {
                         toast("Payment failed: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TAB 4: OWNER & SETTINGS (5 Themes, Manage Admins, Categories, Backups)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private fun buildSettingsTab(): View {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val scroll = ScrollView(context)
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(12), d(14), d(24))
+        }
+
+        // Theme Picker Card (5 Themes)
+        val themeCard = UiKit.card(context, p, 16).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(12) }
+        }
+        val tCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+        }
+        tCol.addView(TextView(context).apply {
+            text = "Appearance & Themes"
+            textSize = 15.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.text)
+            setPadding(0, 0, 0, d(8))
+        })
+        val themeRow1 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(6) }
+        }
+        listOf("midnight" to "Midnight", "ocean" to "Ocean", "emerald" to "Emerald").forEachIndexed { idx, (key, title) ->
+            val active = cache.themeName == key
+            themeRow1.addView(UiKit.pillBtn(context, title, if (active) p.cyan else p.cardAlt, if (active) Color.WHITE else p.text, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) rightMargin = d(6)
+                }
+                setOnClickListener { onSelectTheme(key) }
+            })
+        }
+        val themeRow2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("royal" to "Royal", "daylight" to "Daylight").forEachIndexed { idx, (key, title) ->
+            val active = cache.themeName == key
+            themeRow2.addView(UiKit.pillBtn(context, title, if (active) p.indigo else p.cardAlt, if (active) Color.WHITE else p.text, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx == 0) rightMargin = d(6)
+                }
+                setOnClickListener { onSelectTheme(key) }
+            })
+        }
+        tCol.addView(themeRow1)
+        tCol.addView(themeRow2)
+        themeCard.addView(tCol)
+        col.addView(themeCard)
+
+        // Owner Controls (ADMIN-2 Only)
+        if (isOwner) {
+            val ownerCard = UiKit.card(context, p, 16).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(12) }
+            }
+            val oCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(d(16), d(14), d(16), d(14))
+            }
+            oCol.addView(TextView(context).apply {
+                text = "Master Owner Controls (ADMIN-2)"
+                textSize = 15.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(p.emerald)
+                setPadding(0, 0, 0, d(10))
+            })
+            oCol.addView(UiKit.pillBtn(context, "Manage Admins (ADMIN-1 / ADMIN-2)", p.indigo).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(10) }
+                setOnClickListener { openManageAdminsDialog() }
+            })
+            oCol.addView(TextView(context).apply {
+                text = "Document Categories: ${categories.joinToString(", ")}"
+                textSize = 12.5f
+                setTextColor(p.muted)
+                setPadding(0, 0, 0, d(8))
+            })
+            oCol.addView(UiKit.pillBtn(context, "+ Add New Category", p.cyan).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                setOnClickListener { openAddCategoryDialog() }
+            })
+            ownerCard.addView(oCol)
+            col.addView(ownerCard)
+        }
+
+        // System, Permissions & Cloud Backup Card
+        val sysCard = UiKit.card(context, p, 16)
+        val sCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+        }
+        sCol.addView(TextView(context).apply {
+            text = "Permissions, Sync & Backup"
+            textSize = 15.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.text)
+            setPadding(0, 0, 0, d(10))
+        })
+        sCol.addView(UiKit.pillBtn(context, "Backup Database to Dual Telegram", p.emerald).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener {
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { api.adminBackupDb() }
+                        toast("Cloud DB backup uploaded to Dual Telegram!")
+                    } catch (ex: Exception) {
+                        toast("Backup failed: ${ex.message}")
+                    }
+                }
+            }
+        })
+        sCol.addView(UiKit.pillBtn(context, "Grant Files & Camera Permissions", p.cardAlt, p.text).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener { requestStorageAndCameraPerms() }
+        })
+        sCol.addView(UiKit.pillBtn(context, "Clear Local Offline Cache", p.rose).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                cache.clearBinaryCache()
+                toast("Offline document cache cleared")
+            }
+        })
+        sysCard.addView(sCol)
+        col.addView(sysCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun openAddCategoryDialog() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val (cTil, cEd) = UiKit.inputBox(context, p, "Category Name (e.g. PAN Card)")
+        box.addView(cTil)
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Add Document Category")
+            .setView(box)
+            .setPositiveButton("Add") { _, _ ->
+                val name = cEd.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) return@setPositiveButton
+                scope.launch {
+                    try {
+                        val updated = withContext(Dispatchers.IO) { api.adminAddCategory(name) }
+                        if (updated.isNotEmpty()) categories = updated
+                        toast("Category added!")
+                        renderTab()
+                    } catch (ex: Exception) {
+                        toast("Failed: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openManageAdminsDialog() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val targets = listOf("ADMIN-1", "ADMIN-2")
+        val tSpin = Spinner(context).apply {
+            adapter = UiKit.spinnerAdapter(context, p, targets)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+        }
+        col.addView(tSpin)
+
+        val chkU = CheckBox(context).apply { text = "Change Username"; setTextColor(p.text) }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "New Admin Username")
+        val chkP1 = CheckBox(context).apply { text = "Change Password 1"; setTextColor(p.text) }
+        val (p1Til, p1Ed) = UiKit.inputBox(context, p, "New Password 1", password = true)
+        val chkP2 = CheckBox(context).apply { text = "Change Password 2 (Master Key)"; setTextColor(p.text) }
+        val (p2Til, p2Ed) = UiKit.inputBox(context, p, "New Password 2 (Master Key)", password = true)
+
+        uTil.isEnabled = false; p1Til.isEnabled = false; p2Til.isEnabled = false
+        chkU.setOnCheckedChangeListener { _, checked -> uTil.isEnabled = checked }
+        chkP1.setOnCheckedChangeListener { _, checked -> p1Til.isEnabled = checked }
+        chkP2.setOnCheckedChangeListener { _, checked -> p2Til.isEnabled = checked }
+
+        tSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                val isA2 = pos == 1
+                chkP2.visibility = if (isA2) View.VISIBLE else View.GONE
+                p2Til.visibility = if (isA2) View.VISIBLE else View.GONE
+                if (!isA2) chkP2.isChecked = false
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        listOf(chkU, uTil, chkP1, p1Til, chkP2, p2Til).forEach { col.addView(it) }
+
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Manage ADMIN-1 / ADMIN-2")
+            .setView(ScrollView(context).apply { addView(col) })
+            .setPositiveButton("Save Changes") { _, _ ->
+                val target = targets[tSpin.selectedItemPosition]
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            api.adminManageAdmins(
+                                targetAdminId = target,
+                                newAdminId = if (chkU.isChecked) uEd.text?.toString() else null,
+                                newPassword = if (chkP1.isChecked) p1Ed.text?.toString() else null,
+                                newPassword2 = if (chkP2.isChecked) p2Ed.text?.toString() else null,
+                            )
+                        }
+                        toast("$target updated successfully!")
+                    } catch (ex: Exception) {
+                        toast("Update failed: ${ex.message}")
                     }
                 }
             }

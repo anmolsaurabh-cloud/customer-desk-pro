@@ -9,9 +9,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Customer Desk Pro — Secure Cloud Portal API Client for Android.
- * Hardcoded to the live Render backend; supports Customer Vault and Support ADMIN-1 ONLY.
- * Master Owner (ADMIN-2) is strictly blocked on Android and restricted to Web & Desktop.
+ * Customer Desk Pro — Unified Cloud Portal API Client for Android (v2.6.0).
+ * Supports ALL 3 roles identically to Web & Desktop:
+ * 1) Customer Vault
+ * 2) Support Staff (ADMIN-1)
+ * 3) Full Master Owner (ADMIN-2 w/ real 2nd Master Password step verification)
  */
 class PortalApiClient(
     private val baseUrl: String = DEFAULT_PORTAL_URL,
@@ -20,11 +22,11 @@ class PortalApiClient(
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/2.5"
+        private const val USER_AGENT = "CustomerDeskPro-Android/2.6"
     }
 
     data class AuthResult(
-        val role: String, // "customer" or "admin"
+        val role: String, // "customer", "admin", or "admin_p2"
         val token: String,
         val userJson: JSONObject,
     )
@@ -80,7 +82,7 @@ class PortalApiClient(
 
     fun signInUnified(userId: String, password: String): AuthResult {
         val uid = userId.trim()
-        // 1) Try Admin login first to detect ADMIN-1 vs blocked ADMIN-2 vs Customer
+        // 1) Try Admin login (ADMIN-1 or ADMIN-2 step 1)
         try {
             val admRes = request(
                 "POST",
@@ -89,23 +91,15 @@ class PortalApiClient(
                 auth = false,
             )
             val admObj = admRes.optJSONObject("admin") ?: JSONObject()
-            val isOwner = admRes.optBoolean("requires_password2", false) ||
-                admObj.optBoolean("is_owner", false) ||
-                admObj.optString("role") == "backup_admin" ||
-                admObj.optString("admin_id", "").equals("ADMIN-2", ignoreCase = true)
-            if (isOwner) {
-                throw SecurityException(
-                    "Master Owner (ADMIN-2) is disabled on Android for security. Use Web/Desktop or sign in as ADMIN-1."
-                )
+            if (admRes.optBoolean("requires_password2", false)) {
+                val preauth = admRes.getString("preauth_token")
+                return AuthResult("admin_p2", preauth, admObj)
             }
             val tok = admRes.getString("token")
             sessionToken = tok
             return AuthResult("admin", tok, admObj)
-        } catch (ex: SecurityException) {
-            throw ex
         } catch (ex: HttpStatusException) {
             if (ex.statusCode == 429) throw IllegalStateException(ex.message)
-            // 401/403/404 -> try customer authentication below
         }
 
         // 2) Customer authentication
@@ -118,6 +112,31 @@ class PortalApiClient(
         val tok = custRes.getString("token")
         sessionToken = tok
         return AuthResult("customer", tok, custRes.getJSONObject("customer"))
+    }
+
+    fun verifyAdminP2(preauthToken: String, password2: String): AuthResult {
+        val res = request(
+            "POST",
+            "/api/admin/verify-p2",
+            JSONObject().put("preauth_token", preauthToken).put("password2", password2),
+            auth = false,
+        )
+        val tok = res.getString("token")
+        sessionToken = tok
+        return AuthResult("admin", tok, res.getJSONObject("admin"))
+    }
+
+    fun recoverAdminPassword(adminId: String, recoveryCode: String, newPassword: String): String {
+        val res = request(
+            "POST",
+            "/api/admin/recover",
+            JSONObject()
+                .put("admin_id", adminId.trim())
+                .put("recovery_code", recoveryCode.trim())
+                .put("new_password", newPassword),
+            auth = false,
+        )
+        return res.optString("message", "Admin password reset successfully.")
     }
 
     fun loginCustomerOnly(userId: String, password: String): AuthResult {
@@ -134,6 +153,10 @@ class PortalApiClient(
         userId: String,
         fullName: String,
         phone: String,
+        email: String,
+        address: String,
+        dob: String,
+        bloodGroup: String,
         password: String,
     ): AuthResult {
         val res = request(
@@ -143,6 +166,10 @@ class PortalApiClient(
                 .put("user_id", userId.trim())
                 .put("full_name", fullName.trim())
                 .put("phone", phone.trim())
+                .put("email", email.trim())
+                .put("address", address.trim())
+                .put("dob", dob.trim())
+                .put("blood_group", bloodGroup.trim())
                 .put("password", password),
             auth = false,
         )
@@ -304,7 +331,7 @@ class PortalApiClient(
     fun downloadPreviewImageBytes(docUid: String, page: Int = 1): ByteArray =
         downloadBytes("/api/documents/$docUid/preview-image?page=$page")
 
-    // ── Support Admin (ADMIN-1) APIs ─────────────────────────────────────────
+    // ── Admin APIs (ADMIN-1 Support + ADMIN-2 Owner) ─────────────────────────
 
     fun adminMe(): JSONObject = request("GET", "/api/admin/me", auth = true).getJSONObject("admin")
 
@@ -332,6 +359,51 @@ class PortalApiClient(
         ).getJSONObject("customer")
     }
 
+    fun adminUpdateCustomer(
+        customerId: Int,
+        userId: String,
+        fullName: String,
+        phone: String,
+        email: String,
+        address: String,
+        newPassword: String,
+    ): JSONObject {
+        val body = JSONObject()
+            .put("user_id", userId.trim())
+            .put("full_name", fullName.trim())
+            .put("phone", phone.trim())
+            .put("email", email.trim())
+            .put("address", address.trim())
+        if (newPassword.isNotBlank()) body.put("new_password", newPassword)
+        return request("PUT", "/api/admin/customers/$customerId", body, auth = true).getJSONObject("customer")
+    }
+
+    fun adminImpersonateCustomer(customerId: Int): AuthResult {
+        val res = request("POST", "/api/admin/impersonate", JSONObject().put("customer_id", customerId), auth = true)
+        return AuthResult("customer", res.getString("token"), res.getJSONObject("customer"))
+    }
+
+    fun adminUploadForCustomer(
+        customerId: Int,
+        filename: String,
+        title: String,
+        category: String,
+        bytes: ByteArray,
+    ): JSONObject {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return request(
+            "POST",
+            "/api/admin/customers/$customerId/upload",
+            JSONObject()
+                .put("filename", filename)
+                .put("title", title)
+                .put("category", category)
+                .put("content_base64", b64),
+            auth = true,
+            timeoutMs = 60_000,
+        ).getJSONObject("document")
+    }
+
     fun adminSoftDeleteCustomer(customerId: Int) {
         request("POST", "/api/admin/customers/$customerId/delete", JSONObject(), auth = true)
     }
@@ -341,6 +413,27 @@ class PortalApiClient(
     fun adminRestoreCustomer(customerId: Int) {
         request("POST", "/api/admin/customers/$customerId/restore", JSONObject(), auth = true)
     }
+
+    fun adminAddCategory(name: String): List<String> {
+        val res = request("POST", "/api/admin/categories", JSONObject().put("name", name.trim()), auth = true)
+        val arr = res.optJSONArray("categories") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+    }
+
+    fun adminManageAdmins(
+        targetAdminId: String,
+        newAdminId: String?,
+        newPassword: String?,
+        newPassword2: String?,
+    ): JSONObject {
+        val body = JSONObject().put("target_admin_id", targetAdminId)
+        if (!newAdminId.isNullOrBlank()) body.put("new_admin_id", newAdminId.trim())
+        if (!newPassword.isNullOrBlank()) body.put("new_password", newPassword)
+        if (!newPassword2.isNullOrBlank()) body.put("new_password2", newPassword2)
+        return request("POST", "/api/admin/manage-admins", body, auth = true).getJSONObject("admin")
+    }
+
+    fun adminBackupDb(): JSONObject = request("POST", "/api/admin/backup-db", JSONObject(), auth = true, timeoutMs = 60_000)
 
     fun adminListTasks(): JSONArray = request("GET", "/api/admin/tasks", auth = true).getJSONArray("tasks")
 

@@ -68,7 +68,7 @@ class CustomerVaultPresenter(
     private val closeLabel: String = "Sign Out",
 ) {
 
-    private var palette = UiKit.palette(cache.isDarkMode)
+    private var palette = UiKit.paletteByName(cache.themeName)
     private var currentTab = 0 // 0=Vault, 1=Card, 2=Studio, 3=Billing
     private var docs: List<JSONObject> = emptyList()
     private var categories: List<String> = listOf("ID Proof", "Education", "Finance", "General")
@@ -93,7 +93,7 @@ class CustomerVaultPresenter(
     private lateinit var bottomNav: BottomNavigationView
 
     fun buildRootView(): View {
-        palette = UiKit.palette(cache.isDarkMode)
+        palette = UiKit.paletteByName(cache.themeName)
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
 
@@ -106,12 +106,13 @@ class CustomerVaultPresenter(
             )
         }
 
-        // Clean Compact Top Bar (never squashes title or overflows)
+        // Fixed 60dp Header Bar (physically bounded so content never collapses)
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(p.card)
-            setPadding(d(14), d(10), d(14), d(10))
+            setPadding(d(14), d(8), d(14), d(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(60))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)

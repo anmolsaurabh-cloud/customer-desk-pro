@@ -8,19 +8,19 @@ import java.security.MessageDigest
 
 /**
  * Local-First Offline Vault Cache & Session Store for Android.
- * Caches decrypted documents, rendered PDF previews, metadata, billing ledger,
- * custom locked folders, and persists login sessions cleanly.
+ * Persists Customer, ADMIN-1, and ADMIN-2 sessions, offline files, PDF previews,
+ * metadata, billing ledger, 5 theme preferences, and folder password locks.
  */
 class LocalVaultCache(context: Context) {
 
-    private val prefs = context.getSharedPreferences("cdp_vault_prefs_v2", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("cdp_vault_prefs_v3", Context.MODE_PRIVATE)
     private val docsDir = File(context.filesDir, "vault_cache/docs").apply { mkdirs() }
     private val previewsDir = File(context.filesDir, "vault_cache/previews").apply { mkdirs() }
     private val metaDir = File(context.filesDir, "vault_cache/meta").apply { mkdirs() }
 
     private fun safeKey(raw: String): String = raw.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
-    // ── Session Persistence ──────────────────────────────────────────────────
+    // ── Session & Theme Persistence ──────────────────────────────────────────
 
     fun saveSession(role: String, token: String, userJson: JSONObject) {
         prefs.edit()
@@ -39,14 +39,7 @@ class LocalVaultCache(context: Context) {
         val token = prefs.getString("session_token", null) ?: return null
         val userStr = prefs.getString("session_user", null) ?: return null
         return try {
-            // Never restore ADMIN-2 on Android even from stale cache
-            val u = JSONObject(userStr)
-            if (role == "admin" && (u.optBoolean("is_owner", false) || u.optString("admin_id").equals("ADMIN-2", ignoreCase = true))) {
-                clearSession()
-                null
-            } else {
-                Triple(role, token, u)
-            }
+            Triple(role, token, JSONObject(userStr))
         } catch (_: Exception) {
             null
         }
@@ -60,9 +53,15 @@ class LocalVaultCache(context: Context) {
             .apply()
     }
 
+    var themeName: String
+        get() = prefs.getString("theme_name", "midnight") ?: "midnight"
+        set(value) = prefs.edit().putString("theme_name", value).apply()
+
     var isDarkMode: Boolean
-        get() = prefs.getBoolean("dark_mode", true)
-        set(value) = prefs.edit().putBoolean("dark_mode", value).apply()
+        get() = themeName != "daylight"
+        set(value) {
+            themeName = if (value) "midnight" else "daylight"
+        }
 
     // ── Binary File & Preview Cache ──────────────────────────────────────────
 
@@ -90,6 +89,11 @@ class LocalVaultCache(context: Context) {
         val fresh = api.downloadPreviewImageBytes(docUid, page)
         f.writeBytes(fresh)
         return fresh
+    }
+
+    fun clearBinaryCache() {
+        docsDir.listFiles()?.forEach { it.delete() }
+        previewsDir.listFiles()?.forEach { it.delete() }
     }
 
     // ── JSON Metadata Caches ─────────────────────────────────────────────────

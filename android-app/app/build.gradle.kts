@@ -11,8 +11,8 @@ android {
         applicationId = "com.customerdesk.pro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.5.1"
+        versionCode = 7
+        versionName = "2.6.0"
     }
 
     buildTypes {

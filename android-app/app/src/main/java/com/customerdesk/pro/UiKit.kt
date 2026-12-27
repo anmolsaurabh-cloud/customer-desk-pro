@@ -66,8 +66,66 @@ object UiKit {
         val muted: Int,
     )
 
-    fun palette(dark: Boolean): Palette = if (dark) {
-        Palette(
+    fun palette(dark: Boolean): Palette = paletteByName(if (dark) "midnight" else "daylight")
+
+    fun paletteByName(name: String): Palette = when (name.lowercase()) {
+        "ocean" -> Palette(
+            dark = true,
+            bg = Color.parseColor("#041320"),
+            card = Color.parseColor("#08263D"),
+            cardAlt = Color.parseColor("#0C3B5E"),
+            border = Color.parseColor("#1D5B88"),
+            cyan = Color.parseColor("#22D3EE"),
+            indigo = Color.parseColor("#0284C7"),
+            emerald = Color.parseColor("#10B981"),
+            amber = Color.parseColor("#F59E0B"),
+            rose = Color.parseColor("#FB7185"),
+            text = Color.parseColor("#F0F9FF"),
+            muted = Color.parseColor("#93C5FD"),
+        )
+        "emerald" -> Palette(
+            dark = true,
+            bg = Color.parseColor("#021410"),
+            card = Color.parseColor("#062C22"),
+            cardAlt = Color.parseColor("#0B4234"),
+            border = Color.parseColor("#176852"),
+            cyan = Color.parseColor("#34D399"),
+            indigo = Color.parseColor("#059669"),
+            emerald = Color.parseColor("#10B981"),
+            amber = Color.parseColor("#FBBF24"),
+            rose = Color.parseColor("#FB7185"),
+            text = Color.parseColor("#ECFDF5"),
+            muted = Color.parseColor("#A7F3D0"),
+        )
+        "royal" -> Palette(
+            dark = true,
+            bg = Color.parseColor("#0D051A"),
+            card = Color.parseColor("#1E123B"),
+            cardAlt = Color.parseColor("#2E1C59"),
+            border = Color.parseColor("#5B21B6"),
+            cyan = Color.parseColor("#C084FC"),
+            indigo = Color.parseColor("#7C3AED"),
+            emerald = Color.parseColor("#10B981"),
+            amber = Color.parseColor("#F59E0B"),
+            rose = Color.parseColor("#FB7185"),
+            text = Color.parseColor("#FAF5FF"),
+            muted = Color.parseColor("#DDD6FE"),
+        )
+        "daylight" -> Palette(
+            dark = false,
+            bg = Color.parseColor("#F4F7FB"),
+            card = Color.parseColor("#FFFFFF"),
+            cardAlt = Color.parseColor("#E6EEF8"),
+            border = Color.parseColor("#CBD5E1"),
+            cyan = Color.parseColor("#0284C7"),
+            indigo = Color.parseColor("#4F46E5"),
+            emerald = Color.parseColor("#059669"),
+            amber = Color.parseColor("#D97706"),
+            rose = Color.parseColor("#E11D48"),
+            text = Color.parseColor("#0F172A"),
+            muted = Color.parseColor("#475569"),
+        )
+        else -> Palette(
             dark = true,
             bg = Color.parseColor("#070B14"),
             card = Color.parseColor("#0F172A"),
@@ -80,21 +138,6 @@ object UiKit {
             rose = Color.parseColor("#FB7185"),
             text = Color.parseColor("#F8FAFC"),
             muted = Color.parseColor("#94A3B8"),
-        )
-    } else {
-        Palette(
-            dark = false,
-            bg = Color.parseColor("#EFF6FF"),
-            card = Color.parseColor("#FFFFFF"),
-            cardAlt = Color.parseColor("#E2E8F0"),
-            border = Color.parseColor("#CBD5E1"),
-            cyan = Color.parseColor("#0284C7"),
-            indigo = Color.parseColor("#4F46E5"),
-            emerald = Color.parseColor("#059669"),
-            amber = Color.parseColor("#D97706"),
-            rose = Color.parseColor("#E11D48"),
-            text = Color.parseColor("#0F172A"),
-            muted = Color.parseColor("#475569"),
         )
     }
 
@@ -203,14 +246,16 @@ object UiKit {
         }
 
     fun applySystemBars(activity: Activity, dark: Boolean) {
-        val barColor = if (dark) Color.parseColor("#0B1222") else Color.parseColor("#FFFFFF")
-        val bgColor = if (dark) Color.parseColor("#070B14") else Color.parseColor("#EFF6FF")
-        activity.window.statusBarColor = barColor
-        activity.window.navigationBarColor = barColor
-        activity.window.decorView.setBackgroundColor(bgColor)
+        applySystemBars(activity, palette(dark))
+    }
+
+    fun applySystemBars(activity: Activity, p: Palette) {
+        activity.window.statusBarColor = p.card
+        activity.window.navigationBarColor = p.card
+        activity.window.decorView.setBackgroundColor(p.bg)
         WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
-            isAppearanceLightStatusBars = !dark
-            isAppearanceLightNavigationBars = !dark
+            isAppearanceLightStatusBars = !p.dark
+            isAppearanceLightNavigationBars = !p.dark
         }
     }
 
