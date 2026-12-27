@@ -180,8 +180,6 @@ object UiKit {
         minimumHeight = dp(ctx, if (compact) 38 else 46)
         insetTop = 0
         insetBottom = 0
-        insetLeft = 0
-        insetRight = 0
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         setPadding(dp(ctx, if (compact) 10 else 16), dp(ctx, 6), dp(ctx, if (compact) 10 else 16), dp(ctx, 6))
