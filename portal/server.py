@@ -562,7 +562,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                 crop_pct = None
                 if isinstance(crop_raw, list) and len(crop_raw) == 4:
                     crop_pct = (float(crop_raw[0]), float(crop_raw[1]), float(crop_raw[2]), float(crop_raw[3]))
-                src_bytes = fpath.read_bytes()
+                src_bytes = HYBRID_STORAGE.retrieve(
+                    customer_id=cust["id"],
+                    stored_name=doc["stored_name"],
+                    tg_primary_file_id=doc.get("tg_primary_file_id", ""),
+                    tg_backup_file_id=doc.get("tg_backup_file_id", ""),
+                )
+                if src_bytes is None:
+                    raise ValueError("Stored file missing.")
                 if doc["ext"].lower() == ".pdf":
                     src_bytes = render_pdf_page_png(src_bytes, page=1, dpi=180)
                 out_bytes, new_ext = process_image_document(

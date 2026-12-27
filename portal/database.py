@@ -688,6 +688,8 @@ class PortalDatabase:
             "stored_name": row["stored_name"],
             "ext": row["ext"],
             "size_bytes": int(row["size_bytes"]),
+            "tg_primary_file_id": row["tg_primary_file_id"] if "tg_primary_file_id" in keys and row["tg_primary_file_id"] else "",
+            "tg_backup_file_id": row["tg_backup_file_id"] if "tg_backup_file_id" in keys and row["tg_backup_file_id"] else "",
             "uploaded_by": row["uploaded_by"],
             "created_at": row["created_at"],
         }
