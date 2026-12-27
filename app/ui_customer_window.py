@@ -57,6 +57,7 @@ class CustomerPortalWindow(QDialog):
         self.filtered_docs: list[dict] = []
         self._folder_locks: dict[str, str] = {}
         self._unlocked_folders: set[str] = set()
+        self._preview_cache: dict[str, bytes] = {}
 
         self.setWindowTitle(f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})")
         self.resize(1280, 720)
@@ -175,13 +176,18 @@ class CustomerPortalWindow(QDialog):
     def _api_json(self, method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _api_bytes(self, path: str) -> bytes:
+        if path in self._preview_cache:
+            return self._preview_cache[path]
         req = urllib.request.Request(f"{self.base_url}{path}", headers={"Authorization": f"Bearer {self.token}"}, method="GET")
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            return resp.read()
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+        if "/preview-image" in path:
+            self._preview_cache[path] = raw
+        return raw
 
     def _selected_doc(self) -> dict | None:
         item = self.doc_list.currentItem()

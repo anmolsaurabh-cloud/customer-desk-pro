@@ -148,7 +148,7 @@ class AdminPortalWindow(QDialog):
     def _api(self, method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def refresh_all(self) -> None:
