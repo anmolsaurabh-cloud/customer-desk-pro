@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Base64
 import android.view.Gravity
@@ -105,78 +106,100 @@ class CustomerVaultPresenter(
             )
         }
 
-        // Top Bar
+        // Clean Compact Top Bar (never squashes title or overflows)
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(p.card)
-            setPadding(d(14), d(12), d(14), d(10))
+            setPadding(d(14), d(10), d(14), d(10))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
-            layoutParams = LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(10) }
+            layoutParams = LinearLayout.LayoutParams(d(36), d(36)).apply { rightMargin = d(10) }
         }
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = d(8)
+            }
             addView(TextView(context).apply {
                 text = customer.optString("full_name", "Customer Vault")
-                textSize = 15.5f
+                textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(p.text)
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
-            val row2 = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
             headerBadge = TextView(context).apply {
-                text = customer.optString("user_id", "")
-                textSize = 11.5f
+                text = "${customer.optString("user_id", "")} • Private Vault"
+                textSize = 12f
                 setTextColor(p.cyan)
                 typeface = Typeface.MONOSPACE
-                setPadding(0, 0, d(8), 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
-            syncBadge = UiKit.badge(context, syncStatusText, p.emerald, p)
-            row2.addView(headerBadge)
-            row2.addView(syncBadge)
-            addView(row2)
+            addView(headerBadge)
         }
         topBar.addView(logoIv)
         topBar.addView(titleCol)
 
         if (onToggleTheme != null) {
-            topBar.addView(UiKit.pillBtn(context, if (p.dark) "☀" else "🌙", p.cardAlt, p.text, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = d(6)
-                }
+            topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber).apply {
+                (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
                 setOnClickListener { onToggleTheme.invoke() }
             })
         }
-        topBar.addView(UiKit.pillBtn(context, "↻", p.cardAlt, p.cyan, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = d(6)
-            }
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, p.cardAlt, p.cyan).apply {
+            (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
             setOnClickListener { refreshAll(showToast = true) }
         })
-        topBar.addView(UiKit.pillBtn(context, closeLabel, p.rose, Color.WHITE, compact = true).apply {
-            setOnClickListener { onLogoutOrClose() }
-        })
+        if (closeLabel == "Sign Out") {
+            topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_logout, Color.argb(40, 251, 113, 133), p.rose).apply {
+                setOnClickListener { onLogoutOrClose() }
+            })
+        } else {
+            topBar.addView(UiKit.pillBtn(context, "Close", p.rose, Color.WHITE, compact = true).apply {
+                setOnClickListener { onLogoutOrClose() }
+            })
+        }
         rootLayout.addView(topBar)
+
+        // Slim Full-Width Cloud Sync Strip
+        val syncStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(20, 56, 189, 248))
+            setPadding(d(14), d(5), d(14), d(5))
+        }
+        syncBadge = TextView(context).apply {
+            text = syncStatusText
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.emerald)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        syncStrip.addView(syncBadge)
+        syncStrip.addView(TextView(context).apply {
+            text = "AES-CTR Encrypted"
+            textSize = 10.5f
+            setTextColor(p.muted)
+        })
+        rootLayout.addView(syncStrip)
+        rootLayout.addView(UiKit.hairlineDivider(context, p))
 
         bodyContainer = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         rootLayout.addView(bodyContainer)
+        rootLayout.addView(UiKit.hairlineDivider(context, p))
 
-        bottomNav = BottomNavigationView(context).apply {
-            setBackgroundColor(p.card)
-            itemIconTintList = android.content.res.ColorStateList.valueOf(p.cyan)
-            itemTextColor = android.content.res.ColorStateList.valueOf(p.text)
-            menu.add(0, 0, 0, "Vault").setIcon(android.R.drawable.ic_menu_agenda)
-            menu.add(0, 1, 1, "ID Card").setIcon(android.R.drawable.ic_menu_myplaces)
-            menu.add(0, 2, 2, "Studio").setIcon(android.R.drawable.ic_menu_edit)
-            menu.add(0, 3, 3, "Billing").setIcon(android.R.drawable.ic_menu_info_details)
+        bottomNav = UiKit.styledBottomNav(context, p).apply {
+            menu.add(0, 0, 0, "Vault").setIcon(R.drawable.ic_nav_vault)
+            menu.add(0, 1, 1, "ID Card").setIcon(R.drawable.ic_nav_card)
+            menu.add(0, 2, 2, "Studio").setIcon(R.drawable.ic_nav_studio)
+            menu.add(0, 3, 3, "Billing").setIcon(R.drawable.ic_nav_billing)
             setOnItemSelectedListener { item ->
                 currentTab = item.itemId
                 renderCurrentTab()
@@ -248,13 +271,6 @@ class CustomerVaultPresenter(
         if (::syncBadge.isInitialized) {
             syncBadge.text = text
             syncBadge.setTextColor(color)
-            syncBadge.background = UiKit.roundedBg(
-                Color.argb(36, Color.red(color), Color.green(color), Color.blue(color)),
-                color,
-                20,
-                1,
-                context,
-            )
         }
     }
 
@@ -290,35 +306,41 @@ class CustomerVaultPresenter(
             setPadding(d(14), d(12), d(14), d(24))
         }
 
-        // Upload & Folder Action Row
-        val actRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Quick 2x2 Action Grid (never cramped)
+        val actGrid = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(10) }
         }
-        val btns = listOf(
-            Triple("↑ File", p.cyan) {
-                requestFilePick { name, bytes -> openUploadConfirmDialog(name, bytes) }
-            },
-            Triple("📷 Camera", p.indigo) {
-                requestCameraCapture { name, bytes -> openUploadConfirmDialog(name, bytes) }
-            },
-            Triple("🖼 Photo", p.emerald) {
-                requestGalleryPick { name, bytes -> openUploadConfirmDialog(name, bytes) }
-            },
-            Triple("+ Folder", p.amber) { openNewFolderDialog() },
-        )
-        btns.forEachIndexed { idx, (label, color, action) ->
-            actRow.addView(UiKit.pillBtn(context, label, color, Color.WHITE, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < btns.lastIndex) rightMargin = d(6)
-                }
-                setOnClickListener { action() }
-            })
+        val rowA = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(6) }
         }
-        col.addView(actRow)
+        rowA.addView(UiKit.pillBtn(context, "Upload File", p.cyan, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { requestFilePick { name, bytes -> openUploadConfirmDialog(name, bytes) } }
+        })
+        rowA.addView(UiKit.pillBtn(context, "Scan Camera", p.indigo, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { requestCameraCapture { name, bytes -> openUploadConfirmDialog(name, bytes) } }
+        })
+        val rowB = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        rowB.addView(UiKit.pillBtn(context, "Pick Gallery", p.emerald, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { requestGalleryPick { name, bytes -> openUploadConfirmDialog(name, bytes) } }
+        })
+        rowB.addView(UiKit.pillBtn(context, "+ New Folder", p.amber, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { openNewFolderDialog() }
+        })
+        actGrid.addView(rowA)
+        actGrid.addView(rowB)
+        col.addView(actGrid)
 
         // Search + Sort Row
         val filterCard = UiKit.card(context, p, 14).apply {
@@ -344,7 +366,7 @@ class CustomerVaultPresenter(
 
         val sortSpin = Spinner(context).apply {
             val sortOpts = listOf("Sort: Newest First", "Sort: Name A → Z", "Sort: Category", "Sort: Largest First")
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, sortOpts)
+            adapter = UiKit.spinnerAdapter(context, p, sortOpts)
             setSelection(sortMode, false)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
@@ -556,30 +578,41 @@ class CustomerVaultPresenter(
         top.addView(UiKit.badge(context, if (cached) "Offline ✓" else "Cloud", if (cached) p.emerald else p.indigo, p))
         itemBox.addView(top)
 
-        // Action Pills Row
-        val actRow = LinearLayout(context).apply {
+        // Balanced 2-Row Action Pills (generous tap targets, zero text clipping)
+        val actRow1 = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, d(8), 0, 0)
+            setPadding(0, d(10), 0, 0)
         }
-        val actions = listOf(
+        listOf(
             Triple("View", p.cyan) { openDocViewer(doc) },
-            Triple("Studio", p.indigo) { jumpToStudio(doc) },
-            Triple("Edit", p.cardAlt) { openEditDocDialog(doc) },
-            Triple("Save", p.emerald) { saveDocToDevice(doc) },
-            Triple("Del", p.rose) { confirmDeleteDoc(doc, folderContainer) },
-        )
-        actions.forEachIndexed { idx, (label, bg, fn) ->
+            Triple("Edit Studio", p.indigo) { jumpToStudio(doc) },
+            Triple("Details", p.cardAlt) { openEditDocDialog(doc) },
+        ).forEachIndexed { idx, (label, bg, fn) ->
             val fg = if (bg == p.cardAlt) p.text else Color.WHITE
-            actRow.addView(UiKit.pillBtn(context, label, bg, fg, compact = true).apply {
+            actRow1.addView(UiKit.pillBtn(context, label, bg, fg, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < actions.lastIndex) rightMargin = d(4)
+                    if (idx < 2) rightMargin = d(6)
                 }
-                textSize = 11.5f
-                setPadding(d(4), d(4), d(4), d(4))
                 setOnClickListener { fn() }
             })
         }
-        itemBox.addView(actRow)
+        val actRow2 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, d(6), 0, 0)
+        }
+        listOf(
+            Triple("Download", p.emerald) { saveDocToDevice(doc) },
+            Triple("Delete", p.rose) { confirmDeleteDoc(doc, folderContainer) },
+        ).forEachIndexed { idx, (label, bg, fn) ->
+            actRow2.addView(UiKit.pillBtn(context, label, bg, Color.WHITE, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx == 0) rightMargin = d(6)
+                }
+                setOnClickListener { fn() }
+            })
+        }
+        itemBox.addView(actRow1)
+        itemBox.addView(actRow2)
         return itemBox
     }
 
@@ -653,7 +686,7 @@ class CustomerVaultPresenter(
 
         val folders = allKnownFolders()
         val catSpin = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, folders)
+            adapter = UiKit.spinnerAdapter(context, p, folders)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -715,7 +748,7 @@ class CustomerVaultPresenter(
         col.addView(tTil)
         val folders = allKnownFolders()
         val catSpin = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, folders)
+            adapter = UiKit.spinnerAdapter(context, p, folders)
             val idx = folders.indexOfFirst { it.equals(doc.optString("category"), ignoreCase = true) }
             if (idx >= 0) setSelection(idx)
             layoutParams = LinearLayout.LayoutParams(
@@ -1177,7 +1210,7 @@ class CustomerVaultPresenter(
         val docNames = editableDocs.map { "${it.optString("title")} (v${it.optInt("version_num", 1)})" }
         val selIdx = editableDocs.indexOfFirst { it.optString("doc_uid") == studioSelectedDocUid }.coerceAtLeast(0)
         val docSpin = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, docNames)
+            adapter = UiKit.spinnerAdapter(context, p, docNames)
             setSelection(selIdx, false)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {

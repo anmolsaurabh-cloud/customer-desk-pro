@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -73,59 +74,81 @@ class AdminSupportPresenter(
             )
         }
 
-        // Top Bar
+        // Clean Compact Top Bar (never squashes title)
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(p.card)
-            setPadding(d(14), d(12), d(14), d(10))
+            setPadding(d(14), d(10), d(14), d(10))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
-            layoutParams = LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(10) }
+            layoutParams = LinearLayout.LayoutParams(d(36), d(36)).apply { rightMargin = d(10) }
         }
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = d(8)
+            }
             addView(TextView(context).apply {
-                text = "${admin.optString("display_name", "Support Desk")} (${admin.optString("admin_id", "ADMIN-1")})"
-                textSize = 15f
+                text = admin.optString("display_name", "Support Desk")
+                textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(p.text)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
-            addView(UiKit.badge(context, "SUPPORT MODE • PASSWORD VAULT UNLOCK", p.cyan, p))
+            addView(TextView(context).apply {
+                text = "${admin.optString("admin_id", "ADMIN-1")} • Support Mode"
+                textSize = 12f
+                setTextColor(p.cyan)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
         }
         topBar.addView(logoIv)
         topBar.addView(titleCol)
-        topBar.addView(UiKit.pillBtn(context, if (p.dark) "☀" else "🌙", p.cardAlt, p.text, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = d(6)
-            }
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber).apply {
+            (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
             setOnClickListener { onToggleTheme() }
         })
-        topBar.addView(UiKit.pillBtn(context, "↻", p.cardAlt, p.cyan, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = d(6)
-            }
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, p.cardAlt, p.cyan).apply {
+            (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
             setOnClickListener { refreshAll(true) }
         })
-        topBar.addView(UiKit.pillBtn(context, "Out", p.rose, Color.WHITE, compact = true).apply {
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_logout, Color.argb(40, 251, 113, 133), p.rose).apply {
             setOnClickListener { onLogout() }
         })
         rootLayout.addView(topBar)
+
+        // Slim full-width Role / Security Strip
+        val roleStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(24, 56, 189, 248))
+            setPadding(d(14), d(6), d(14), d(6))
+        }
+        roleStrip.addView(TextView(context).apply {
+            text = "SUPPORT ACCESS  •  Customer Password Required for Vault Unlock"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.cyan)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        rootLayout.addView(roleStrip)
+        rootLayout.addView(UiKit.hairlineDivider(context, p))
 
         bodyContainer = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         rootLayout.addView(bodyContainer)
+        rootLayout.addView(UiKit.hairlineDivider(context, p))
 
-        bottomNav = BottomNavigationView(context).apply {
-            setBackgroundColor(p.card)
-            itemIconTintList = android.content.res.ColorStateList.valueOf(p.cyan)
-            itemTextColor = android.content.res.ColorStateList.valueOf(p.text)
-            menu.add(0, 0, 0, "Customers").setIcon(android.R.drawable.ic_menu_myplaces)
-            menu.add(0, 1, 1, "Tasks").setIcon(android.R.drawable.ic_menu_agenda)
-            menu.add(0, 2, 2, "Payments").setIcon(android.R.drawable.ic_menu_manage)
+        bottomNav = UiKit.styledBottomNav(context, p).apply {
+            menu.add(0, 0, 0, "Customers").setIcon(R.drawable.ic_nav_customers)
+            menu.add(0, 1, 1, "Tasks").setIcon(R.drawable.ic_nav_tasks)
+            menu.add(0, 2, 2, "Payments").setIcon(R.drawable.ic_nav_payments)
             setOnItemSelectedListener { item ->
                 currentTab = item.itemId
                 renderTab()
@@ -180,6 +203,20 @@ class AdminSupportPresenter(
             setPadding(d(14), d(12), d(14), d(24))
         }
 
+        // Dashboard Overview KPI Strip
+        val pendingCount = tasks.count { it.optString("status") != "completed" }
+        val kpiRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(10) }
+        }
+        kpiRow.addView(UiKit.kpiTile(context, p, "Customers", "${customers.size}", p.cyan))
+        kpiRow.addView(UiKit.kpiTile(context, p, "Pending Tasks", "$pendingCount", p.amber))
+        kpiRow.addView(UiKit.kpiTile(context, p, "Collected", "₹%.0f".format(totalCollection), p.emerald))
+        col.addView(kpiRow)
+
         val topBtns = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -191,7 +228,7 @@ class AdminSupportPresenter(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
             setOnClickListener { openNewCustomerDialog() }
         })
-        topBtns.addView(UiKit.pillBtn(context, "🗑 Trash (30 Days)", p.cardAlt, p.amber, compact = true).apply {
+        topBtns.addView(UiKit.pillBtn(context, "Trash (30 Days)", p.cardAlt, p.amber, compact = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { openTrashDialog() }
         })
@@ -245,21 +282,44 @@ class AdminSupportPresenter(
                 orientation = LinearLayout.VERTICAL
                 setPadding(d(14), d(12), d(14), d(12))
             }
-            inner.addView(TextView(context).apply {
-                text = "${c.optString("full_name")}  [${c.optString("user_id")}]"
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(p.text)
-            })
-            inner.addView(TextView(context).apply {
-                text = "${c.optString("phone", "No phone").ifBlank { "No phone" }}  •  ${c.optInt("doc_count", 0)} docs"
-                textSize = 12.5f
-                setTextColor(p.muted)
-                setPadding(0, d(3), 0, d(8))
-            })
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(UiKit.pillBtn(context, "🔓 Unlock Vault (Password)", p.cyan, Color.WHITE, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f).apply { rightMargin = d(6) }
+            val headerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val avatar = UiKit.avatarView(context, c.optString("full_name"), c.optString("photo_base64"), p.cyan, 44).apply {
+                (layoutParams as LinearLayout.LayoutParams).rightMargin = d(12)
+            }
+            val infoCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(context).apply {
+                    text = c.optString("full_name")
+                    textSize = 15.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(p.text)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                addView(TextView(context).apply {
+                    val ph = c.optString("phone", "No phone").ifBlank { "No phone" }
+                    text = "${c.optString("user_id")}  •  $ph  •  ${c.optInt("doc_count", 0)} docs"
+                    textSize = 12f
+                    setTextColor(p.muted)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, d(2), 0, 0)
+                })
+            }
+            headerRow.addView(avatar)
+            headerRow.addView(infoCol)
+            inner.addView(headerRow)
+
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, d(10), 0, 0)
+            }
+            row.addView(UiKit.pillBtn(context, "Unlock Vault", p.cyan, Color.WHITE, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f).apply { rightMargin = d(8) }
                 setOnClickListener { promptUnlockCustomer(c) }
             })
             row.addView(UiKit.pillBtn(context, "Trash", p.rose, Color.WHITE, compact = true).apply {
@@ -496,7 +556,7 @@ class AdminSupportPresenter(
         }
         val labels = listOf("— General / Unassigned —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
         val cSpin = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, labels)
+            adapter = UiKit.spinnerAdapter(context, p, labels)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -595,7 +655,7 @@ class AdminSupportPresenter(
         }
         val cLabels = listOf("— Select Customer —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
         val cSpin = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, cLabels)
+            adapter = UiKit.spinnerAdapter(context, p, cLabels)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -614,7 +674,7 @@ class AdminSupportPresenter(
             val tLabels = listOf("General / Account Payment") + filteredTasks.map {
                 "${it.optString("title")} (₹${it.optDouble("total_payable", it.optDouble("amount", 0.0))})"
             }
-            tSpin.adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, tLabels)
+            tSpin.adapter = UiKit.spinnerAdapter(context, p, tLabels)
         }
         cSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = syncTaskSpin()

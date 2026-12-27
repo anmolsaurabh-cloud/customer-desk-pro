@@ -1,6 +1,7 @@
 package com.customerdesk.pro
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -17,16 +18,24 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Base64
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.navigation.NavigationBarView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import org.json.JSONObject
@@ -122,11 +131,140 @@ object UiKit {
         cornerRadius = dp(ctx, if (compact) 10 else 14)
         textSize = if (compact) 12.5f else 14f
         typeface = Typeface.DEFAULT_BOLD
+        minWidth = 0
+        minimumWidth = 0
         minHeight = dp(ctx, if (compact) 38 else 46)
+        minimumHeight = dp(ctx, if (compact) 38 else 46)
         insetTop = 0
         insetBottom = 0
-        setPadding(dp(ctx, if (compact) 12 else 18), dp(ctx, 6), dp(ctx, if (compact) 12 else 18), dp(ctx, 6))
+        insetLeft = 0
+        insetRight = 0
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(ctx, if (compact) 10 else 16), dp(ctx, 6), dp(ctx, if (compact) 10 else 16), dp(ctx, 6))
     }
+
+    fun iconSquareBtn(
+        ctx: Context,
+        resId: Int,
+        bgColor: Int,
+        tintColor: Int,
+        sizeDp: Int = 38,
+    ): ImageView = ImageView(ctx).apply {
+        val sz = dp(ctx, sizeDp)
+        val pad = dp(ctx, 9)
+        setImageResource(resId)
+        setColorFilter(tintColor)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        background = roundedBg(bgColor, Color.TRANSPARENT, 11, 0, ctx)
+        setPadding(pad, pad, pad, pad)
+        isClickable = true
+        isFocusable = true
+        layoutParams = LinearLayout.LayoutParams(sz, sz)
+    }
+
+    fun avatarView(ctx: Context, name: String, photoBase64: String?, accent: Int, sizeDp: Int = 44): ImageView =
+        ImageView(ctx).apply {
+            val sz = dp(ctx, sizeDp)
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            val decoded = decodeDataUrlBitmap(photoBase64)
+            val out = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            val cx = sz / 2f
+            val cy = sz / 2f
+            val bgP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(46, Color.red(accent), Color.green(accent), Color.blue(accent))
+            }
+            c.drawCircle(cx, cy, cx, bgP)
+            val strokeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpf(ctx, 1.5f)
+                color = accent
+            }
+            c.drawCircle(cx, cy, cx - dpf(ctx, 1f), strokeP)
+            if (decoded != null) {
+                val path = android.graphics.Path().apply { addCircle(cx, cy, cx - dpf(ctx, 2f), android.graphics.Path.Direction.CW) }
+                c.save()
+                c.clipPath(path)
+                c.drawBitmap(decoded, null, RectF(0f, 0f, sz.toFloat(), sz.toFloat()), null)
+                c.restore()
+            } else {
+                val initials = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(2)
+                    .joinToString("") { it.first().uppercaseChar().toString() }.ifEmpty { "CU" }
+                val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = accent
+                    textSize = sz * 0.36f
+                    isFakeBoldText = true
+                    textAlign = Paint.Align.CENTER
+                }
+                c.drawText(initials, cx, cy - (tp.descent() + tp.ascent()) / 2f, tp)
+            }
+            setImageBitmap(out)
+        }
+
+    fun applySystemBars(activity: Activity, dark: Boolean) {
+        val barColor = if (dark) Color.parseColor("#0B1222") else Color.parseColor("#FFFFFF")
+        val bgColor = if (dark) Color.parseColor("#070B14") else Color.parseColor("#EFF6FF")
+        activity.window.statusBarColor = barColor
+        activity.window.navigationBarColor = barColor
+        activity.window.decorView.setBackgroundColor(bgColor)
+        WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    fun attachSafeInsets(target: View) {
+        ViewCompat.setOnApplyWindowInsetsListener(target) { v, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            insets
+        }
+        ViewCompat.requestApplyInsets(target)
+    }
+
+    fun styledBottomNav(ctx: Context, p: Palette): BottomNavigationView = BottomNavigationView(ctx).apply {
+        setBackgroundColor(p.card)
+        labelVisibilityMode = NavigationBarView.LABEL_VISIBILITY_LABELED
+        itemIconTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(p.cyan, p.muted),
+        )
+        itemTextColor = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(p.cyan, p.muted),
+        )
+        itemActiveIndicatorColor = ColorStateList.valueOf(
+            Color.argb(40, Color.red(p.cyan), Color.green(p.cyan), Color.blue(p.cyan)),
+        )
+    }
+
+    fun hairlineDivider(ctx: Context, p: Palette): View = View(ctx).apply {
+        setBackgroundColor(p.border)
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 1))
+    }
+
+    fun spinnerAdapter(ctx: Context, p: Palette, items: List<String>): android.widget.ArrayAdapter<String> =
+        object : android.widget.ArrayAdapter<String>(ctx, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getView(position, convertView, parent) as TextView)
+                tv.setTextColor(p.text)
+                tv.textSize = 13.5f
+                tv.setPadding(dp(ctx, 10), dp(ctx, 10), dp(ctx, 10), dp(ctx, 10))
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getDropDownView(position, convertView, parent) as TextView)
+                tv.setBackgroundColor(p.card)
+                tv.setTextColor(p.text)
+                tv.textSize = 14f
+                tv.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
+                return tv
+            }
+        }.apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
 
     fun badge(ctx: Context, label: String, accent: Int, p: Palette): TextView = TextView(ctx).apply {
         text = label

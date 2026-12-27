@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,10 +76,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         cache = LocalVaultCache(this)
         api = PortalApiClient()
         hostContainer = FrameLayout(this)
         setContentView(hostContainer)
+        UiKit.attachSafeInsets(hostContainer)
+        UiKit.applySystemBars(this, cache.isDarkMode)
 
         val saved = cache.loadSession()
         if (saved != null) {
@@ -154,6 +158,7 @@ class MainActivity : AppCompatActivity() {
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun showLoginScreen() {
+        UiKit.applySystemBars(this, cache.isDarkMode)
         val p = UiKit.palette(cache.isDarkMode)
         val d = { v: Int -> UiKit.dp(this, v) }
         hostContainer.removeAllViews()
@@ -163,26 +168,32 @@ class MainActivity : AppCompatActivity() {
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(d(22), d(42), d(22), d(32))
+            setPadding(d(22), d(28), d(22), d(32))
         }
 
         // Stylish Brand Emblem
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
-            layoutParams = LinearLayout.LayoutParams(d(84), d(84)).apply { bottomMargin = d(12) }
+            layoutParams = LinearLayout.LayoutParams(d(78), d(78)).apply { bottomMargin = d(10) }
         }
         outer.addView(logo)
+        outer.addView(UiKit.badge(this, "ENCRYPTED PRIVATE VAULT • v2.5", p.cyan, p).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+        })
         outer.addView(TextView(this).apply {
             text = "Customer Desk Pro"
-            textSize = 26f
+            textSize = 25f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(p.text)
         })
         outer.addView(TextView(this).apply {
-            text = "Encrypted Cloud Vault • Offline-First Android"
+            text = "Unified Customer Vault & Support Desk"
             textSize = 13f
-            setTextColor(p.cyan)
-            setPadding(0, d(4), 0, d(24))
+            setTextColor(p.muted)
+            setPadding(0, d(3), 0, d(20))
         })
 
         // Auth Card
@@ -369,6 +380,7 @@ class MainActivity : AppCompatActivity() {
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun showCustomerWorkspace(customer: JSONObject) {
+        UiKit.applySystemBars(this, cache.isDarkMode)
         hostContainer.removeAllViews()
         val presenter = CustomerVaultPresenter(
             context = this,
@@ -395,6 +407,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAdminWorkspace(admin: JSONObject) {
+        UiKit.applySystemBars(this, cache.isDarkMode)
         hostContainer.removeAllViews()
         val presenter = AdminSupportPresenter(
             context = this,
@@ -436,10 +449,13 @@ class MainActivity : AppCompatActivity() {
             closeLabel = "Close Vault",
         )
         dlg.setContentView(presenter.buildRootView())
-        dlg.window?.setLayout(
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-        )
+        dlg.window?.let {
+            WindowCompat.setDecorFitsSystemWindows(it, true)
+            it.setLayout(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
         dlg.show()
     }
 }
