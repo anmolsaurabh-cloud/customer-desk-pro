@@ -50,6 +50,8 @@
       </div>
       <div class="topbar-actions">
         <button id="adm-new-cust-btn" class="btn btn-primary hidden">+ New Customer</button>
+        <button id="adm-manage-btn" class="btn btn-ghost hidden">Manage Admins</button>
+        <button id="adm-trash-btn" class="btn btn-ghost">Trash (30 Days)</button>
         <button id="adm-logout-btn" class="btn btn-danger-soft">Sign Out</button>
       </div>
     </header>
@@ -110,6 +112,51 @@
       <p class="muted" id="adm-scope-note">Role-based access enforced by backend.</p>
       <div id="adm-list" class="doc-list" style="margin-top:14px"></div>
     </section>
+  </div>
+
+  <!-- 2nd Master Password Popup (ADMIN-2) -->
+  <div id="adm-p2-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head"><strong>ADMIN-2 — 2nd Master Password</strong></div>
+      <form id="adm-p2-form" class="sec-form">
+        <label class="field"><span>Enter Password 2</span><input id="adm-p2-input" type="password" placeholder="2nd Master Password" required /></label>
+        <button type="submit" class="btn btn-primary">Unlock ADMIN-2</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Manage Admins Modal (ADMIN-2) -->
+  <div id="adm-manage-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong>Manage ADMIN-1 / ADMIN-2</strong>
+        <button id="adm-manage-close" class="btn btn-ghost sm">Close</button>
+      </div>
+      <form id="adm-manage-form" class="sec-form">
+        <label class="field"><span>Target Admin</span><select id="ma-target"><option value="ADMIN-1">ADMIN-1</option><option value="ADMIN-2">ADMIN-2</option></select></label>
+        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-u" type="checkbox" style="width:auto" /><span>Change Username</span></label>
+        <input id="ma-uid" type="text" placeholder="New Admin Username" disabled />
+        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p1" type="checkbox" style="width:auto" /><span>Change Password 1</span></label>
+        <input id="ma-p1" type="password" placeholder="New Password 1" disabled />
+        <div id="ma-p2-wrap" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+          <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p2" type="checkbox" style="width:auto" /><span>Change Password 2</span></label>
+          <input id="ma-p2" type="password" placeholder="New Password 2" disabled />
+        </div>
+        <div id="ma-status" class="upload-status hidden"></div>
+        <button type="submit" class="btn btn-primary">Save Changes</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Trash / 30-Day Recovery Modal -->
+  <div id="adm-trash-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong>Trash — Recover Deleted Customers (30 Days)</strong>
+        <button id="adm-trash-close" class="btn btn-ghost sm">Close</button>
+      </div>
+      <div id="adm-trash-list" class="doc-list"></div>
+    </div>
   </div>
 
   <!-- New Customer Modal (ADMIN-2) -->
@@ -199,7 +246,19 @@
         });
         $("adm-role-label").textContent = `${res.admin.display_name} (${res.admin.admin_id} • ${res.admin.role})`;
         const isOwner = res.admin.admin_id === "ADMIN-2";
+        if (isOwner) {
+          await new Promise((resolve) => {
+            $("adm-p2-input").value = "";
+            $("adm-p2-modal").classList.remove("hidden");
+            $("adm-p2-form").onsubmit = (ev) => {
+              ev.preventDefault();
+              $("adm-p2-modal").classList.add("hidden");
+              resolve(true);
+            };
+          });
+        }
         $("adm-new-cust-btn").classList.toggle("hidden", !isOwner);
+        $("adm-manage-btn").classList.toggle("hidden", !isOwner);
         $("adm-owner-bar").classList.toggle("hidden", !isOwner);
         $("adm-scope-note").textContent = isOwner
           ? "Full Owner Access (ADMIN-2): create/edit customers, reset passwords, manage categories & open any vault directly."
@@ -433,6 +492,63 @@
         else if (t === "emerald") document.body.classList.add("theme-emerald");
         else if (t === "royal") document.body.classList.add("theme-royal");
       });
+    });
+
+    $("adm-manage-btn").addEventListener("click", () => {
+      $("ma-status").classList.add("hidden");
+      $("adm-manage-modal").classList.remove("hidden");
+    });
+    $("adm-manage-close").addEventListener("click", () => $("adm-manage-modal").classList.add("hidden"));
+    $("ma-target").addEventListener("change", (e) => {
+      $("ma-p2-wrap").classList.toggle("hidden", e.target.value !== "ADMIN-2");
+    });
+    $("ma-chk-u").addEventListener("change", (e) => { $("ma-uid").disabled = !e.target.checked; });
+    $("ma-chk-p1").addEventListener("change", (e) => { $("ma-p1").disabled = !e.target.checked; });
+    $("ma-chk-p2").addEventListener("change", (e) => { $("ma-p2").disabled = !e.target.checked; });
+    $("adm-manage-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const st = $("ma-status");
+      st.classList.add("hidden");
+      try {
+        await api("/api/admin/manage-admins", {
+          method: "POST",
+          body: JSON.stringify({
+            target_admin_id: $("ma-target").value,
+            new_admin_id: $("ma-chk-u").checked ? $("ma-uid").value.trim() : null,
+            new_password: $("ma-chk-p1").checked ? $("ma-p1").value : null,
+            new_password2: $("ma-chk-p2").checked ? $("ma-p2").value : null,
+          }),
+        });
+        st.textContent = "Updated successfully!";
+        st.classList.remove("hidden");
+      } catch (err) {
+        st.textContent = err.message;
+        st.classList.add("err");
+        st.classList.remove("hidden");
+      }
+    });
+
+    $("adm-trash-close").addEventListener("click", () => $("adm-trash-modal").classList.add("hidden"));
+    $("adm-trash-btn").addEventListener("click", async () => {
+      const data = await api("/api/admin/customers/trash");
+      const box = $("adm-trash-list");
+      box.innerHTML = "";
+      const list = data.customers || [];
+      if (!list.length) {
+        box.innerHTML = `<div class="empty-state">Trash is empty.</div>`;
+      } else {
+        for (const c of list) {
+          const row = document.createElement("div");
+          row.className = "doc-item";
+          row.innerHTML = `<div class="doc-info"><div class="doc-title">${c.full_name}</div><div class="doc-meta"><span class="cat-tag">${c.user_id}</span><span>Deleted: ${(c.deleted_at || "").slice(0,10)}</span></div></div><button class="btn btn-primary sm">Restore</button>`;
+          row.querySelector("button").onclick = async () => {
+            await api(`/api/admin/customers/${c.id}/restore`, { method: "POST", body: JSON.stringify({}) });
+            row.remove();
+          };
+          box.appendChild(row);
+        }
+      }
+      $("adm-trash-modal").classList.remove("hidden");
     });
 
     $("adm-logout-btn").addEventListener("click", async () => {
