@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: customer-desk-portal
+    runtime: docker
+    dockerfilePath: ./portal/Dockerfile
+    dockerContext: .
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: PORTAL_DATA_DIR
+        value: /data
+      - key: PORTAL_SECURE_COOKIE
+        value: "1"
+      - key: PORTAL_SEED_DEMO
+        value: "0"
+      - key: PORTAL_SECRET_KEY
+        generateValue: true
+      - key: PORTAL_ADMIN_KEY
+        generateValue: true
+    disk:
+      name: portal-vault-data
+      mountPath: /data
+      sizeGB: 5

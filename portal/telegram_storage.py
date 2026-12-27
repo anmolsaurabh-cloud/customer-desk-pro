@@ -1,0 +1,186 @@
+"""Dual Telegram Bot API + Offline Local Backup Storage Engine.
+
+Zero external dependencies (uses Python stdlib urllib.request).
+100% hidden from customers: the portal backend proxies all uploads and downloads
+so customers never see Telegram tokens, channel IDs, or Telegram URLs.
+
+Environment variables (all optional; offline local storage always works):
+- TG_PRIMARY_BOT_TOKEN
+- TG_PRIMARY_CHAT_ID
+- TG_BACKUP_BOT_TOKEN
+- TG_BACKUP_CHAT_ID
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+def _multipart_body(fields: dict[str, str], file_field: str, filename: str, data: bytes) -> tuple[bytes, str]:
+    boundary = f"----CDPVault{secrets.token_hex(12)}"
+    parts: list[bytes] = []
+    for k, v in fields.items():
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    parts.append(data)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+class TelegramBotBackend:
+    """Thin Telegram Bot API client for storing/fetching private vault documents."""
+
+    def __init__(self, bot_token: str, chat_id: str, label: str = "primary") -> None:
+        self.bot_token = (bot_token or "").strip()
+        self.chat_id = (chat_id or "").strip()
+        self.label = label
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.bot_token and self.chat_id)
+
+    def _api_url(self, method: str) -> str:
+        return f"https://api.telegram.org/bot{self.bot_token}/{method}"
+
+    def _file_url(self, file_path: str) -> str:
+        return f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
+
+    def upload_document(self, filename: str, data: bytes, caption: str = "") -> str | None:
+        if not self.configured:
+            return None
+        fields = {"chat_id": self.chat_id}
+        if caption:
+            fields["caption"] = caption[:1000]
+        body, ctype = _multipart_body(fields, "document", filename, data)
+        req = urllib.request.Request(
+            self._api_url("sendDocument"),
+            data=body,
+            headers={"Content-Type": ctype},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if not payload.get("ok"):
+                return None
+            doc = payload.get("result", {}).get("document", {})
+            return str(doc.get("file_id") or "") or None
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return None
+
+    def download_document(self, file_id: str) -> bytes | None:
+        if not self.configured or not file_id:
+            return None
+        req = urllib.request.Request(
+            self._api_url("getFile") + f"?file_id={urllib.parse.quote(file_id)}",
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+            if not meta.get("ok"):
+                return None
+            file_path = meta.get("result", {}).get("file_path", "")
+            if not file_path:
+                return None
+            with urllib.request.urlopen(self._file_url(file_path), timeout=45) as fresp:
+                return fresp.read()
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return None
+
+
+# Import urllib.parse cleanly for download_document
+import urllib.parse  # noqa: E402
+
+
+class HybridVaultStorage:
+    """Stores every file in:
+    1) Offline Local Vault (optional mirror, always on by default)
+    2) Primary Telegram Private Channel
+    3) 2nd Backup Telegram Private Channel
+    """
+
+    def __init__(self, offline_dir: Path) -> None:
+        self.offline_dir = Path(offline_dir)
+        self.offline_dir.mkdir(parents=True, exist_ok=True)
+        self.primary = TelegramBotBackend(
+            os.environ.get("TG_PRIMARY_BOT_TOKEN", ""),
+            os.environ.get("TG_PRIMARY_CHAT_ID", ""),
+            label="primary",
+        )
+        self.backup = TelegramBotBackend(
+            os.environ.get("TG_BACKUP_BOT_TOKEN", ""),
+            os.environ.get("TG_BACKUP_CHAT_ID", ""),
+            label="backup",
+        )
+        self.save_offline = os.environ.get("PORTAL_OFFLINE_BACKUP", "1").strip() != "0"
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "offline_backup": self.save_offline,
+            "cloud_primary_configured": self.primary.configured,
+            "cloud_backup_configured": self.backup.configured,
+        }
+
+    def store(self, *, customer_id: int, doc_uid: str, ext: str, filename: str, data: bytes) -> dict[str, str]:
+        """Store bytes in offline + primary TG + backup TG. Never raises if TG is unconfigured."""
+        result = {"tg_primary_file_id": "", "tg_backup_file_id": "", "stored_name": f"{doc_uid}{ext}"}
+        if self.save_offline:
+            cust_dir = self.offline_dir / f"cust_{int(customer_id)}"
+            cust_dir.mkdir(parents=True, exist_ok=True)
+            dest = (cust_dir / result["stored_name"]).resolve()
+            if dest.parent != cust_dir.resolve():
+                raise ValueError("Unsafe storage path")
+            dest.write_bytes(data)
+
+        caption = f"{doc_uid} | CUST-{int(customer_id)} | {filename}"
+        if self.primary.configured:
+            fid = self.primary.upload_document(f"{doc_uid}{ext}", data, caption=caption)
+            if fid:
+                result["tg_primary_file_id"] = fid
+        if self.backup.configured:
+            bfid = self.backup.upload_document(f"{doc_uid}{ext}", data, caption=f"[BACKUP] {caption}")
+            if bfid:
+                result["tg_backup_file_id"] = bfid
+        return result
+
+    def retrieve(
+        self,
+        *,
+        customer_id: int,
+        stored_name: str,
+        tg_primary_file_id: str = "",
+        tg_backup_file_id: str = "",
+    ) -> bytes | None:
+        """Fetch file bytes with automatic fallback: Offline -> Primary TG -> Backup TG."""
+        cust_dir = (self.offline_dir / f"cust_{int(customer_id)}").resolve()
+        candidate = (cust_dir / stored_name).resolve()
+        if candidate.parent == cust_dir and candidate.is_file():
+            return candidate.read_bytes()
+
+        if tg_primary_file_id and self.primary.configured:
+            raw = self.primary.download_document(tg_primary_file_id)
+            if raw is not None:
+                return raw
+
+        if tg_backup_file_id and self.backup.configured:
+            raw = self.backup.download_document(tg_backup_file_id)
+            if raw is not None:
+                return raw
+
+        return None

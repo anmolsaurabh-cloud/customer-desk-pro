@@ -17,3 +17,8 @@ android-app/.kotlin/
 android-app/build/
 android-app/app/build/
 android-app/local.properties
+portal/data/
+portal/.env
+portal/data/.admin_key
+portal/data/.session_secret
+portal/data/.vault_key

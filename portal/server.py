@@ -1,0 +1,1041 @@
+"""Customer Desk Pro — Secure Cloud Customer Portal Server.
+
+Zero external dependencies: runs directly with Python 3.10+ on Linux, Windows,
+Docker, Render, Railway, or any VPS.
+
+Supports:
+- Web Portal (HttpOnly cookie session)
+- Android App / API clients (Authorization: Bearer <token>)
+- Strict per-customer document isolation
+- PBKDF2-HMAC-SHA256 password hashing, HMAC-signed tokens, login rate limiting
+- Audit logging and Admin provisioning API (X-Admin-Key)
+"""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import json
+import os
+import sys
+import urllib.parse
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+# Allow running both as `python3 -m portal.server` and `python3 portal/server.py`
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from portal.database import PortalDatabase
+from portal.doc_processor import process_image_document, render_pdf_page_png
+from portal.telegram_storage import HybridVaultStorage
+from portal.security import (
+    CONTENT_TYPES,
+    MAX_UPLOAD_BYTES,
+    LoginRateLimiter,
+    create_session_token,
+    load_or_create_secret,
+    validate_password_strength,
+    validate_upload_extension,
+    verify_password,
+    verify_session_token,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DATA_DIR = Path(os.environ.get("PORTAL_DATA_DIR", str(BASE_DIR / "data")))
+DB_PATH = DATA_DIR / "portal.db"
+STORAGE_DIR = DATA_DIR / "vault"
+
+SESSION_COOKIE = "cdp_session"
+SESSION_SECRET = load_or_create_secret("PORTAL_SECRET_KEY", DATA_DIR / ".session_secret")
+ADMIN_API_KEY = load_or_create_secret("PORTAL_ADMIN_KEY", DATA_DIR / ".admin_key")
+IS_SECURE_COOKIE = os.environ.get("PORTAL_SECURE_COOKIE", "0").strip() in ("1", "true", "yes")
+
+PORTAL_DB = PortalDatabase(DB_PATH, STORAGE_DIR)
+HYBRID_STORAGE = HybridVaultStorage(STORAGE_DIR)
+RATE_LIMITER = LoginRateLimiter(max_attempts=8, window_seconds=300)
+
+
+class PortalHandler(BaseHTTPRequestHandler):
+    server_version = "CustomerDeskPortal/2.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if os.environ.get("PORTAL_QUIET", "0") != "1":
+            super().log_message(fmt, *args)
+
+    # ── Helpers ─────────────────────────────────────────────────────────────
+
+    def _client_ip(self) -> str:
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_bytes(
+        self,
+        status: int,
+        data: bytes,
+        content_type: str,
+        *,
+        disposition: str | None = None,
+        cache: str = "no-store",
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self, max_bytes: int = MAX_UPLOAD_BYTES * 2) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        if length > max_bytes:
+            raise ValueError(f"Request body exceeds {max_bytes // (1024 * 1024)} MB limit")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _extract_token(self) -> str:
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        cookie_hdr = self.headers.get("Cookie", "")
+        if cookie_hdr:
+            jar = cookies.SimpleCookie()
+            jar.load(cookie_hdr)
+            morsel = jar.get(SESSION_COOKIE)
+            if morsel and morsel.value:
+                return morsel.value
+        return ""
+
+    def _current_customer(self) -> dict[str, Any] | None:
+        token = self._extract_token()
+        payload = verify_session_token(token, SESSION_SECRET)
+        if not payload:
+            return None
+        cid = payload.get("cid")
+        if cid is None:
+            return None
+        cust = PORTAL_DB.get_customer_public(int(cid))
+        if not cust or not cust.get("is_active"):
+            return None
+        return cust
+
+    def _require_customer(self) -> dict[str, Any] | None:
+        cust = self._current_customer()
+        if not cust:
+            self._send_json(401, {"ok": False, "error": "Authentication required. Please sign in."})
+            return None
+        return cust
+
+    def _require_admin(self) -> bool:
+        provided = self.headers.get("X-Admin-Key", "").strip()
+        if provided and hmac.compare_digest(provided, ADMIN_API_KEY):
+            return True
+        token = self._extract_token()
+        payload = verify_session_token(token, SESSION_SECRET)
+        if payload and payload.get("aid") is not None:
+            return True
+        self._send_json(403, {"ok": False, "error": "Admin authentication required."})
+        return False
+
+    def _session_cookie_header(self, token: str, clear: bool = False) -> tuple[str, str]:
+        if clear:
+            val = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        else:
+            val = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+        if IS_SECURE_COOKIE:
+            val += "; Secure"
+        return ("Set-Cookie", val)
+
+    # ── Routing ─────────────────────────────────────────────────────────────
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/health":
+            self._send_json(200, {"ok": True, "service": "customer-desk-portal", "version": "2.0.0"})
+            return
+
+        if path == "/api/me":
+            cust = self._require_customer()
+            if not cust:
+                return
+            docs = PORTAL_DB.list_documents_for_customer(cust["id"])
+            logs = PORTAL_DB.list_audit_for_customer(cust["id"], limit=15)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "customer": cust,
+                    "doc_count": len(docs),
+                    "total_bytes": sum(d["size_bytes"] for d in docs),
+                    "recent_activity": logs,
+                },
+            )
+            return
+
+        if path == "/api/documents":
+            cust = self._require_customer()
+            if not cust:
+                return
+            docs = PORTAL_DB.list_documents_for_customer(cust["id"])
+            self._send_json(200, {"ok": True, "documents": docs})
+            return
+
+        if path.startswith("/api/documents/") and path.endswith("/preview-image"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 4:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            doc_uid = parts[2]
+            doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
+            if not doc:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            fpath = PORTAL_DB.get_document_path(cust["id"], doc)
+            if not fpath:
+                self._send_json(404, {"ok": False, "error": "Stored file missing"})
+                return
+            raw = fpath.read_bytes()
+            if doc["ext"].lower() == ".pdf":
+                qs = urllib.parse.parse_qs(parsed.query)
+                page = max(1, int((qs.get("page") or ["1"])[0]))
+                try:
+                    png_bytes = render_pdf_page_png(raw, page=page, dpi=140)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": f"PDF preview failed: {exc}"})
+                    return
+                self._send_bytes(200, png_bytes, "image/png")
+                return
+            ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
+            self._send_bytes(200, raw, ctype)
+            return
+
+        if path.startswith("/api/documents/") and (path.endswith("/view") or path.endswith("/download")):
+            cust = self._require_customer()
+            if not cust:
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 4:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            doc_uid, mode = parts[2], parts[3]
+            doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
+            if not doc:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            fpath = PORTAL_DB.get_document_path(cust["id"], doc)
+            if not fpath:
+                self._send_json(404, {"ok": False, "error": "Stored file missing"})
+                return
+            raw = fpath.read_bytes()
+            ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
+            safe_name = doc["original_name"].replace('"', "")
+            disp = f'inline; filename="{safe_name}"' if mode == "view" else f'attachment; filename="{safe_name}"'
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="view" if mode == "view" else "download",
+                detail=f"{doc['doc_uid']} ({doc['original_name']})",
+                ip_addr=self._client_ip(),
+            )
+            self._send_bytes(200, raw, ctype, disposition=disp)
+            return
+
+        if path == "/api/admin/login":
+            ip = self._client_ip()
+            if not RATE_LIMITER.is_allowed(ip):
+                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            admin = PORTAL_DB.authenticate_admin(str(body.get("admin_id", "")), str(body.get("password", "")))
+            if not admin:
+                RATE_LIMITER.record_failure(ip)
+                self._send_json(401, {"ok": False, "error": "Invalid Admin ID or Password."})
+                return
+            RATE_LIMITER.reset(ip)
+            token = create_session_token({"aid": admin["id"], "admin_id": admin["admin_id"], "role": admin["role"]}, SESSION_SECRET)
+            self._send_json(
+                200,
+                {"ok": True, "token": token, "admin": admin},
+                extra_headers=[self._session_cookie_header(token)],
+            )
+            return
+
+        if path == "/api/admin/recover":
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                new_pw = str(body.get("new_password", ""))
+                validate_password_strength(new_pw)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            ok = PORTAL_DB.recover_admin_password(
+                str(body.get("admin_id", "")),
+                str(body.get("recovery_code", "")),
+                new_pw,
+            )
+            if not ok:
+                self._send_json(401, {"ok": False, "error": "Invalid Admin ID or recovery code."})
+                return
+            self._send_json(200, {"ok": True, "message": "Admin password reset successfully."})
+            return
+
+        if path == "/api/categories":
+            self._send_json(200, {"ok": True, "categories": PORTAL_DB.list_categories()})
+            return
+
+        if path == "/api/me/ledger":
+            cust = self._require_customer()
+            if not cust:
+                return
+            self._send_json(200, {"ok": True, "ledger": PORTAL_DB.get_customer_ledger(cust["id"])})
+            return
+
+        if path.startswith("/api/admin/customers/") and path.endswith("/ledger"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            self._send_json(200, {"ok": True, "ledger": PORTAL_DB.get_customer_ledger(int(parts[3]))})
+            return
+
+        if path == "/api/admin/tasks":
+            if not self._require_admin():
+                return
+            self._send_json(200, {"ok": True, "tasks": PORTAL_DB.list_tasks()})
+            return
+
+        if path == "/api/admin/payments":
+            if not self._require_admin():
+                return
+            pays = PORTAL_DB.list_payments()
+            total = sum(float(p["amount"]) for p in pays)
+            self._send_json(200, {"ok": True, "payments": pays, "total_amount": total})
+            return
+
+        if path == "/api/admin/customers":
+            if not self._require_admin():
+                return
+            self._send_json(200, {"ok": True, "customers": PORTAL_DB.list_customers(), "storage": HYBRID_STORAGE.status(), "categories": PORTAL_DB.list_categories()})
+            return
+
+        # Static web portal assets
+        if path in ("/", "/index.html"):
+            self._serve_static("index.html")
+            return
+        if path in ("/admin", "/admin/"):
+            self._serve_static("admin.html")
+            return
+        if path in ("/styles.css", "/app.js"):
+            self._serve_static(path.lstrip("/"))
+            return
+
+        self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/auth/register":
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                pw = str(body.get("password", ""))
+                validate_password_strength(pw)
+                cust = PORTAL_DB.create_customer(
+                    user_id=str(body.get("user_id", "")),
+                    full_name=str(body.get("full_name", "")),
+                    password=pw,
+                    phone=str(body.get("phone", "")),
+                    email=str(body.get("email", "")),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(409, {"ok": False, "error": f"Account already exists or invalid: {exc}"})
+                return
+            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            self._send_json(
+                201,
+                {"ok": True, "token": token, "customer": cust},
+                extra_headers=[self._session_cookie_header(token)],
+            )
+            return
+
+        if path == "/api/auth/forgot":
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                uid = str(body.get("user_id", "")).strip()
+                phone = str(body.get("phone", "")).strip()
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=None,
+                user_id=uid or "unknown",
+                action="password_reset_request",
+                detail=f"Phone: {phone or 'N/A'}",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "message": "Reset request sent to Admin. Contact support to receive your new password."})
+            return
+
+        if path == "/api/auth/login":
+            ip = self._client_ip()
+            if not RATE_LIMITER.is_allowed(ip):
+                self._send_json(429, {"ok": False, "error": "Too many failed login attempts. Try again in 5 minutes."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            user_id = str(body.get("user_id", "")).strip()
+            password = str(body.get("password", ""))
+            cust = PORTAL_DB.authenticate(user_id, password)
+            if not cust:
+                RATE_LIMITER.record_failure(ip)
+                PORTAL_DB.log_audit(
+                    customer_id=None,
+                    user_id=user_id or "unknown",
+                    action="login_failed",
+                    detail="Invalid credentials",
+                    ip_addr=ip,
+                )
+                self._send_json(401, {"ok": False, "error": "Invalid User ID or Password."})
+                return
+            RATE_LIMITER.reset(ip)
+            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="login_ok",
+                detail="Signed in to Customer Portal",
+                ip_addr=ip,
+            )
+            self._send_json(
+                200,
+                {"ok": True, "token": token, "customer": cust},
+                extra_headers=[self._session_cookie_header(token)],
+            )
+            return
+
+        if path == "/api/auth/logout":
+            self._send_json(200, {"ok": True}, extra_headers=[self._session_cookie_header("", clear=True)])
+            return
+
+        if path == "/api/me/password":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                current_pw = str(body.get("current_password", ""))
+                new_pw = str(body.get("new_password", ""))
+                validate_password_strength(new_pw)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid request"})
+                return
+            if not PORTAL_DB.authenticate(cust["user_id"], current_pw):
+                self._send_json(401, {"ok": False, "error": "Current password is incorrect."})
+                return
+            PORTAL_DB.update_password(cust["id"], new_pw)
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="password_change",
+                detail="Customer updated portal password",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "message": "Password updated successfully."})
+            return
+
+        if path == "/api/me/photo":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                photo_b64 = str(body.get("photo_base64", "")).strip()
+                if not photo_b64.startswith("data:image/"):
+                    raise ValueError("Invalid image data URL.")
+                PORTAL_DB.set_customer_photo(cust["id"], photo_b64)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "photo_base64": photo_b64})
+            return
+
+        if path.startswith("/api/documents/") and path.endswith("/process"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 4:
+                self._send_json(400, {"ok": False, "error": "Invalid document path"})
+                return
+            doc_uid = parts[2]
+            doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
+            if not doc:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            fpath = PORTAL_DB.get_document_path(cust["id"], doc)
+            if not fpath:
+                self._send_json(404, {"ok": False, "error": "Stored file missing"})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                out_fmt = str(body.get("format", "jpg"))
+                rotate_deg = int(body.get("rotate_deg", 0) or 0)
+                target_kb_raw = body.get("target_kb")
+                target_kb = int(target_kb_raw) if target_kb_raw not in (None, "", 0, "0") else None
+                brightness = float(body.get("brightness", 1.0) or 1.0)
+                contrast = float(body.get("contrast", 1.0) or 1.0)
+                saturation = float(body.get("saturation", 1.0) or 1.0)
+                sharpness = float(body.get("sharpness", 1.0) or 1.0)
+                smooth = float(body.get("smooth", 0.0) or 0.0)
+                grayscale = bool(body.get("grayscale", False))
+                crop_raw = body.get("crop_pct")
+                crop_pct = None
+                if isinstance(crop_raw, list) and len(crop_raw) == 4:
+                    crop_pct = (float(crop_raw[0]), float(crop_raw[1]), float(crop_raw[2]), float(crop_raw[3]))
+                src_bytes = fpath.read_bytes()
+                if doc["ext"].lower() == ".pdf":
+                    src_bytes = render_pdf_page_png(src_bytes, page=1, dpi=180)
+                out_bytes, new_ext = process_image_document(
+                    src_bytes,
+                    output_format=out_fmt,
+                    rotate_deg=rotate_deg,
+                    target_kb=target_kb,
+                    crop_pct=crop_pct,
+                    brightness=brightness,
+                    contrast=contrast,
+                    saturation=saturation,
+                    sharpness=sharpness,
+                    smooth=smooth,
+                    grayscale=grayscale,
+                )
+                base_stem = Path(doc["original_name"]).stem
+                new_ver_num = int(doc.get("version_num", 1)) + 1
+                new_filename = f"{base_stem}_v{new_ver_num}{new_ext}"
+                new_doc = PORTAL_DB.add_document(
+                    customer_id=cust["id"],
+                    title=f"{doc['title']} (v{new_ver_num})",
+                    category=doc["category"],
+                    original_name=new_filename,
+                    ext=new_ext,
+                    data=out_bytes,
+                    uploaded_by="customer_studio",
+                )
+                PORTAL_DB.update_document_meta(
+                    new_doc["doc_uid"],
+                    sub_category=doc.get("sub_category", ""),
+                    issue_date=doc.get("issue_date", ""),
+                    expiry_date=doc.get("expiry_date", ""),
+                )
+                stored = HYBRID_STORAGE.store(
+                    customer_id=cust["id"],
+                    doc_uid=new_doc["doc_uid"],
+                    ext=new_ext,
+                    filename=new_filename,
+                    data=out_bytes,
+                )
+                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
+                    PORTAL_DB.set_document_cloud_refs(
+                        new_doc["doc_uid"],
+                        stored["tg_primary_file_id"],
+                        stored["tg_backup_file_id"],
+                    )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Processing failed: {exc}"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="studio_process",
+                detail=f"{doc_uid} -> {new_doc['doc_uid']} ({out_fmt}, rot={rotate_deg}, kb={target_kb})",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(201, {"ok": True, "document": new_doc})
+            return
+
+        if path == "/api/documents/upload":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=MAX_UPLOAD_BYTES * 2)
+                filename = str(body.get("filename", "")).strip()
+                title = str(body.get("title", "")).strip() or filename
+                category = str(body.get("category", "General")).strip() or "General"
+                content_b64 = str(body.get("content_base64", "")).strip()
+                if "," in content_b64 and content_b64.startswith("data:"):
+                    content_b64 = content_b64.split(",", 1)[1]
+                ext = validate_upload_extension(filename)
+                raw = base64.b64decode(content_b64, validate=True)
+                if not raw:
+                    raise ValueError("Uploaded file is empty.")
+                if len(raw) > MAX_UPLOAD_BYTES:
+                    raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+                doc = PORTAL_DB.add_document(
+                    customer_id=cust["id"],
+                    title=title,
+                    category=category,
+                    original_name=filename,
+                    ext=ext,
+                    data=raw,
+                    uploaded_by="customer",
+                )
+                stored = HYBRID_STORAGE.store(
+                    customer_id=cust["id"],
+                    doc_uid=doc["doc_uid"],
+                    ext=ext,
+                    filename=filename,
+                    data=raw,
+                )
+                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
+                    PORTAL_DB.set_document_cloud_refs(
+                        doc["doc_uid"],
+                        stored["tg_primary_file_id"],
+                        stored["tg_backup_file_id"],
+                    )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Upload failed: {exc}"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="upload",
+                detail=f"{doc['doc_uid']} ({doc['original_name']}, {doc['size_bytes']} B)",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(201, {"ok": True, "document": doc})
+            return
+
+        if path == "/api/admin/login":
+            ip = self._client_ip()
+            if not RATE_LIMITER.is_allowed(ip):
+                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            admin = PORTAL_DB.authenticate_admin(str(body.get("admin_id", "")), str(body.get("password", "")))
+            if not admin:
+                RATE_LIMITER.record_failure(ip)
+                self._send_json(401, {"ok": False, "error": "Invalid Admin ID or Password."})
+                return
+            RATE_LIMITER.reset(ip)
+            token = create_session_token({"aid": admin["id"], "admin_id": admin["admin_id"], "role": admin["role"]}, SESSION_SECRET)
+            self._send_json(
+                200,
+                {"ok": True, "token": token, "admin": admin},
+                extra_headers=[self._session_cookie_header(token)],
+            )
+            return
+
+        if path == "/api/admin/recover":
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                new_pw = str(body.get("new_password", ""))
+                validate_password_strength(new_pw)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            ok = PORTAL_DB.recover_admin_password(
+                str(body.get("admin_id", "")),
+                str(body.get("recovery_code", "")),
+                new_pw,
+            )
+            if not ok:
+                self._send_json(401, {"ok": False, "error": "Invalid Admin ID or recovery code."})
+                return
+            self._send_json(200, {"ok": True, "message": "Admin password reset successfully."})
+            return
+
+        if path == "/api/admin/impersonate":
+            token = self._extract_token()
+            payload = verify_session_token(token, SESSION_SECRET)
+            if not payload or str(payload.get("admin_id", "")).upper() != "ADMIN-2":
+                self._send_json(403, {"ok": False, "error": "Only ADMIN-2 (Owner) can open vaults without customer password."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                cid = int(body.get("customer_id", 0))
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid customer_id"})
+                return
+            cust = PORTAL_DB.get_customer_public(cid)
+            if not cust:
+                self._send_json(404, {"ok": False, "error": "Customer not found"})
+                return
+            ctok = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            self._send_json(
+                200,
+                {"ok": True, "token": ctok, "customer": cust},
+                extra_headers=[self._session_cookie_header(ctok)],
+            )
+            return
+
+        if path.startswith("/api/admin/tasks/") and path.endswith("/complete"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid task ID"})
+                return
+            ok = PORTAL_DB.complete_task(int(parts[3]), "completed")
+            self._send_json(200, {"ok": ok})
+            return
+
+        if path == "/api/admin/tasks":
+            if not self._require_admin():
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                cid_raw = body.get("customer_id")
+                t = PORTAL_DB.add_task(
+                    title=str(body.get("title", "")),
+                    due_date=str(body.get("due_date", "")),
+                    amount=float(body.get("amount", 0) or 0),
+                    discount=float(body.get("discount", 0) or 0),
+                    gst_pct=float(body.get("gst_pct", 0) or 0),
+                    customer_id=int(cid_raw) if cid_raw not in (None, "", 0, "0") else None,
+                )
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(201, {"ok": True, "task": t})
+            return
+
+        if path == "/api/admin/payments":
+            if not self._require_admin():
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                p = PORTAL_DB.add_payment(
+                    amount=float(body.get("amount", 0) or 0),
+                    note=str(body.get("note", "")),
+                    paid_date=str(body.get("paid_date", "")),
+                )
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(201, {"ok": True, "payment": p})
+            return
+
+        if path == "/api/admin/categories":
+            if not self._require_admin():
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                cat = PORTAL_DB.add_category(str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(201, {"ok": True, "category": cat, "categories": PORTAL_DB.list_categories()})
+            return
+
+        if path.startswith("/api/admin/customers/") and path.endswith("/upload"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            cid = int(parts[3])
+            cust = PORTAL_DB.get_customer_public(cid)
+            if not cust:
+                self._send_json(404, {"ok": False, "error": "Customer not found"})
+                return
+            try:
+                body = self._read_json_body(max_bytes=MAX_UPLOAD_BYTES * 2)
+                filename = str(body.get("filename", "")).strip()
+                title = str(body.get("title", "")).strip() or filename
+                category = str(body.get("category", "General")).strip() or "General"
+                content_b64 = str(body.get("content_base64", "")).strip()
+                if "," in content_b64 and content_b64.startswith("data:"):
+                    content_b64 = content_b64.split(",", 1)[1]
+                ext = validate_upload_extension(filename)
+                raw = base64.b64decode(content_b64, validate=True)
+                if not raw:
+                    raise ValueError("Uploaded file is empty.")
+                if len(raw) > MAX_UPLOAD_BYTES:
+                    raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+                doc = PORTAL_DB.add_document(
+                    customer_id=cid,
+                    title=title,
+                    category=category,
+                    original_name=filename,
+                    ext=ext,
+                    data=raw,
+                    uploaded_by="admin",
+                )
+                stored = HYBRID_STORAGE.store(
+                    customer_id=cid,
+                    doc_uid=doc["doc_uid"],
+                    ext=ext,
+                    filename=filename,
+                    data=raw,
+                )
+                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
+                    PORTAL_DB.set_document_cloud_refs(
+                        doc["doc_uid"],
+                        stored["tg_primary_file_id"],
+                        stored["tg_backup_file_id"],
+                    )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Upload failed: {exc}"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cid,
+                user_id=cust["user_id"],
+                action="admin_upload",
+                detail=f"{doc['doc_uid']} ({doc['original_name']})",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(201, {"ok": True, "document": doc})
+            return
+
+        if path == "/api/me/ledger":
+            cust = self._require_customer()
+            if not cust:
+                return
+            self._send_json(200, {"ok": True, "ledger": PORTAL_DB.get_customer_ledger(cust["id"])})
+            return
+
+        if path.startswith("/api/admin/customers/") and path.endswith("/ledger"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            self._send_json(200, {"ok": True, "ledger": PORTAL_DB.get_customer_ledger(int(parts[3]))})
+            return
+
+        if path == "/api/admin/tasks":
+            if not self._require_admin():
+                return
+            self._send_json(200, {"ok": True, "tasks": PORTAL_DB.list_tasks()})
+            return
+
+        if path == "/api/admin/payments":
+            if not self._require_admin():
+                return
+            pays = PORTAL_DB.list_payments()
+            total = sum(float(p["amount"]) for p in pays)
+            self._send_json(200, {"ok": True, "payments": pays, "total_amount": total})
+            return
+
+        if path == "/api/admin/customers":
+            if not self._require_admin():
+                return
+            try:
+                body = self._read_json_body(max_bytes=32_768)
+                pw = str(body.get("password", ""))
+                validate_password_strength(pw)
+                cust = PORTAL_DB.create_customer(
+                    user_id=str(body.get("user_id", "")),
+                    full_name=str(body.get("full_name", "")),
+                    password=pw,
+                    phone=str(body.get("phone", "")),
+                    email=str(body.get("email", "")),
+                    address=str(body.get("address", "")),
+                    dob=str(body.get("dob", "")),
+                    blood_group=str(body.get("blood_group", "")),
+                    tier=str(body.get("tier", "VERIFIED MEMBER")),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(409, {"ok": False, "error": f"Could not create customer: {exc}"})
+                return
+            self._send_json(201, {"ok": True, "customer": cust})
+            return
+
+        self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/documents/"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            doc_uid = path.strip("/").split("/")[-1]
+            existing = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
+            if not existing:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                updated = PORTAL_DB.update_document_meta(
+                    doc_uid,
+                    title=body.get("title"),
+                    category=body.get("category"),
+                    sub_category=body.get("sub_category"),
+                    issue_date=body.get("issue_date"),
+                    expiry_date=body.get("expiry_date"),
+                )
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "document": updated})
+            return
+        if path.startswith("/api/admin/customers/"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 4 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            cid = int(parts[3])
+            try:
+                body = self._read_json_body(max_bytes=32_768)
+                new_pw = str(body.get("new_password", "") or "")
+                if new_pw:
+                    validate_password_strength(new_pw)
+                updated = PORTAL_DB.update_customer_by_admin(
+                    cid,
+                    user_id=body.get("user_id"),
+                    full_name=body.get("full_name"),
+                    phone=body.get("phone"),
+                    email=body.get("email"),
+                    address=body.get("address"),
+                    dob=body.get("dob"),
+                    blood_group=body.get("blood_group"),
+                    tier=body.get("tier"),
+                    new_password=new_pw or None,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(409, {"ok": False, "error": f"Update failed: {exc}"})
+                return
+            if not updated:
+                self._send_json(404, {"ok": False, "error": "Customer not found"})
+                return
+            self._send_json(200, {"ok": True, "customer": updated})
+            return
+        self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/documents/"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            doc_uid = path.strip("/").split("/")[-1]
+            ok = PORTAL_DB.delete_document_for_customer(cust["id"], doc_uid)
+            if not ok:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="delete",
+                detail=doc_uid,
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "deleted": doc_uid})
+            return
+        self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+
+    def _serve_static(self, filename: str) -> None:
+        fpath = (STATIC_DIR / filename).resolve()
+        if fpath.parent != STATIC_DIR.resolve() or not fpath.is_file():
+            self._send_json(404, {"ok": False, "error": "Asset not found"})
+            return
+        ctype = CONTENT_TYPES.get(fpath.suffix.lower(), "application/octet-stream")
+        self._send_bytes(200, fpath.read_bytes(), ctype, cache="no-cache")
+
+
+def main() -> None:
+    admins = PORTAL_DB.ensure_default_admins()
+    print(f"[portal] Dual Admin IDs ready: {', '.join(a['admin_id'] for a in admins)}")
+    if os.environ.get("PORTAL_SEED_DEMO", "1") == "1":
+        demo = PORTAL_DB.ensure_demo_customer()
+        if demo:
+            print(f"[portal] Demo account ready -> User ID: {demo['user_id']} | Password: demo1234")
+    host = os.environ.get("PORTAL_HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", os.environ.get("PORTAL_PORT", "8080")))
+    print(f"[portal] Admin API Key stored in {DATA_DIR / '.admin_key'}")
+    print(f"[portal] Serving Customer Desk Pro Cloud Portal on http://{host}:{port}")
+    server = ThreadingHTTPServer((host, port), PortalHandler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[portal] Shutting down cleanly...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Customer Desk Pro — Admin Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+
+  <main id="admin-login-view" class="auth-shell">
+    <section class="auth-card glass">
+      <div class="brand-row">
+        <div class="brand-mark">AD</div>
+        <div>
+          <h1>Admin <span class="accent">Console</span></h1>
+          <p class="subtitle">Restricted Staff Access &bull; Dual Role Security</p>
+        </div>
+      </div>
+
+      <form id="adm-login-form" style="margin-top:24px;display:flex;flex-direction:column;gap:14px">
+        <label class="field">
+          <span>Admin User ID</span>
+          <input id="adm-uid" type="text" placeholder="ADMIN-1 or ADMIN-2" required autocomplete="username" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="adm-pw" type="password" placeholder="Enter admin password" required autocomplete="current-password" />
+        </label>
+        <div id="adm-err" class="alert hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In to Admin Console</button>
+      </form>
+      <div class="auth-footer">
+        <span class="shield-dot"></span>
+        <span>ADMIN-1: Support &bull; ADMIN-2: Full Owner Access</span>
+      </div>
+    </section>
+  </main>
+
+  <div id="admin-app-view" class="portal-shell hidden">
+    <header class="topbar glass">
+      <div class="brand-row">
+        <div class="brand-mark sm">AD</div>
+        <div>
+          <strong class="topbar-title">Customer Desk <span class="accent">Admin</span></strong>
+          <span class="topbar-sub" id="adm-role-label">Authenticated</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="adm-new-cust-btn" class="btn btn-primary hidden">+ New Customer</button>
+        <button id="adm-logout-btn" class="btn btn-danger-soft">Sign Out</button>
+      </div>
+    </header>
+
+    <section id="adm-owner-bar" class="panel glass hidden" style="margin-top:16px">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <strong style="margin-right:6px">Theme Manager (ADMIN-2):</strong>
+        <button type="button" class="btn btn-ghost sm" data-theme="midnight">Midnight</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="ocean">Ocean</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="emerald">Emerald</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="royal">Royal</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="day">Daylight</button>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <strong style="margin-right:6px">Layout Manager (ADMIN-2):</strong>
+        <button type="button" class="btn btn-ghost sm" data-layout="default">Default</button>
+        <button type="button" class="btn btn-ghost sm" data-layout="compact">Compact</button>
+        <button type="button" class="btn btn-ghost sm" data-layout="stacked">Stacked</button>
+        <button type="button" class="btn btn-ghost sm" data-layout="wide">Ultra-Wide</button>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <strong style="margin-right:6px">Document Categories:</strong>
+        <input id="adm-cat-input" type="text" placeholder="New category (e.g. PAN Card)" style="width:220px;background:rgba(2,6,23,0.6);border:1px solid rgba(148,163,184,0.25);border-radius:10px;color:#f1f5f9;padding:8px 12px" />
+        <button id="adm-cat-add-btn" class="btn btn-primary sm">Add Category</button>
+        <div id="adm-cat-list" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+      </div>
+    </section>
+
+    <section class="panel glass" style="margin-top:20px">
+      <h2>Tasks, Calendar &amp; Payments</h2>
+      <p class="muted">Track due dates, customer tasks, and total collection (<strong id="adm-total-money">₹0</strong>)</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px">
+        <form id="adm-task-form" class="sec-form">
+          <h3>+ Add Task (Calendar)</h3>
+          <input id="at-title" type="text" placeholder="Task (e.g. PAN verification)" required />
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <input id="at-date" type="date" />
+            <input id="at-amt" type="number" step="0.01" placeholder="Fee ₹" />
+          </div>
+          <button type="submit" class="btn btn-primary sm">Save Task</button>
+          <div id="adm-task-list" class="doc-list" style="margin-top:8px"></div>
+        </form>
+        <form id="adm-pay-form" class="sec-form">
+          <h3>+ Record Payment</h3>
+          <input id="ap-amt" type="number" step="0.01" placeholder="Amount ₹" required />
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <input id="ap-date" type="date" />
+            <input id="ap-note" type="text" placeholder="Customer / Note" />
+          </div>
+          <button type="submit" class="btn btn-primary sm">Save Payment</button>
+          <div id="adm-pay-list" class="doc-list" style="margin-top:8px"></div>
+        </form>
+      </div>
+    </section>
+
+    <section class="panel glass" style="margin-top:20px">
+      <h2>Customers &amp; Vaults</h2>
+      <p class="muted" id="adm-scope-note">Role-based access enforced by backend.</p>
+      <div id="adm-list" class="doc-list" style="margin-top:14px"></div>
+    </section>
+  </div>
+
+  <!-- New Customer Modal (ADMIN-2) -->
+  <div id="adm-create-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong>Create New Customer</strong>
+        <button id="adm-create-close" class="btn btn-ghost sm">Close</button>
+      </div>
+      <form id="adm-create-form" class="sec-form">
+        <label class="field"><span>User ID</span><input id="ac-uid" type="text" placeholder="e.g. CUST-1003" required /></label>
+        <label class="field"><span>Full Name</span><input id="ac-name" type="text" placeholder="Customer Full Name" required /></label>
+        <label class="field"><span>Phone</span><input id="ac-phone" type="text" placeholder="+91 ..." /></label>
+        <label class="field"><span>Password</span><input id="ac-pw" type="password" placeholder="Min 6 characters" required minlength="6" /></label>
+        <div id="ac-err" class="alert hidden"></div>
+        <button type="submit" class="btn btn-primary">Create Customer</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Customer Modal (ADMIN-2) -->
+  <div id="adm-edit-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong>Edit Customer / Reset Password</strong>
+        <button id="adm-edit-close" class="btn btn-ghost sm">Close</button>
+      </div>
+      <form id="adm-edit-form" class="sec-form">
+        <input id="ae-cid" type="hidden" />
+        <label class="field"><span>User ID</span><input id="ae-uid" type="text" required /></label>
+        <label class="field"><span>Full Name</span><input id="ae-name" type="text" required /></label>
+        <label class="field"><span>Phone</span><input id="ae-phone" type="text" /></label>
+        <label class="field"><span>Email</span><input id="ae-email" type="text" /></label>
+        <label class="field"><span>Address</span><input id="ae-addr" type="text" /></label>
+        <label class="field"><span>New Password (optional)</span><input id="ae-pw" type="password" placeholder="Leave blank to keep current" /></label>
+        <div id="ae-err" class="alert hidden"></div>
+        <button type="submit" class="btn btn-primary">Save Changes</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Unlocked Full Customer Panel Modal (embedded inside /admin) -->
+  <div id="cust-docs-modal" class="modal hidden">
+    <div class="modal-card glass" style="max-width:96vw;width:1360px;height:92vh;display:flex;flex-direction:column;padding:12px">
+      <div class="modal-head" style="margin-bottom:8px">
+        <strong id="cust-docs-title">Customer Panel</strong>
+        <button id="cust-docs-close" class="btn btn-danger-soft sm">Close Panel</button>
+      </div>
+      <iframe id="cust-panel-frame" title="Customer Panel" style="flex:1;width:100%;border:none;border-radius:14px;background:#070b14"></iframe>
+    </div>
+  </div>
+
+  <!-- Customer Password Unlock Modal (ADMIN-1) -->
+  <div id="unlock-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong id="unlock-title">Unlock Customer Vault</strong>
+        <button id="unlock-close" class="btn btn-ghost sm">Close</button>
+      </div>
+      <form id="unlock-form" class="sec-form">
+        <input id="unlock-uid" type="hidden" />
+        <label class="field">
+          <span>Enter Customer Password</span>
+          <input id="unlock-pw" type="password" placeholder="Customer password" required />
+        </label>
+        <div id="unlock-err" class="alert hidden"></div>
+        <button type="submit" class="btn btn-primary">Verify &amp; Open Vault</button>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...opts });
+      const data = await res.json().catch(() => ({ ok: false, error: "Error" }));
+      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+    $("adm-login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("adm-err").classList.add("hidden");
+      try {
+        const res = await api("/api/admin/login", {
+          method: "POST",
+          body: JSON.stringify({ admin_id: $("adm-uid").value.trim(), password: $("adm-pw").value }),
+        });
+        $("adm-role-label").textContent = `${res.admin.display_name} (${res.admin.admin_id} • ${res.admin.role})`;
+        const isOwner = res.admin.admin_id === "ADMIN-2";
+        $("adm-new-cust-btn").classList.toggle("hidden", !isOwner);
+        $("adm-owner-bar").classList.toggle("hidden", !isOwner);
+        $("adm-scope-note").textContent = isOwner
+          ? "Full Owner Access (ADMIN-2): create/edit customers, reset passwords, manage categories & open any vault directly."
+          : "Support Mode (ADMIN-1): customer password required to unlock private files.";
+        const listData = await api("/api/admin/customers");
+        const catBox = $("adm-cat-list");
+        catBox.innerHTML = "";
+        for (const cat of listData.categories || []) {
+          const sp = document.createElement("span");
+          sp.className = "cat-tag";
+          sp.textContent = cat;
+          catBox.appendChild(sp);
+        }
+        const box = $("adm-list");
+        box.innerHTML = "";
+        for (const c of listData.customers || []) {
+          const row = document.createElement("div");
+          row.className = "doc-item";
+          row.innerHTML = `<div class="doc-info"><div class="doc-title"></div><div class="doc-meta"><span class="cat-tag"></span><span>${c.phone || "No phone"}</span><span>${c.doc_count || 0} docs</span></div></div><div class="doc-actions"></div>`;
+          row.querySelector(".doc-title").textContent = c.full_name;
+          row.querySelector(".cat-tag").textContent = c.user_id;
+          const actions = row.querySelector(".doc-actions");
+          if (isOwner) {
+            const editBtn = document.createElement("button");
+            editBtn.className = "btn btn-ghost sm";
+            editBtn.textContent = "Edit / Reset PW";
+            editBtn.onclick = () => {
+              $("ae-cid").value = c.id;
+              $("ae-uid").value = c.user_id;
+              $("ae-name").value = c.full_name;
+              $("ae-phone").value = c.phone || "";
+              $("ae-email").value = c.email || "";
+              $("ae-addr").value = c.address || "";
+              $("ae-pw").value = "";
+              $("ae-err").classList.add("hidden");
+              $("adm-edit-modal").classList.remove("hidden");
+            };
+            const openBtn = document.createElement("button");
+            openBtn.className = "btn btn-primary sm";
+            openBtn.textContent = "Open Vault";
+            openBtn.onclick = async () => {
+              await api("/api/admin/impersonate", {
+                method: "POST",
+                body: JSON.stringify({ customer_id: c.id }),
+              });
+              $("cust-docs-title").textContent = `${c.full_name} (${c.user_id}) — Full Customer Panel`;
+              $("cust-panel-frame").src = "/";
+              $("cust-docs-modal").classList.remove("hidden");
+            };
+            actions.append(editBtn, openBtn);
+          } else {
+            const unlockBtn = document.createElement("button");
+            unlockBtn.className = "btn btn-primary sm";
+            unlockBtn.textContent = "Unlock";
+            unlockBtn.onclick = () => {
+              $("unlock-uid").value = c.user_id;
+              $("unlock-title").textContent = `Unlock ${c.full_name} (${c.user_id})`;
+              $("unlock-pw").value = "";
+              $("unlock-err").classList.add("hidden");
+              $("unlock-modal").classList.remove("hidden");
+            };
+            actions.append(unlockBtn);
+          }
+          box.appendChild(row);
+        }
+        $("admin-login-view").classList.add("hidden");
+        $("admin-app-view").classList.remove("hidden");
+        loadTasksAndPayments().catch(() => {});
+      } catch (err) {
+        $("adm-err").textContent = err.message;
+        $("adm-err").classList.remove("hidden");
+      }
+    });
+    $("cust-docs-close").addEventListener("click", () => {
+      $("cust-panel-frame").src = "";
+      $("cust-docs-modal").classList.add("hidden");
+    });
+    $("unlock-close").addEventListener("click", () => $("unlock-modal").classList.add("hidden"));
+    $("unlock-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("unlock-err").classList.add("hidden");
+      try {
+        const res = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ user_id: $("unlock-uid").value, password: $("unlock-pw").value }),
+        });
+        $("unlock-modal").classList.add("hidden");
+        $("cust-docs-title").textContent = `${res.customer.full_name} (${res.customer.user_id}) — Full Customer Panel`;
+        $("cust-panel-frame").src = "/";
+        $("cust-docs-modal").classList.remove("hidden");
+      } catch (err) {
+        $("unlock-err").textContent = err.message;
+        $("unlock-err").classList.remove("hidden");
+      }
+    });
+    $("adm-create-close").addEventListener("click", () => $("adm-create-modal").classList.add("hidden"));
+    $("adm-edit-close").addEventListener("click", () => $("adm-edit-modal").classList.add("hidden"));
+    $("adm-new-cust-btn").addEventListener("click", () => {
+      $("ac-uid").value = ""; $("ac-name").value = ""; $("ac-phone").value = ""; $("ac-pw").value = "";
+      $("ac-err").classList.add("hidden");
+      $("adm-create-modal").classList.remove("hidden");
+    });
+    $("adm-create-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("ac-err").classList.add("hidden");
+      try {
+        await api("/api/admin/customers", {
+          method: "POST",
+          body: JSON.stringify({
+            user_id: $("ac-uid").value.trim(),
+            full_name: $("ac-name").value.trim(),
+            phone: $("ac-phone").value.trim(),
+            password: $("ac-pw").value,
+          }),
+        });
+        $("adm-create-modal").classList.add("hidden");
+        location.reload();
+      } catch (err) {
+        $("ac-err").textContent = err.message;
+        $("ac-err").classList.remove("hidden");
+      }
+    });
+    $("adm-edit-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("ae-err").classList.add("hidden");
+      try {
+        await api(`/api/admin/customers/${$("ae-cid").value}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            user_id: $("ae-uid").value.trim(),
+            full_name: $("ae-name").value.trim(),
+            phone: $("ae-phone").value.trim(),
+            email: $("ae-email").value.trim(),
+            address: $("ae-addr").value.trim(),
+            new_password: $("ae-pw").value,
+          }),
+        });
+        $("adm-edit-modal").classList.add("hidden");
+        location.reload();
+      } catch (err) {
+        $("ae-err").textContent = err.message;
+        $("ae-err").classList.remove("hidden");
+      }
+    });
+    $("adm-cat-add-btn").addEventListener("click", async () => {
+      const name = $("adm-cat-input").value.trim(); if (!name) return;
+      try {
+        const r = await api("/api/admin/categories", { method: "POST", body: JSON.stringify({ name }) });
+        $("adm-cat-input").value = "";
+        const catBox = $("adm-cat-list");
+        catBox.innerHTML = "";
+        for (const cat of r.categories || []) {
+          const sp = document.createElement("span"); sp.className = "cat-tag"; sp.textContent = cat; catBox.appendChild(sp);
+        }
+      } catch (err) { alert(err.message); }
+    });
+    async function loadTasksAndPayments() {
+      const [tr, pr] = await Promise.all([api("/api/admin/tasks"), api("/api/admin/payments")]);
+      const tl = $("adm-task-list"); tl.innerHTML = "";
+      for (const t of tr.tasks || []) {
+        const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
+        d.innerHTML = `<span><strong>${t.title}</strong></span><span class="muted">${t.due_date || "No date"} &bull; ₹${t.amount || 0}</span>`;
+        tl.appendChild(d);
+      }
+      const pl = $("adm-pay-list"); pl.innerHTML = "";
+      $("adm-total-money").textContent = `₹${Number(pr.total_amount || 0).toFixed(2)}`;
+      for (const p of pr.payments || []) {
+        const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
+        d.innerHTML = `<span><strong>₹${p.amount}</strong> &middot; ${p.note || "Payment"}</span><span class="muted">${p.paid_date || ""}</span>`;
+        pl.appendChild(d);
+      }
+    }
+    $("adm-task-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await api("/api/admin/tasks", { method: "POST", body: JSON.stringify({ title: $("at-title").value.trim(), due_date: $("at-date").value, amount: Number($("at-amt").value || 0) }) });
+      $("at-title").value = ""; $("at-amt").value = "";
+      await loadTasksAndPayments();
+    });
+    $("adm-pay-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await api("/api/admin/payments", { method: "POST", body: JSON.stringify({ amount: Number($("ap-amt").value || 0), paid_date: $("ap-date").value, note: $("ap-note").value.trim() }) });
+      $("ap-amt").value = ""; $("ap-note").value = "";
+      await loadTasksAndPayments();
+    });
+
+    document.querySelectorAll("[data-layout]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const l = btn.getAttribute("data-layout");
+        document.body.classList.remove("layout-compact", "layout-stacked", "layout-wide");
+        if (l !== "default") document.body.classList.add(`layout-${l}`);
+        localStorage.setItem("cdp_layout", l);
+      });
+    });
+
+    document.querySelectorAll("[data-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const t = btn.getAttribute("data-theme");
+        document.body.classList.remove("day-mode", "theme-ocean", "theme-emerald", "theme-royal");
+        if (t === "day") document.body.classList.add("day-mode");
+        else if (t === "ocean") document.body.classList.add("theme-ocean");
+        else if (t === "emerald") document.body.classList.add("theme-emerald");
+        else if (t === "royal") document.body.classList.add("theme-royal");
+      });
+    });
+
+    $("adm-logout-btn").addEventListener("click", async () => {
+      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      $("admin-app-view").classList.add("hidden");
+      $("admin-login-view").classList.remove("hidden");
+    });
+  </script>
+</body>
+</html>
