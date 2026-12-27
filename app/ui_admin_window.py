@@ -52,23 +52,24 @@ except ImportError:
 
 
 class _LegacySyncWorker(QThread):
-    progress = Signal(str)
-    finished_ok = Signal(dict)
-    failed = Signal(str)
+    progress_info = Signal(str, dict)
+    finished_key = Signal(str, dict)
+    failed_key = Signal(str, str)
 
-    def __init__(self, kwargs: dict) -> None:
+    def __init__(self, source_key: str, kwargs: dict) -> None:
         super().__init__()
+        self.source_key = source_key
         self._kwargs = kwargs
 
     def run(self) -> None:
         try:
             res = sync_legacy_customer_to_cloud(
                 **self._kwargs,
-                progress_cb=lambda msg: self.progress.emit(msg),
+                status_cb=lambda info: self.progress_info.emit(self.source_key, info),
             )
-            self.finished_ok.emit(res)
+            self.finished_key.emit(self.source_key, res)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed_key.emit(self.source_key, str(exc))
 
 
 class AdminPortalWindow(QDialog):
@@ -87,7 +88,9 @@ class AdminPortalWindow(QDialog):
         self.tasks: list[dict] = []
         self.legacy_db_path: Path | None = find_default_legacy_db()
         self.legacy_customers: list[dict] = []
-        self._sync_worker: _LegacySyncWorker | None = None
+        self._sync_workers: dict[str, _LegacySyncWorker] = {}
+        self._sync_states: dict[str, dict] = {}
+        self._legacy_tile_labels: dict[str, QLabel] = {}
 
         role_lbl = "Full Owner Access" if self.is_owner else "Support Mode"
         self.setWindowTitle(f"Customer Desk Pro — {self.admin_id} ({role_lbl})")
@@ -207,6 +210,10 @@ class AdminPortalWindow(QDialog):
         self.legacy_search.textChanged.connect(self._render_legacy_customers)
         ol.addWidget(self.legacy_search)
 
+        self.legacy_live_banner = QLabel("Select an old customer and click 'Assign ID / Password' — popup closes immediately while files back up in background.")
+        self.legacy_live_banner.setStyleSheet("color:#7dd3fc;background:#0b1222;border:1px solid #1e2d4a;border-radius:8px;padding:7px 10px;font-size:12px;")
+        ol.addWidget(self.legacy_live_banner)
+
         self.legacy_list = QListWidget()
         self.legacy_list.setStyleSheet(
             "QListWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
@@ -307,6 +314,86 @@ class AdminPortalWindow(QDialog):
             self.legacy_customers = []
         self._render_legacy_customers()
 
+    def _build_legacy_tile_html(self, c: dict, reg: dict, cloud_uids: dict) -> tuple[str, str | None, bool]:
+        src_key = str(c.get("source_key", ""))
+        old_uid = str(c.get("old_user_id", "")).upper()
+        docs_n = len(c.get("documents", []))
+        tasks_n = len(c.get("tasks", []))
+        pays_n = len(c.get("payments", []))
+
+        live = self._sync_states.get(src_key)
+        migrated = reg.get(src_key)
+        matched_cloud = (
+            (live.get("uid") if live else None)
+            or (migrated.get("cloud_user_id") if migrated else None)
+            or (old_uid if old_uid in cloud_uids else None)
+        )
+
+        is_pending = False
+        if live and live.get("state") in ("assigned", "syncing"):
+            uid_s = live.get("uid", old_uid)
+            d_done = int(live.get("docs_done", 0))
+            d_tot = int(live.get("docs_total", docs_n))
+            msg = live.get("text", f"Backing up {d_done}/{d_tot} files...")
+            status_html = (
+                f"<span style='color:#38bdf8;font-weight:bold'>ASSIGNED ✓ [{uid_s}]</span>"
+                f" &nbsp; <span style='color:#fbbf24;font-weight:bold'>⏳ Files Backed Up: {d_done}/{d_tot}</span>"
+            )
+            sub_line = f"{msg}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+        elif live and live.get("state") == "error":
+            is_pending = True
+            status_html = f"<span style='color:#fb7185;font-weight:bold'>SYNC FAILED — {live.get('error', 'Retry')}</span>"
+            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Click to retry"
+        elif migrated:
+            d_done = int(migrated.get("docs_uploaded", 0))
+            d_tot = int(migrated.get("docs_total", docs_n))
+            uid_s = str(migrated.get("cloud_user_id") or matched_cloud or old_uid)
+            status_html = (
+                f"<span style='color:#34d399;font-weight:bold'>ASSIGNED &amp; BACKED UP ✓ [{uid_s}]</span>"
+                f" &nbsp; <span style='color:#a7f3d0;font-weight:bold'>📦 Files: {d_done}/{d_tot} Synced</span>"
+            )
+            sub_line = (
+                f"{c.get('phone', 'No phone') or 'No phone'}  •  "
+                f"Tasks: {migrated.get('tasks_synced', tasks_n)}  •  Payments: {migrated.get('pays_synced', pays_n)}  •  Cloud ✓"
+            )
+        elif matched_cloud:
+            status_html = f"<span style='color:#34d399;font-weight:bold'>ASSIGNED ✓ [{matched_cloud}]</span>"
+            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+        else:
+            is_pending = True
+            status_html = "<span style='color:#fbbf24;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
+            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+
+        html = (
+            f"<div style='line-height:1.48'>"
+            f"<b style='color:#f8fafc;font-size:13px'>{c.get('full_name', '')}</b>"
+            f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {old_uid}]</span>"
+            f" &nbsp;&nbsp; {status_html}<br>"
+            f"<span style='color:#cbd5e1;font-size:11px'>{sub_line}</span>"
+            f"</div>"
+        )
+        return html, matched_cloud, is_pending
+
+    def _update_legacy_banner_and_tab(self, pending_cnt: int) -> None:
+        if hasattr(self, "tabs"):
+            running_n = sum(1 for s in self._sync_states.values() if s.get("state") in ("assigned", "syncing"))
+            if running_n:
+                self.tabs.setTabText(self.legacy_tab_idx, f"Old Local Customers ({running_n} Syncing)")
+            elif pending_cnt:
+                self.tabs.setTabText(self.legacy_tab_idx, f"Old Local Customers ({pending_cnt} Pending)")
+            else:
+                self.tabs.setTabText(self.legacy_tab_idx, "Old Local Customers ✓")
+        if hasattr(self, "legacy_live_banner"):
+            running_n = sum(1 for s in self._sync_states.values() if s.get("state") in ("assigned", "syncing"))
+            if running_n:
+                self.legacy_live_banner.setText(
+                    f"⚡ {running_n} customer backup(s) uploading in background — you can freely assign ID/Password to the next customer now!"
+                )
+            else:
+                self.legacy_live_banner.setText(
+                    "Select an old customer and click 'Assign ID / Password' — popup closes immediately while files back up in background."
+                )
+
     def _render_legacy_customers(self) -> None:
         if not hasattr(self, "legacy_list"):
             return
@@ -316,14 +403,14 @@ class AdminPortalWindow(QDialog):
 
         pending_cnt = 0
         self.filtered_legacy: list[dict] = []
+        self._legacy_tile_labels.clear()
         self.legacy_list.clear()
 
         for c in self.legacy_customers:
             src_key = str(c.get("source_key", ""))
             old_uid = str(c.get("old_user_id", "")).upper()
-            migrated = reg.get(src_key)
-            matched_cloud = migrated.get("cloud_user_id") if migrated else (old_uid if old_uid in cloud_uids else None)
-            if not matched_cloud:
+            html, matched_cloud, is_pending = self._build_legacy_tile_html(c, reg, cloud_uids)
+            if is_pending:
                 pending_cnt += 1
             if q and (
                 q not in str(c.get("full_name", "")).lower()
@@ -337,34 +424,40 @@ class AdminPortalWindow(QDialog):
             self.filtered_legacy.append(item_data)
 
             it = QListWidgetItem(self.legacy_list)
-            status_html = (
-                f"<span style='color:#34d399;font-weight:bold'>SYNCED ✓ [{matched_cloud}]</span>"
-                if matched_cloud
-                else "<span style='color:#fbbf24;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
-            )
-            docs_n = len(c.get("documents", []))
-            tasks_n = len(c.get("tasks", []))
-            pays_n = len(c.get("payments", []))
-            card = QLabel(
-                f"<div style='line-height:1.45'>"
-                f"<b style='color:#f8fafc;font-size:13px'>{c.get('full_name', '')}</b>"
-                f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {old_uid}]</span>"
-                f" &nbsp;&nbsp; {status_html}<br>"
-                f"<span style='color:#94a3b8;font-size:11px'>"
-                f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
-                f"</span></div>"
-            )
+            card = QLabel(html)
             card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
-            card.setMinimumHeight(62)
+            card.setMinimumHeight(64)
             sh = card.sizeHint()
-            sh.setHeight(max(66, sh.height() + 12))
+            sh.setHeight(max(68, sh.height() + 12))
             it.setSizeHint(sh)
             self.legacy_list.addItem(it)
             self.legacy_list.setItemWidget(it, card)
+            self._legacy_tile_labels[src_key] = card
 
-        if hasattr(self, "tabs"):
-            lbl = f"Old Local Customers ({pending_cnt} Pending)" if pending_cnt else "Old Local Customers"
-            self.tabs.setTabText(self.legacy_tab_idx, lbl)
+        self._update_legacy_banner_and_tab(pending_cnt)
+
+    def _refresh_single_legacy_tile(self, src_key: str) -> None:
+        lbl = self._legacy_tile_labels.get(src_key)
+        c = next((x for x in self.legacy_customers if str(x.get("source_key", "")) == src_key), None)
+        reg = load_migrated_registry()
+        cloud_uids = {str(x.get("user_id", "")).upper(): x for x in self.customers}
+        if lbl is not None and c is not None:
+            html, _, _ = self._build_legacy_tile_html(c, reg, cloud_uids)
+            lbl.setText(html)
+        pending_cnt = 0
+        for item in self.legacy_customers:
+            _, _, pnd = self._build_legacy_tile_html(item, reg, cloud_uids)
+            if pnd:
+                pending_cnt += 1
+        self._update_legacy_banner_and_tab(pending_cnt)
+
+    def _refresh_cloud_customers_quiet(self) -> None:
+        try:
+            cres = self._api("GET", "/api/admin/customers")
+            self.customers = cres.get("customers", [])
+            self._render_customers()
+        except Exception:
+            pass
 
     def backup_cloud_db_now(self) -> None:
         try:
@@ -380,9 +473,18 @@ class AdminPortalWindow(QDialog):
             QMessageBox.information(self, "Select Old Customer", "Please select an old customer from the list first.")
             return
         lc = items[idx]
+        src_key = str(lc.get("source_key", ""))
+        cur_state = self._sync_states.get(src_key, {})
+        if cur_state.get("state") in ("assigned", "syncing"):
+            QMessageBox.information(
+                self,
+                "Backup Running",
+                f"'{lc.get('full_name', '')}' is already assigned [{cur_state.get('uid', '')}] and backing up in background.\nYou can assign another customer right now!",
+            )
+            return
 
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"Assign Cloud ID & Sync — {lc.get('full_name', '')}")
+        dlg.setWindowTitle(f"Assign Cloud ID & Password — {lc.get('full_name', '')}")
         dlg.setMinimumWidth(480)
         dlg.setStyleSheet(STUDIO_QSS)
         lay = QVBoxLayout(dlg)
@@ -422,12 +524,7 @@ class AdminPortalWindow(QDialog):
         lay.addWidget(chk_ledger)
         lay.addWidget(chk_backup)
 
-        status_lbl = QLabel("Ready to assign ID/password and sync.")
-        status_lbl.setStyleSheet("color:#7dd3fc;padding:8px;background:#0b1222;border-radius:8px;")
-        status_lbl.setWordWrap(True)
-        lay.addWidget(status_lbl)
-
-        btn_go = QPushButton("Assign ID/Password && Backup to Cloud Now")
+        btn_go = QPushButton("Assign ID/Password && Start Background Backup")
         lay.addWidget(btn_go)
 
         def _start() -> None:
@@ -453,50 +550,101 @@ class AdminPortalWindow(QDialog):
                 )
                 return
 
-            btn_go.setEnabled(False)
-            status_lbl.setText("Starting encrypted sync to Cloud...")
-            worker = _LegacySyncWorker({
-                "base_url": self.base_url,
-                "token": self.token,
-                "legacy_cust": lc,
-                "assigned_user_id": uid,
-                "assigned_password": pw,
-                "full_name": ed_name.text().strip(),
-                "phone": ed_phone.text().strip(),
-                "email": ed_email.text().strip(),
-                "address": ed_addr.text().strip(),
-                "existing_cloud_customers": list(self.customers),
-                "is_owner": self.is_owner,
-                "sync_photo": chk_photo.isChecked(),
-                "sync_docs": chk_docs.isChecked(),
-                "sync_ledger": chk_ledger.isChecked(),
-                "trigger_backup": chk_backup.isChecked(),
-            })
-            self._sync_worker = worker
-            worker.progress.connect(status_lbl.setText)
+            docs_total = (
+                len([d for d in lc.get("documents", []) if Path(str(d.get("file_path") or "")).is_file()])
+                if chk_docs.isChecked()
+                else 0
+            )
+            self._sync_states[src_key] = {
+                "state": "assigned",
+                "uid": uid,
+                "docs_done": 0,
+                "docs_total": docs_total,
+                "text": f"Assigned [{uid}] • Backing up files (0/{docs_total})...",
+            }
+            dlg.accept()
+            self._refresh_single_legacy_tile(src_key)
 
-            def _ok(res: dict) -> None:
-                QMessageBox.information(
-                    dlg,
-                    "Synced to Cloud",
-                    f"Customer [{res.get('cloud_user_id')}] is now live on Cloud!\n"
-                    f"Docs uploaded: {res.get('docs_uploaded', 0)} (skipped missing: {res.get('docs_skipped', 0)})\n"
-                    f"Tasks synced: {res.get('tasks_synced', 0)} | Payments synced: {res.get('pays_synced', 0)}",
-                )
-                dlg.accept()
-                self.refresh_all()
+            worker = _LegacySyncWorker(
+                src_key,
+                {
+                    "base_url": self.base_url,
+                    "token": self.token,
+                    "legacy_cust": lc,
+                    "assigned_user_id": uid,
+                    "assigned_password": pw,
+                    "full_name": ed_name.text().strip(),
+                    "phone": ed_phone.text().strip(),
+                    "email": ed_email.text().strip(),
+                    "address": ed_addr.text().strip(),
+                    "existing_cloud_customers": list(self.customers),
+                    "is_owner": self.is_owner,
+                    "sync_photo": chk_photo.isChecked(),
+                    "sync_docs": chk_docs.isChecked(),
+                    "sync_ledger": chk_ledger.isChecked(),
+                    "trigger_backup": chk_backup.isChecked(),
+                },
+            )
+            self._sync_workers[src_key] = worker
 
-            def _err(msg: str) -> None:
-                btn_go.setEnabled(True)
-                status_lbl.setText(f"Error: {msg}")
-                QMessageBox.warning(dlg, "Sync Failed", msg)
+            def _on_progress(skey: str, info: dict) -> None:
+                st = self._sync_states.get(skey, {})
+                st.update({
+                    "state": "syncing",
+                    "uid": uid,
+                    "docs_done": info.get("docs_done", 0),
+                    "docs_total": info.get("docs_total", docs_total),
+                    "text": info.get("message", "Backing up..."),
+                })
+                self._sync_states[skey] = st
+                self._refresh_single_legacy_tile(skey)
 
-            worker.finished_ok.connect(_ok)
-            worker.failed.connect(_err)
+            def _on_done(skey: str, res: dict) -> None:
+                self._sync_states[skey] = {
+                    "state": "done",
+                    "uid": str(res.get("cloud_user_id") or uid),
+                    "docs_done": int(res.get("docs_uploaded", 0)),
+                    "docs_total": int(res.get("docs_total", docs_total)),
+                    "text": f"Assigned & Backed up {res.get('docs_uploaded', 0)}/{res.get('docs_total', docs_total)} files ✓",
+                }
+                self._sync_workers.pop(skey, None)
+                self._refresh_cloud_customers_quiet()
+                self._refresh_single_legacy_tile(skey)
+
+            def _on_fail(skey: str, msg: str) -> None:
+                self._sync_states[skey] = {
+                    "state": "error",
+                    "uid": uid,
+                    "error": msg,
+                }
+                self._sync_workers.pop(skey, None)
+                self._refresh_single_legacy_tile(skey)
+
+            worker.progress_info.connect(_on_progress)
+            worker.finished_key.connect(_on_done)
+            worker.failed_key.connect(_on_fail)
             worker.start()
 
         btn_go.clicked.connect(_start)
         dlg.exec()
+
+    def closeEvent(self, event) -> None:
+        running = [w for w in self._sync_workers.values() if w.isRunning()]
+        if running:
+            ans = QMessageBox.question(
+                self,
+                "Backup Running",
+                f"{len(running)} customer file backup(s) are still uploading to Cloud.\n"
+                "Close anyway? (Better to wait a few seconds until the tile shows Backed Up ✓)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+            for w in running:
+                w.wait(2000)
+        super().closeEvent(event)
 
     def _render_customers(self) -> None:
         from PySide6.QtWidgets import QListWidgetItem

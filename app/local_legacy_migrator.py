@@ -15,11 +15,14 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+_REGISTRY_LOCK = threading.Lock()
 
 
 def default_data_dir() -> Path:
@@ -53,20 +56,30 @@ def _registry_path() -> Path:
 
 
 def load_migrated_registry() -> dict[str, dict[str, Any]]:
-    rp = _registry_path()
-    if not rp.is_file():
-        return {}
-    try:
-        data = json.loads(rp.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _REGISTRY_LOCK:
+        rp = _registry_path()
+        if not rp.is_file():
+            return {}
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def save_migrated_record(source_key: str, info: dict[str, Any]) -> None:
-    reg = load_migrated_registry()
-    reg[source_key] = info
-    _registry_path().write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _REGISTRY_LOCK:
+        rp = _registry_path()
+        reg: dict[str, dict[str, Any]] = {}
+        if rp.is_file():
+            try:
+                loaded = json.loads(rp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    reg = loaded
+            except Exception:
+                reg = {}
+        reg[source_key] = info
+        rp.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def _resolve_legacy_file(raw_path: str, db_path: Path, customer_code: str, doc_id: Any) -> Path | None:
@@ -260,19 +273,33 @@ def sync_legacy_customer_to_cloud(
     sync_ledger: bool = True,
     trigger_backup: bool = True,
     progress_cb: Callable[[str], None] | None = None,
+    status_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Create or link the customer on Cloud, assign ID/password, and upload encrypted backup."""
 
-    def log(msg: str) -> None:
+    total_docs = (
+        len([d for d in legacy_cust.get("documents", []) if Path(str(d.get("file_path") or "")).is_file()])
+        if sync_docs
+        else 0
+    )
+
+    def emit(stage: str, msg: str, done_docs: int = 0) -> None:
         if progress_cb:
             progress_cb(msg)
+        if status_cb:
+            status_cb({
+                "stage": stage,
+                "message": msg,
+                "docs_done": done_docs,
+                "docs_total": total_docs,
+            })
 
     target_uid = assigned_user_id.strip().upper()
     existing = next((c for c in existing_cloud_customers if str(c.get("user_id", "")).upper() == target_uid), None)
 
     if existing:
         cloud_cid = int(existing["id"])
-        log(f"Found existing cloud account [{target_uid}], linking data...")
+        emit("assigning", f"Linking existing cloud ID [{target_uid}]...", 0)
         if is_owner and assigned_password:
             _http_json(
                 base_url,
@@ -288,9 +315,9 @@ def sync_legacy_customer_to_cloud(
                     "new_password": assigned_password,
                 },
             )
-            log("Updated existing cloud profile & password.")
+            emit("assigned", f"Assigned [{target_uid}] • Updating photo & files (0/{total_docs})...", 0)
     else:
-        log(f"Creating cloud account [{target_uid}]...")
+        emit("assigning", f"Assigning ID [{target_uid}] on Cloud...", 0)
         cres = _http_json(
             base_url,
             token,
@@ -306,23 +333,28 @@ def sync_legacy_customer_to_cloud(
             },
         )
         cloud_cid = int(cres["customer"]["id"])
+        emit("assigned", f"Assigned [{target_uid}] • Backing up files (0/{total_docs})...", 0)
 
     if sync_photo:
         data_url = _photo_data_url(legacy_cust)
         if data_url:
-            log("Encrypting & uploading ID Card portrait...")
+            emit("photo", f"Assigned [{target_uid}] • Backing up ID photo (0/{total_docs} docs)...", 0)
             _http_json(base_url, token, "POST", f"/api/admin/customers/{cloud_cid}/photo", {"photo_base64": data_url})
 
     docs_uploaded = 0
     docs_skipped = 0
     if sync_docs:
         docs = legacy_cust.get("documents", [])
-        for idx, doc in enumerate(docs, 1):
+        for doc in docs:
             fp = Path(str(doc.get("file_path") or ""))
             if not fp.is_file():
                 docs_skipped += 1
                 continue
-            log(f"Uploading document {idx}/{len(docs)}: {doc.get('title', fp.name)}...")
+            emit(
+                "uploading",
+                f"Backing up file {docs_uploaded + 1}/{total_docs}: {doc.get('title', fp.name)}...",
+                docs_uploaded,
+            )
             raw = fp.read_bytes()
             _http_json(
                 base_url,
@@ -340,12 +372,13 @@ def sync_legacy_customer_to_cloud(
                 timeout=60,
             )
             docs_uploaded += 1
+            emit("uploading", f"Backed up {docs_uploaded}/{total_docs} files...", docs_uploaded)
 
     tasks_synced = 0
     pays_synced = 0
     if sync_ledger:
         for t in legacy_cust.get("tasks", []):
-            log(f"Syncing task: {t.get('title', 'Task')}...")
+            emit("ledger", f"Backed up {docs_uploaded}/{total_docs} files • Syncing task: {t.get('title', 'Task')}...", docs_uploaded)
             tres = _http_json(
                 base_url,
                 token,
@@ -367,7 +400,7 @@ def sync_legacy_customer_to_cloud(
         for p_item in legacy_cust.get("payments", []):
             amt = float(p_item.get("amount") or 0)
             if amt > 0:
-                log(f"Syncing payment ₹{amt}...")
+                emit("ledger", f"Backed up {docs_uploaded}/{total_docs} files • Syncing payment ₹{amt}...", docs_uploaded)
                 _http_json(
                     base_url,
                     token,
@@ -383,7 +416,7 @@ def sync_legacy_customer_to_cloud(
                 pays_synced += 1
 
     if trigger_backup:
-        log("Backing up encrypted vault database to Dual Telegram...")
+        emit("backup_db", f"Backed up {docs_uploaded}/{total_docs} files • Saving DB snapshot...", docs_uploaded)
         try:
             _http_json(base_url, token, "POST", "/api/admin/backup-db", {}, timeout=60)
         except Exception:
@@ -394,11 +427,12 @@ def sync_legacy_customer_to_cloud(
         "cloud_user_id": target_uid,
         "full_name": full_name.strip(),
         "docs_uploaded": docs_uploaded,
+        "docs_total": total_docs,
         "docs_skipped": docs_skipped,
         "tasks_synced": tasks_synced,
         "pays_synced": pays_synced,
         "synced_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }
     save_migrated_record(str(legacy_cust.get("source_key") or target_uid), rec)
-    log(f"Done! [{target_uid}] backed up & synced.")
+    emit("done", f"Assigned & Backed up {docs_uploaded}/{total_docs} files", docs_uploaded)
     return rec
