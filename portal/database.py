@@ -115,6 +115,11 @@ class PortalDatabase:
                     paid_date TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS portal_settings (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL
+                );
                 """
             )
             # Safe migrations for existing databases
@@ -142,6 +147,21 @@ class PortalDatabase:
                     "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
                     (default_cat, utc_now_iso()),
                 )
+
+    def get_or_create_setting(self, key: str, generator) -> str:
+        """Persist secrets/config in the primary DB (survives Render ephemeral disk wipes)."""
+        clean_key = (key or "").strip()
+        with self._connect() as conn:
+            row = conn.execute("SELECT v FROM portal_settings WHERE k = ?", (clean_key,)).fetchone()
+            if row and row["v"]:
+                return str(row["v"])
+            val = str(generator()).strip()
+            conn.execute(
+                "INSERT OR IGNORE INTO portal_settings (k, v) VALUES (?, ?)",
+                (clean_key, val),
+            )
+            row2 = conn.execute("SELECT v FROM portal_settings WHERE k = ?", (clean_key,)).fetchone()
+            return str(row2["v"]) if row2 and row2["v"] else val
 
     def create_customer(
         self,
@@ -179,7 +199,7 @@ class PortalDatabase:
             return None
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM customers WHERE user_id = ? COLLATE NOCASE",
+                "SELECT * FROM customers WHERE LOWER(user_id) = LOWER(?)",
                 (uid,),
             ).fetchone()
         if not row or not int(row["is_active"]):
@@ -199,7 +219,7 @@ class PortalDatabase:
     def get_customer_by_user_id(self, user_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM customers WHERE user_id = ? COLLATE NOCASE",
+                "SELECT * FROM customers WHERE LOWER(user_id) = LOWER(?)",
                 (user_id.strip(),),
             ).fetchone()
         return self._public_customer_dict(row) if row else None
@@ -211,6 +231,7 @@ class PortalDatabase:
                 SELECT c.*, COUNT(d.id) AS doc_count
                 FROM customers c
                 LEFT JOIN documents d ON d.customer_id = c.id
+                WHERE COALESCE(c.is_active, 1) = 1
                 GROUP BY c.id
                 ORDER BY c.id DESC
                 """
@@ -268,6 +289,9 @@ class PortalDatabase:
         ext: str,
         data: bytes,
         uploaded_by: str = "customer",
+        sub_category: str = "",
+        issue_date: str = "",
+        expiry_date: str = "",
     ) -> dict[str, Any]:
         doc_uid = f"DOC-{secrets.token_hex(6).upper()}"
         safe_orig = sanitize_filename(original_name)
@@ -286,10 +310,24 @@ class PortalDatabase:
             cur = conn.execute(
                 """
                 INSERT INTO documents
-                (doc_uid, customer_id, title, category, original_name, stored_name, ext, size_bytes, uploaded_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (doc_uid, customer_id, title, category, sub_category, issue_date, expiry_date, original_name, stored_name, ext, size_bytes, uploaded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (doc_uid, int(customer_id), clean_title, clean_cat, safe_orig, stored_name, ext, len(data), uploaded_by, now),
+                (
+                    doc_uid,
+                    int(customer_id),
+                    clean_title,
+                    clean_cat,
+                    (sub_category or "").strip()[:40],
+                    (issue_date or "").strip()[:20],
+                    (expiry_date or "").strip()[:20],
+                    safe_orig,
+                    stored_name,
+                    ext,
+                    len(data),
+                    uploaded_by,
+                    now,
+                ),
             )
             doc_id = cur.lastrowid
         return self.get_document_for_customer(int(customer_id), doc_uid)  # type: ignore[return-value]
@@ -400,46 +438,72 @@ class PortalDatabase:
         password: str,
         recovery_code: str,
         role: str = "admin",
+        password2: str = "",
     ) -> dict[str, Any]:
         aid = admin_id.strip().upper()
         with self._connect() as conn:
-            existing = conn.execute("SELECT * FROM admins WHERE admin_id = ? COLLATE NOCASE", (aid,)).fetchone()
+            existing = conn.execute(
+                "SELECT * FROM admins WHERE role = ? OR LOWER(admin_id) = LOWER(?)",
+                (role, aid),
+            ).fetchone()
             if existing:
-                return {"admin_id": existing["admin_id"], "display_name": existing["display_name"], "role": existing["role"]}
+                if role == "backup_admin" and password2 and not (existing["password2_hash"] if "password2_hash" in existing.keys() else ""):
+                    conn.execute(
+                        "UPDATE admins SET password2_hash = ? WHERE id = ?",
+                        (hash_password(password2), int(existing["id"])),
+                    )
+                return self._admin_public_dict(existing)
             pw_hash = hash_password(password)
             rec_hash = hash_password(recovery_code.strip().upper())
+            pw2_hash = hash_password(password2) if password2 else ""
             conn.execute(
                 """
-                INSERT INTO admins (admin_id, display_name, role, password_hash, recovery_hash, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO admins (admin_id, display_name, role, password_hash, password2_hash, recovery_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (aid, display_name.strip() or aid, role, pw_hash, rec_hash, utc_now_iso()),
+                (aid, display_name.strip() or aid, role, pw_hash, pw2_hash, rec_hash, utc_now_iso()),
             )
-        return {"admin_id": aid, "display_name": display_name.strip() or aid, "role": role}
+            created = conn.execute("SELECT * FROM admins WHERE role = ? OR LOWER(admin_id) = LOWER(?)", (role, aid)).fetchone()
+        return self._admin_public_dict(created) if created else {"admin_id": aid, "display_name": display_name.strip() or aid, "role": role, "is_owner": role == "backup_admin"}
 
-    def ensure_default_admins(self) -> list[dict[str, str]]:
-        """Ensure 2 separate Admin IDs exist (Primary Admin + Backup Admin) with recovery codes."""
+    def ensure_default_admins(self) -> list[dict[str, Any]]:
+        """Ensure 2 separate Admin IDs exist (Support Admin-1 + Owner Admin-2) with recovery codes."""
         seeded = [
-            ("ADMIN-1", "Primary Admin", "admin1234", "REC-ALPHA-2026", "owner"),
-            ("ADMIN-2", "Backup Admin", "admin2345", "REC-BETA-2026", "backup_admin"),
+            ("ADMIN-1", "Primary Admin", "admin1234", "REC-ALPHA-2026", "owner", ""),
+            ("ADMIN-2", "Backup Admin", "admin2345", "REC-BETA-2026", "backup_admin", "master2026"),
         ]
-        out: list[dict[str, str]] = []
-        for aid, name, pw, rec, role in seeded:
-            info = self.create_or_ensure_admin(admin_id=aid, display_name=name, password=pw, recovery_code=rec, role=role)
+        out: list[dict[str, Any]] = []
+        for aid, name, pw, rec, role, pw2 in seeded:
+            info = self.create_or_ensure_admin(admin_id=aid, display_name=name, password=pw, recovery_code=rec, role=role, password2=pw2)
             out.append({"admin_id": info["admin_id"], "role": info["role"]})
         return out
+
+    def get_admin_public(self, admin_pk: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM admins WHERE id = ?", (int(admin_pk),)).fetchone()
+        return self._admin_public_dict(row) if row else None
 
     def authenticate_admin(self, admin_id: str, password: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM admins WHERE admin_id = ? COLLATE NOCASE",
+                "SELECT * FROM admins WHERE LOWER(admin_id) = LOWER(?)",
                 ((admin_id or "").strip(),),
             ).fetchone()
         if not row:
             return None
         if not verify_password(password or "", row["password_hash"]):
             return None
-        return {"id": int(row["id"]), "admin_id": row["admin_id"], "display_name": row["display_name"], "role": row["role"]}
+        return self._admin_public_dict(row)
+
+    def verify_admin_password2(self, admin_pk: int, password2: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM admins WHERE id = ?", (int(admin_pk),)).fetchone()
+        if not row:
+            return False
+        pw2_hash = row["password2_hash"] if "password2_hash" in row.keys() and row["password2_hash"] else ""
+        if not pw2_hash:
+            return False
+        return verify_password(password2 or "", str(pw2_hash))
 
     def update_admin_credentials(
         self,
@@ -449,10 +513,12 @@ class PortalDatabase:
         new_password: str | None = None,
         new_password2: str | None = None,
     ) -> dict[str, Any] | None:
+        target = (target_admin_id or "").strip()
+        target_role = "backup_admin" if target.upper() == "ADMIN-2" else ("owner" if target.upper() == "ADMIN-1" else "")
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM admins WHERE admin_id = ? COLLATE NOCASE",
-                ((target_admin_id or "").strip(),),
+                "SELECT * FROM admins WHERE LOWER(admin_id) = LOWER(?) OR (? != '' AND role = ?)",
+                (target, target_role, target_role),
             ).fetchone()
             if not row:
                 return None
@@ -462,13 +528,13 @@ class PortalDatabase:
                 conn.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (hash_password(new_password), int(row["id"])))
             if new_password2:
                 conn.execute("UPDATE admins SET password2_hash = ? WHERE id = ?", (hash_password(new_password2), int(row["id"])))
-            updated = conn.execute("SELECT id, admin_id, display_name, role FROM admins WHERE id = ?", (int(row["id"]),)).fetchone()
-        return dict(updated) if updated else None
+            updated = conn.execute("SELECT * FROM admins WHERE id = ?", (int(row["id"]),)).fetchone()
+        return self._admin_public_dict(updated) if updated else None
 
     def recover_admin_password(self, admin_id: str, recovery_code: str, new_password: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM admins WHERE admin_id = ? COLLATE NOCASE",
+                "SELECT * FROM admins WHERE LOWER(admin_id) = LOWER(?)",
                 ((admin_id or "").strip(),),
             ).fetchone()
             if not row:
@@ -480,6 +546,19 @@ class PortalDatabase:
                 (hash_password(new_password), int(row["id"])),
             )
         return True
+
+    @staticmethod
+    def _admin_public_dict(row: Any) -> dict[str, Any]:
+        aid = str(row["admin_id"])
+        role = str(row["role"])
+        is_owner = role == "backup_admin" or aid.upper() == "ADMIN-2"
+        return {
+            "id": int(row["id"]),
+            "admin_id": aid,
+            "display_name": row["display_name"],
+            "role": role,
+            "is_owner": is_owner,
+        }
 
     def set_document_cloud_refs(self, doc_uid: str, tg_primary_file_id: str, tg_backup_file_id: str) -> None:
         with self._connect() as conn:
@@ -540,7 +619,7 @@ class PortalDatabase:
             raise ValueError("Category name is required.")
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO categories (name, created_at) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
                 (clean, utc_now_iso()),
             )
         return clean
@@ -584,7 +663,7 @@ class PortalDatabase:
 
     def delete_category(self, name: str) -> bool:
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM categories WHERE name = ? COLLATE NOCASE", ((name or "").strip(),))
+            cur = conn.execute("DELETE FROM categories WHERE LOWER(name) = LOWER(?)", ((name or "").strip(),))
         return cur.rowcount > 0
 
     def add_task(
@@ -641,7 +720,15 @@ class PortalDatabase:
 
     def list_tasks(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 100").fetchall()
+            rows = conn.execute(
+                """
+                SELECT t.*, COALESCE(c.full_name, '') AS customer_name, COALESCE(c.user_id, '') AS customer_user_id
+                FROM tasks t
+                LEFT JOIN customers c ON c.id = t.customer_id
+                ORDER BY t.id DESC
+                LIMIT 100
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def add_payment(self, *, amount: float, note: str = "", paid_date: str = "", customer_id: int | None = None) -> dict[str, Any]:
@@ -657,7 +744,15 @@ class PortalDatabase:
 
     def list_payments(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM payments ORDER BY id DESC LIMIT 100").fetchall()
+            rows = conn.execute(
+                """
+                SELECT p.*, COALESCE(c.full_name, '') AS customer_name, COALESCE(c.user_id, '') AS customer_user_id
+                FROM payments p
+                LEFT JOIN customers c ON c.id = p.customer_id
+                ORDER BY p.id DESC
+                LIMIT 100
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
 
     @staticmethod

@@ -2,9 +2,12 @@
 <resources>
     <style name="Theme.CustomerDeskPro" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">#38BDF8</item>
+        <item name="colorOnPrimary">#07111F</item>
         <item name="colorSecondary">#6366F1</item>
+        <item name="colorSurface">#0E172A</item>
+        <item name="colorOnSurface">#F8FAFC</item>
         <item name="android:windowBackground">#070B14</item>
         <item name="android:statusBarColor">#070B14</item>
-        <item name="android:navigationBarColor">#070B14</item>
+        <item name="android:navigationBarColor">#0B1222</item>
     </style>
 </resources>

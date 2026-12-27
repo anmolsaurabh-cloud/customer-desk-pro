@@ -62,7 +62,11 @@ class LocalSyncQueue:
     def flush_once(self, token: str) -> dict[str, int]:
         synced = 0
         failed = 0
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "CustomerDeskPro-Desktop/2.5",
+        }
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM sync_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 25"

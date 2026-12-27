@@ -171,20 +171,48 @@ class CustomerPortalWindow(QDialog):
         )
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "User-Agent": "CustomerDeskPro-Desktop/2.5",
+        }
 
     def _api_json(self, method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_msg = f"HTTP {exc.code}"
+            try:
+                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                if err_obj.get("error"):
+                    err_msg = str(err_obj["error"])
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from exc
 
     def _api_bytes(self, path: str) -> bytes:
         if path in self._preview_cache:
             return self._preview_cache[path]
-        req = urllib.request.Request(f"{self.base_url}{path}", headers={"Authorization": f"Bearer {self.token}"}, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            headers={"Authorization": f"Bearer {self.token}", "User-Agent": "CustomerDeskPro-Desktop/2.5"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            err_msg = f"HTTP {exc.code}"
+            try:
+                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                if err_obj.get("error"):
+                    err_msg = str(err_obj["error"])
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from exc
         if "/preview-image" in path:
             self._preview_cache[path] = raw
         return raw

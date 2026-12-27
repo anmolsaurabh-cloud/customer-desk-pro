@@ -8,6 +8,7 @@ Synced live with the shared `portal/` backend (zero webview).
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 
 from PySide6.QtWidgets import (
@@ -40,7 +41,11 @@ class AdminPortalWindow(QDialog):
         self.token = token
         self.admin_info = dict(admin_info or {})
         self.admin_id = str(self.admin_info.get("admin_id", "")).upper()
-        self.is_owner = self.admin_id == "ADMIN-2"
+        self.is_owner = bool(
+            self.admin_info.get("is_owner")
+            or self.admin_info.get("role") == "backup_admin"
+            or self.admin_id == "ADMIN-2"
+        )
         self.customers: list[dict] = []
         self.tasks: list[dict] = []
 
@@ -143,13 +148,27 @@ class AdminPortalWindow(QDialog):
         self.refresh_all()
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "User-Agent": "CustomerDeskPro-Desktop/2.5",
+        }
 
     def _api(self, method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_msg = f"HTTP {exc.code}"
+            try:
+                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                if err_obj.get("error"):
+                    err_msg = str(err_obj["error"])
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from exc
 
     def refresh_all(self) -> None:
         try:
@@ -366,19 +385,33 @@ class AdminPortalWindow(QDialog):
     def new_customer(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Create New Customer")
+        dlg.setStyleSheet(STUDIO_QSS)
         form = QFormLayout(dlg)
-        u, n, ph, pw = QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
+        u, n, ph, em, addr, pw = QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
         pw.setEchoMode(QLineEdit.Password)
         form.addRow("User ID:", u)
         form.addRow("Full Name:", n)
         form.addRow("Phone:", ph)
+        form.addRow("Email:", em)
+        form.addRow("Address:", addr)
         form.addRow("Password:", pw)
         btn = QPushButton("Create")
         form.addRow("", btn)
 
         def _save() -> None:
             try:
-                self._api("POST", "/api/admin/customers", {"user_id": u.text().strip(), "full_name": n.text().strip(), "phone": ph.text().strip(), "password": pw.text()})
+                self._api(
+                    "POST",
+                    "/api/admin/customers",
+                    {
+                        "user_id": u.text().strip(),
+                        "full_name": n.text().strip(),
+                        "phone": ph.text().strip(),
+                        "email": em.text().strip(),
+                        "address": addr.text().strip(),
+                        "password": pw.text(),
+                    },
+                )
                 dlg.accept()
                 self.refresh_all()
             except Exception as exc:
@@ -393,23 +426,39 @@ class AdminPortalWindow(QDialog):
             return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Edit {cust.get('user_id', '')}")
+        dlg.setStyleSheet(STUDIO_QSS)
         form = QFormLayout(dlg)
         u = QLineEdit(str(cust.get("user_id", "")))
         n = QLineEdit(str(cust.get("full_name", "")))
         ph = QLineEdit(str(cust.get("phone", "")))
+        em = QLineEdit(str(cust.get("email", "")))
+        addr = QLineEdit(str(cust.get("address", "")))
         pw = QLineEdit()
         pw.setEchoMode(QLineEdit.Password)
         pw.setPlaceholderText("Leave blank to keep current")
         form.addRow("User ID:", u)
         form.addRow("Full Name:", n)
         form.addRow("Phone:", ph)
+        form.addRow("Email:", em)
+        form.addRow("Address:", addr)
         form.addRow("New Password:", pw)
         btn = QPushButton("Save Changes")
         form.addRow("", btn)
 
         def _save() -> None:
             try:
-                self._api("PUT", f"/api/admin/customers/{cust['id']}", {"user_id": u.text().strip(), "full_name": n.text().strip(), "phone": ph.text().strip(), "new_password": pw.text()})
+                self._api(
+                    "PUT",
+                    f"/api/admin/customers/{cust['id']}",
+                    {
+                        "user_id": u.text().strip(),
+                        "full_name": n.text().strip(),
+                        "phone": ph.text().strip(),
+                        "email": em.text().strip(),
+                        "address": addr.text().strip(),
+                        "new_password": pw.text(),
+                    },
+                )
                 dlg.accept()
                 self.refresh_all()
             except Exception as exc:

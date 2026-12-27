@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Vault Shield centered inside 66dp safe adaptive zone -->
+    <path android:pathData="M54,23 L79,33.5 V53 C79,69.5 68.5,81.5 54,86.5 C39.5,81.5 29,69.5 29,53 V33.5 L54,23 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="79"
+                android:endY="86.5"
+                android:startX="29"
+                android:startY="23"
+                android:type="linear">
+                <item android:color="#1E3A8A" android:offset="0.0" />
+                <item android:color="#0F172A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="2.8"
+        android:pathData="M54,23 L79,33.5 V53 C79,69.5 68.5,81.5 54,86.5 C39.5,81.5 29,69.5 29,53 V33.5 L54,23 Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="79"
+                android:endY="86"
+                android:startX="29"
+                android:startY="23"
+                android:type="linear">
+                <item android:color="#38BDF8" android:offset="0.0" />
+                <item android:color="#818CF8" android:offset="0.55" />
+                <item android:color="#34D399" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Inner Vault Card Accent -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.22"
+        android:pathData="M41,42 H67 A4,4 0 0,1 71,46 V60 A4,4 0 0,1 67,64 H41 A4,4 0 0,1 37,60 V46 A4,4 0 0,1 41,42 Z" />
+    <!-- Stylish "C" -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.3"
+        android:strokeLineCap="round"
+        android:pathData="M51.5,47.5 C48,44.5 42.5,45.5 41.5,51.5 C40.5,57.5 45.5,60.5 51.5,57.8" />
+    <!-- Stylish "D" -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M56,46 V59 H60.5 C64.8,59 67,56.5 67,52.5 C67,48.5 64.8,46 60.5,46 Z" />
+    <!-- Emerald Vault Dot -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M54,71 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0" />
+</vector>

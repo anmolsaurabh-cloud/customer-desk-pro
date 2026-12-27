@@ -14,13 +14,14 @@ def has_postgres_url() -> bool:
 
 def _translate_sql(sql: str) -> str:
     s = sql.strip()
+    has_or_ignore = bool(re.search(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", s, flags=re.I))
     # SQLite -> PostgreSQL syntax adjustments
     s = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", s, flags=re.I)
     s = re.sub(r"\bCOLLATE\s+NOCASE\b", "", s, flags=re.I)
     s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, flags=re.I)
     s = re.sub(r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS)", r"ALTER TABLE \1 ADD COLUMN IF NOT EXISTS ", s, flags=re.I)
     s = s.replace("?", "%s")
-    if "INSERT INTO categories" in s and "ON CONFLICT" not in s.upper():
+    if (has_or_ignore or "INSERT INTO categories" in s) and "ON CONFLICT" not in s.upper():
         s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
     return s
 
@@ -71,8 +72,13 @@ class PgConnectionWrapper:
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _PgCursorWrapper:
         tsql = _translate_sql(sql)
         cur = self._conn.cursor()
-        # Append RETURNING id for INSERTs so lastrowid works seamlessly
-        if re.match(r"^\s*INSERT\s+INTO\s+", tsql, flags=re.I) and "RETURNING" not in tsql.upper() and "ON CONFLICT" not in tsql.upper():
+        # Append RETURNING id for INSERTs into serial-id tables so lastrowid works seamlessly
+        if (
+            re.match(r"^\s*INSERT\s+INTO\s+", tsql, flags=re.I)
+            and "RETURNING" not in tsql.upper()
+            and "ON CONFLICT" not in tsql.upper()
+            and not re.search(r"\bINTO\s+portal_settings\b", tsql, flags=re.I)
+        ):
             tsql = tsql.rstrip(";") + " RETURNING id"
         cur.execute(tsql, params)
         return _PgCursorWrapper(cur)

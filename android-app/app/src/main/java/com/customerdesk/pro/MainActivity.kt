@@ -1,227 +1,445 @@
 package com.customerdesk.pro
 
-import android.app.AlertDialog
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
+import android.provider.OpenableColumns
 import android.view.Gravity
-import android.widget.EditText
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
 
+/**
+ * Customer Desk Pro — Stylish Native Android Entry Point.
+ * Features:
+ * - Custom Shield Vector Brand Icon & Polished Material 3 Dark/Daylight UI
+ * - Single Unified Login (Auto-detects Customer Vault OR Support ADMIN-1; blocks ADMIN-2)
+ * - Instant Local-First Offline Vault Cache + Session Persistence
+ * - Customer Self-Service (3D Card, Folders + Locks, Camera/Gallery/File Upload, Viewer, Studio, Billing)
+ * - ADMIN-1 Support Mode (+New Customer, Trash 30-Day Recovery, Password-Gated Unlock Vault, Tasks, Payments)
+ */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var db: CustomerDbHelper
-    private lateinit var kpiContainer: LinearLayout
-    private lateinit var urgentContainer: LinearLayout
-    private lateinit var customersContainer: LinearLayout
-    private lateinit var edSearch: EditText
+    private lateinit var api: PortalApiClient
+    private lateinit var cache: LocalVaultCache
+    private val uiScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private lateinit var hostContainer: FrameLayout
+
+    private var pendingPickCallback: ((String, ByteArray) -> Unit)? = null
+    private var pendingCameraUri: Uri? = null
+
+    private val filePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            handlePickedUri(uri)
+        }
+
+    private val galleryPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            handlePickedUri(uri)
+        }
+
+    private val takePictureLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+            if (ok) {
+                pendingCameraUri?.let { handlePickedUri(it, overrideName = "camera_${System.currentTimeMillis()}.jpg") }
+            }
+        }
+
+    private val cameraPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) launchCameraInternal()
+            else Toast.makeText(this, "Camera permission denied", Toast.LENGTH_SHORT).show()
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = CustomerDbHelper(this)
-        buildUi()
-    }
+        cache = LocalVaultCache(this)
+        api = PortalApiClient()
+        hostContainer = FrameLayout(this)
+        setContentView(hostContainer)
 
-    override fun onResume() {
-        super.onResume()
-        refreshDashboard()
-    }
-
-    private fun buildUi() {
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiKit.BG)
-            setPadding(d(14), d(14), d(14), d(10))
-        }
-
-        // Top Bar: Brand + Add + Sync
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(this@MainActivity).apply {
-                text = "✦ CUSTOMER DESK"
-                setTextColor(UiKit.CYAN)
-                textSize = 18f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            addView(UiKit.pillButton(this@MainActivity, "+ Customer", UiKit.EMERALD).apply {
-                setOnClickListener { showAddCustomerDialog() }
-            })
-            addView(UiKit.pillButton(this@MainActivity, "🔄 Sync", UiKit.INDIGO).apply {
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    leftMargin = d(8)
-                }
-                setOnClickListener { startActivity(Intent(this@MainActivity, SyncActivity::class.java)) }
-            })
-        }
-        root.addView(topBar)
-
-        // Search Bar
-        edSearch = EditText(this).apply {
-            hint = "🔍 Search ID (CUST-...), Name, or Mobile..."
-            setHintTextColor(UiKit.MUTED)
-            setTextColor(UiKit.TEXT)
-            background = UiKit.cardBg(UiKit.BORDER, Color.parseColor("#111A2E"), 10, 1, this@MainActivity)
-            setPadding(d(12), d(10), d(12), d(10))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = d(10)
-                bottomMargin = d(10)
-            }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    refreshCustomerList(s?.toString() ?: "")
-                }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-        root.addView(edSearch)
-
-        val scroll = ScrollView(this)
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        kpiContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(kpiContainer)
-
-        // 3-Day Urgent Expiring Menu
-        body.addView(TextView(this).apply {
-            text = "⏰ 3 Days Urgent Menu"
-            setTextColor(UiKit.AMBER)
-            textSize = 15f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setPadding(d(4), d(12), d(4), d(6))
-        })
-        urgentContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(urgentContainer)
-
-        // Customers Directory (Privacy-friendly: shown when searching or expanded)
-        body.addView(TextView(this).apply {
-            text = "👥 Customers (Tap to Open ID Card)"
-            setTextColor(UiKit.CYAN)
-            textSize = 15f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setPadding(d(4), d(14), d(4), d(6))
-        })
-        customersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(customersContainer)
-
-        scroll.addView(body)
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
-    }
-
-    private fun refreshDashboard() {
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val s = db.getDashboardStats()
-        kpiContainer.removeAllViews()
-
-        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row1.addView(UiKit.kpiCard(this, "Pending Tasks", "${s.dueTasks}", UiKit.AMBER))
-        row1.addView(UiKit.kpiCard(this, "Customers", "${s.customers}", UiKit.CYAN))
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(UiKit.kpiCard(this, "Paid (₹)", "₹${s.totalPaid.toInt()}", UiKit.EMERALD))
-        row2.addView(UiKit.kpiCard(this, "Due (₹)", "₹${s.totalDue.toInt()}", UiKit.ROSE))
-        kpiContainer.addView(row1)
-        kpiContainer.addView(row2)
-
-        urgentContainer.removeAllViews()
-        val exp = db.getExpiringTasks(3)
-        if (exp.isEmpty()) {
-            urgentContainer.addView(TextView(this).apply {
-                text = "✅ All clear! No tasks due within 3 days."
-                setTextColor(UiKit.EMERALD)
-                background = UiKit.cardBg(UiKit.EMERALD, UiKit.CARD, 10, 1, this@MainActivity)
-                setPadding(d(12), d(10), d(12), d(10))
-            })
+        val saved = cache.loadSession()
+        if (saved != null) {
+            val (role, token, userObj) = saved
+            api.sessionToken = token
+            if (role == "admin") showAdminWorkspace(userObj)
+            else showCustomerWorkspace(userObj)
         } else {
-            for (t in exp) {
-                val badge = when {
-                    t.daysLeft < 0 -> "🚨 OVERDUE (${-t.daysLeft}d)"
-                    t.daysLeft == 0 -> "🔥 TODAY"
-                    else -> "⏳ ${t.daysLeft}d LEFT"
+            showLoginScreen()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiScope.cancel()
+    }
+
+    private fun handlePickedUri(uri: Uri?, overrideName: String? = null) {
+        val cb = pendingPickCallback
+        pendingPickCallback = null
+        if (uri == null || cb == null) return
+        val name = overrideName ?: queryFilename(uri)
+        uiScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Could not read selected file")
                 }
-                val card = TextView(this).apply {
-                    text = "$badge • ${t.title}\n${t.customerCode} • Due: ${t.dueDate} • ${t.status}"
-                    setTextColor(if (t.daysLeft <= 0) UiKit.ROSE else UiKit.AMBER)
-                    background = UiKit.cardBg(UiKit.AMBER, UiKit.CARD, 10, 1, this@MainActivity)
-                    setPadding(d(12), d(10), d(12), d(10))
-                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = d(6)
-                    }
-                    setOnClickListener { openProfile(t.customerId) }
-                }
-                urgentContainer.addView(card)
+                cb(name, bytes)
+            } catch (ex: Exception) {
+                Toast.makeText(this@MainActivity, "Read error: ${ex.message}", Toast.LENGTH_SHORT).show()
             }
         }
-        refreshCustomerList(edSearch.text?.toString() ?: "")
     }
 
-    private fun refreshCustomerList(query: String) {
-        val d = { v: Int -> UiKit.dp(this, v) }
-        customersContainer.removeAllViews()
-        val list = db.searchCustomers(query)
-        if (list.isEmpty()) {
-            customersContainer.addView(TextView(this).apply {
-                text = "No customers yet. Tap '+ Customer' or '🔄 Sync'."
-                setTextColor(UiKit.MUTED)
-                setPadding(d(8), d(8), d(8), d(8))
-            })
-            return
-        }
-        for (c in list) {
-            val tv = TextView(this).apply {
-                text = "🆔 ${c.customerCode}  —  ${c.name}\n📱 ${c.phone.ifEmpty { "-" }}  •  📁 ${c.docCount}  •  ⏳ ${c.openTasks}  •  💰 Due ₹${c.balanceDue.toInt()}"
-                setTextColor(UiKit.TEXT)
-                background = UiKit.cardBg(UiKit.BORDER, UiKit.CARD, 10, 1, this@MainActivity)
-                setPadding(d(12), d(10), d(12), d(10))
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = d(6)
-                }
-                setOnClickListener { openProfile(c.id) }
+    private fun queryFilename(uri: Uri): String {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) {
+                val n = c.getString(idx)
+                if (!n.isNullOrBlank()) return n
             }
-            customersContainer.addView(tv)
         }
+        return "document_${System.currentTimeMillis()}.pdf"
     }
 
-    private fun openProfile(customerId: Long) {
-        startActivity(Intent(this, ProfileActivity::class.java).putExtra("customer_id", customerId))
+    private fun pickFile(cb: (String, ByteArray) -> Unit) {
+        pendingPickCallback = cb
+        filePickerLauncher.launch(arrayOf("*/*"))
     }
 
-    private fun showAddCustomerDialog() {
+    private fun pickGallery(cb: (String, ByteArray) -> Unit) {
+        pendingPickCallback = cb
+        galleryPickerLauncher.launch("image/*")
+    }
+
+    private fun captureCamera(cb: (String, ByteArray) -> Unit) {
+        pendingPickCallback = cb
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (granted) launchCameraInternal()
+        else cameraPermLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun launchCameraInternal() {
+        val tmp = File(cacheDir, "cam_${System.currentTimeMillis()}.jpg")
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", tmp)
+        pendingCameraUri = uri
+        takePictureLauncher.launch(uri)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // AUTH SCREEN (Unified Login + Create Account + Forgot Password)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private fun showLoginScreen() {
+        val p = UiKit.palette(cache.isDarkMode)
         val d = { v: Int -> UiKit.dp(this, v) }
-        val box = LinearLayout(this).apply {
+        hostContainer.removeAllViews()
+        hostContainer.setBackgroundColor(p.bg)
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(p.bg) }
+        val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(18), d(10), d(18), d(6))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(d(22), d(42), d(22), d(32))
         }
-        val edName = EditText(this).apply { hint = "Full Name *" }
-        val edPhone = EditText(this).apply { hint = "Mobile Number" }
-        val edEmail = EditText(this).apply { hint = "Email ID" }
-        val edAddr = EditText(this).apply { hint = "Address" }
-        listOf(edName, edPhone, edEmail, edAddr).forEach { box.addView(it) }
 
-        AlertDialog.Builder(this)
-            .setTitle("New Customer")
-            .setView(box)
-            .setPositiveButton("Create") { _, _ ->
-                val name = edName.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    val cid = db.createCustomer(
-                        name = name,
-                        phone = edPhone.text.toString(),
-                        email = edEmail.text.toString(),
-                        address = edAddr.text.toString(),
-                    )
-                    openProfile(cid)
+        // Stylish Brand Emblem
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_cdp)
+            layoutParams = LinearLayout.LayoutParams(d(84), d(84)).apply { bottomMargin = d(12) }
+        }
+        outer.addView(logo)
+        outer.addView(TextView(this).apply {
+            text = "Customer Desk Pro"
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.text)
+        })
+        outer.addView(TextView(this).apply {
+            text = "Encrypted Cloud Vault • Offline-First Android"
+            textSize = 13f
+            setTextColor(p.cyan)
+            setPadding(0, d(4), 0, d(24))
+        })
+
+        // Auth Card
+        val card = UiKit.card(this, p, 20).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val cCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(20), d(22), d(20), d(22))
+        }
+        cCol.addView(TextView(this).apply {
+            text = "Sign In"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.text)
+            setPadding(0, 0, 0, d(14))
+        })
+
+        val (uTil, uEd) = UiKit.inputBox(this, p, "User ID (Customer or ADMIN-1)")
+        val (pTil, pEd) = UiKit.inputBox(this, p, "Password", password = true)
+        cCol.addView(uTil)
+        cCol.addView(pTil)
+
+        val errBanner = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(p.rose)
+            textSize = 13f
+            background = UiKit.roundedBg(Color.argb(30, 251, 113, 133), p.rose, 10, 1, this@MainActivity)
+            setPadding(d(12), d(10), d(12), d(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(10) }
+        }
+        cCol.addView(errBanner)
+
+        val progress = ProgressBar(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = d(8)
+            }
+        }
+        cCol.addView(progress)
+
+        val loginBtn = UiKit.pillBtn(this, "Sign In Securely", p.cyan).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(12) }
+        }
+        loginBtn.setOnClickListener {
+            val uid = uEd.text?.toString()?.trim().orEmpty()
+            val pw = pEd.text?.toString().orEmpty()
+            if (uid.isEmpty() || pw.isEmpty()) {
+                errBanner.text = "Enter User ID and Password."
+                errBanner.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            errBanner.visibility = View.GONE
+            loginBtn.isEnabled = false
+            progress.visibility = View.VISIBLE
+
+            uiScope.launch {
+                try {
+                    val res = withContext(Dispatchers.IO) { api.signInUnified(uid, pw) }
+                    cache.saveSession(res.role, res.token, res.userJson)
+                    if (res.role == "admin") showAdminWorkspace(res.userJson)
+                    else showCustomerWorkspace(res.userJson)
+                } catch (ex: Exception) {
+                    errBanner.text = ex.message ?: "Sign in failed"
+                    errBanner.visibility = View.VISIBLE
+                } finally {
+                    loginBtn.isEnabled = true
+                    progress.visibility = View.GONE
+                }
+            }
+        }
+        cCol.addView(loginBtn)
+
+        val subRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        subRow.addView(UiKit.pillBtn(this, "Create Account", p.cardAlt, p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
+            setOnClickListener { openRegisterDialog() }
+        })
+        subRow.addView(UiKit.pillBtn(this, "Forgot Password?", p.cardAlt, p.muted, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { openForgotDialog() }
+        })
+        cCol.addView(subRow)
+
+        card.addView(cCol)
+        outer.addView(card)
+
+        outer.addView(TextView(this).apply {
+            text = "AES/CTR + HMAC Encrypted • Dual-Backup Cloud • ADMIN-2 disabled on mobile"
+            textSize = 11.5f
+            setTextColor(p.muted)
+            gravity = Gravity.CENTER
+            setPadding(0, d(18), 0, 0)
+        })
+
+        scroll.addView(outer)
+        hostContainer.addView(scroll)
+    }
+
+    private fun openRegisterDialog() {
+        val p = UiKit.palette(cache.isDarkMode)
+        val d = { v: Int -> UiKit.dp(this, v) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val (uTil, uEd) = UiKit.inputBox(this, p, "Choose User ID (e.g. CUST-2001)")
+        val (nTil, nEd) = UiKit.inputBox(this, p, "Full Name")
+        val (phTil, phEd) = UiKit.inputBox(this, p, "Phone Number")
+        val (pwTil, pwEd) = UiKit.inputBox(this, p, "Password (min 6 chars)", password = true)
+        listOf(uTil, nTil, phTil, pwTil).forEach { col.addView(it) }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Create Customer Account")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setPositiveButton("Create & Sign In") { _, _ ->
+                uiScope.launch {
+                    try {
+                        val res = withContext(Dispatchers.IO) {
+                            api.registerCustomer(
+                                uEd.text?.toString().orEmpty(),
+                                nEd.text?.toString().orEmpty(),
+                                phEd.text?.toString().orEmpty(),
+                                pwEd.text?.toString().orEmpty(),
+                            )
+                        }
+                        cache.saveSession(res.role, res.token, res.userJson)
+                        showCustomerWorkspace(res.userJson)
+                    } catch (ex: Exception) {
+                        Toast.makeText(this@MainActivity, "Registration failed: ${ex.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun openForgotDialog() {
+        val p = UiKit.palette(cache.isDarkMode)
+        val d = { v: Int -> UiKit.dp(this, v) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val (uTil, uEd) = UiKit.inputBox(this, p, "User ID")
+        val (phTil, phEd) = UiKit.inputBox(this, p, "Registered Phone Number")
+        col.addView(uTil)
+        col.addView(phTil)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Request Password Reset")
+            .setView(col)
+            .setPositiveButton("Send Request") { _, _ ->
+                uiScope.launch {
+                    try {
+                        val msg = withContext(Dispatchers.IO) {
+                            api.forgotPassword(uEd.text?.toString().orEmpty(), phEd.text?.toString().orEmpty())
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    } catch (ex: Exception) {
+                        Toast.makeText(this@MainActivity, "Failed: ${ex.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // WORKSPACE LAUNCHERS
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private fun showCustomerWorkspace(customer: JSONObject) {
+        hostContainer.removeAllViews()
+        val presenter = CustomerVaultPresenter(
+            context = this,
+            scope = uiScope,
+            api = api,
+            cache = cache,
+            customer = customer,
+            requestFilePick = { cb -> pickFile(cb) },
+            requestGalleryPick = { cb -> pickGallery(cb) },
+            requestCameraCapture = { cb -> captureCamera(cb) },
+            onToggleTheme = {
+                cache.isDarkMode = !cache.isDarkMode
+                showCustomerWorkspace(customer)
+            },
+            onLogoutOrClose = {
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { api.logout(isAdmin = false) }
+                    cache.clearSession()
+                    showLoginScreen()
+                }
+            },
+        )
+        hostContainer.addView(presenter.buildRootView())
+    }
+
+    private fun showAdminWorkspace(admin: JSONObject) {
+        hostContainer.removeAllViews()
+        val presenter = AdminSupportPresenter(
+            context = this,
+            scope = uiScope,
+            api = api,
+            cache = cache,
+            admin = admin,
+            onOpenUnlockedCustomer = { custApi, custObj ->
+                openUnlockedCustomerVaultPopup(custApi, custObj)
+            },
+            onToggleTheme = {
+                cache.isDarkMode = !cache.isDarkMode
+                showAdminWorkspace(admin)
+            },
+            onLogout = {
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { api.logout(isAdmin = true) }
+                    cache.clearSession()
+                    showLoginScreen()
+                }
+            },
+        )
+        hostContainer.addView(presenter.buildRootView())
+    }
+
+    private fun openUnlockedCustomerVaultPopup(custApi: PortalApiClient, custObj: JSONObject) {
+        val dlg = android.app.Dialog(this, R.style.Theme_CustomerDeskPro)
+        val presenter = CustomerVaultPresenter(
+            context = dlg.context,
+            scope = uiScope,
+            api = custApi,
+            cache = cache,
+            customer = custObj,
+            requestFilePick = { cb -> pickFile(cb) },
+            requestGalleryPick = { cb -> pickGallery(cb) },
+            requestCameraCapture = { cb -> captureCamera(cb) },
+            onToggleTheme = null,
+            onLogoutOrClose = { dlg.dismiss() },
+            closeLabel = "Close Vault",
+        )
+        dlg.setContentView(presenter.buildRootView())
+        dlg.window?.setLayout(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        dlg.show()
     }
 }

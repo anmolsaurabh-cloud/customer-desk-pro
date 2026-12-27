@@ -65,8 +65,9 @@ def process_image_document(
     elif img.mode == "P":
         img = img.convert("RGB")
 
-    if rotate_deg in (90, 180, 270):
-        img = img.rotate(-rotate_deg, expand=True)
+    if rotate_deg and int(rotate_deg) % 360 != 0:
+        fill = (255, 255, 255) if img.mode == "RGB" else (255, 255, 255, 255) if img.mode == "RGBA" else None
+        img = img.rotate(-float(rotate_deg), expand=True, fillcolor=fill)
 
     if crop_pct is not None:
         l, t, r, b = crop_pct

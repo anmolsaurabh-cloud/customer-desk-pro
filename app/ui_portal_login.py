@@ -67,29 +67,38 @@ class PortalLoginDialog(QDialog):
         if not base or not uid or not pw:
             QMessageBox.warning(self, "Missing Info", "Please enter Server URL, User ID, and Password.")
             return
-        def _try_post(endpoint: str, payload: dict) -> dict | None:
+        def _try_post(endpoint: str, payload: dict, *, raise_on_401: bool = False) -> dict | None:
             req = urllib.request.Request(
                 f"{base}{endpoint}",
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "CustomerDeskPro-Desktop/2.5",
+                },
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=12) as resp:
+                with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 return data if data.get("ok") else None
             except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403, 404):
+                err_txt = ""
+                try:
+                    err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                    err_txt = str(err_obj.get("error", ""))
+                except Exception:
+                    pass
+                if exc.code in (401, 403, 404) and not raise_on_401:
                     return None
-                raise
+                raise RuntimeError(err_txt or f"HTTP {exc.code}") from exc
 
         try:
             # Auto-detect Admin (ADMIN-1 / ADMIN-2) vs Customer from the single User ID + Password
             adm = _try_post("/api/admin/login", {"admin_id": uid, "password": pw})
             if adm:
                 adm_info = adm.get("admin", {})
-                if str(adm_info.get("admin_id", "")).upper() == "ADMIN-2":
-                    # Step 2: Mandatory 2nd Master Password popup for ADMIN-2
+                if adm.get("requires_password2") or bool(adm_info.get("is_owner")):
+                    # Step 2: Real backend 2nd Master Password verification for ADMIN-2
                     p2_dlg = QDialog(self)
                     p2_dlg.setWindowTitle("ADMIN-2 — 2nd Master Password Required")
                     p2_dlg.setMinimumWidth(360)
@@ -104,6 +113,16 @@ class PortalLoginDialog(QDialog):
                     if not p2_dlg.exec() or not ed_p2.text().strip():
                         QMessageBox.warning(self, "Cancelled", "2nd Master Password is required for ADMIN-2.")
                         return
+                    verified = _try_post(
+                        "/api/admin/verify-p2",
+                        {"preauth_token": adm.get("preauth_token", ""), "password2": ed_p2.text()},
+                        raise_on_401=True,
+                    )
+                    if not verified:
+                        QMessageBox.warning(self, "Verification Failed", "Invalid 2nd Master Password.")
+                        return
+                    adm = verified
+                    adm_info = adm.get("admin", adm_info)
                 self.session_token = str(adm.get("token", ""))
                 self.user_info = adm_info
                 self.role_mode = "admin"

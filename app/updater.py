@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "2.0.0"
-DEFAULT_GITHUB_REPO = "yuvarudransh/customer-desk-pro"
+CURRENT_VERSION = "2.5.0"
+DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 
 @dataclass

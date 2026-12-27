@@ -1,0 +1,379 @@
+package com.customerdesk.pro
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Customer Desk Pro — Secure Cloud Portal API Client for Android.
+ * Hardcoded to the live Render backend; supports Customer Vault and Support ADMIN-1 ONLY.
+ * Master Owner (ADMIN-2) is strictly blocked on Android and restricted to Web & Desktop.
+ */
+class PortalApiClient(
+    private val baseUrl: String = DEFAULT_PORTAL_URL,
+    initialToken: String? = null,
+) {
+
+    companion object {
+        const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
+        private const val USER_AGENT = "CustomerDeskPro-Android/2.5"
+    }
+
+    data class AuthResult(
+        val role: String, // "customer" or "admin"
+        val token: String,
+        val userJson: JSONObject,
+    )
+
+    @Volatile
+    var sessionToken: String? = initialToken
+
+    private fun cleanBase(): String = baseUrl.trimEnd('/')
+
+    private fun request(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        auth: Boolean = true,
+        timeoutMs: Int = 35_000,
+    ): JSONObject {
+        val conn = (URL("${cleanBase()}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 15_000
+            readTimeout = timeoutMs
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", USER_AGENT)
+            if (auth && !sessionToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $sessionToken")
+            }
+            if (body != null) {
+                doOutput = true
+                outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = if (stream != null) {
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        } else {
+            ""
+        }
+        val json = try {
+            JSONObject(text.ifBlank { """{"ok":false,"error":"HTTP $code"}""" })
+        } catch (_: Exception) {
+            JSONObject().put("ok", false).put("error", "HTTP $code")
+        }
+        if (code !in 200..299 || !json.optBoolean("ok", false)) {
+            throw HttpStatusException(code, json.optString("error", "HTTP $code"))
+        }
+        return json
+    }
+
+    class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)
+
+    fun cloneWithToken(token: String): PortalApiClient = PortalApiClient(baseUrl, token)
+
+    fun signInUnified(userId: String, password: String): AuthResult {
+        val uid = userId.trim()
+        // 1) Try Admin login first to detect ADMIN-1 vs blocked ADMIN-2 vs Customer
+        try {
+            val admRes = request(
+                "POST",
+                "/api/admin/login",
+                JSONObject().put("admin_id", uid).put("password", password),
+                auth = false,
+            )
+            val admObj = admRes.optJSONObject("admin") ?: JSONObject()
+            val isOwner = admRes.optBoolean("requires_password2", false) ||
+                admObj.optBoolean("is_owner", false) ||
+                admObj.optString("role") == "backup_admin" ||
+                admObj.optString("admin_id", "").equals("ADMIN-2", ignoreCase = true)
+            if (isOwner) {
+                throw SecurityException(
+                    "Master Owner (ADMIN-2) is disabled on Android for security. Use Web/Desktop or sign in as ADMIN-1."
+                )
+            }
+            val tok = admRes.getString("token")
+            sessionToken = tok
+            return AuthResult("admin", tok, admObj)
+        } catch (ex: SecurityException) {
+            throw ex
+        } catch (ex: HttpStatusException) {
+            if (ex.statusCode == 429) throw IllegalStateException(ex.message)
+            // 401/403/404 -> try customer authentication below
+        }
+
+        // 2) Customer authentication
+        val custRes = request(
+            "POST",
+            "/api/auth/login",
+            JSONObject().put("user_id", uid).put("password", password),
+            auth = false,
+        )
+        val tok = custRes.getString("token")
+        sessionToken = tok
+        return AuthResult("customer", tok, custRes.getJSONObject("customer"))
+    }
+
+    fun loginCustomerOnly(userId: String, password: String): AuthResult {
+        val res = request(
+            "POST",
+            "/api/auth/login",
+            JSONObject().put("user_id", userId.trim()).put("password", password),
+            auth = false,
+        )
+        return AuthResult("customer", res.getString("token"), res.getJSONObject("customer"))
+    }
+
+    fun registerCustomer(
+        userId: String,
+        fullName: String,
+        phone: String,
+        password: String,
+    ): AuthResult {
+        val res = request(
+            "POST",
+            "/api/auth/register",
+            JSONObject()
+                .put("user_id", userId.trim())
+                .put("full_name", fullName.trim())
+                .put("phone", phone.trim())
+                .put("password", password),
+            auth = false,
+        )
+        val tok = res.getString("token")
+        sessionToken = tok
+        return AuthResult("customer", tok, res.getJSONObject("customer"))
+    }
+
+    fun forgotPassword(userId: String, phone: String): String {
+        val res = request(
+            "POST",
+            "/api/auth/forgot",
+            JSONObject().put("user_id", userId.trim()).put("phone", phone.trim()),
+            auth = false,
+        )
+        return res.optString("message", "Reset request submitted.")
+    }
+
+    fun logout(isAdmin: Boolean) {
+        try {
+            request("POST", if (isAdmin) "/api/admin/logout" else "/api/auth/logout", JSONObject(), auth = true)
+        } catch (_: Exception) {
+        } finally {
+            sessionToken = null
+        }
+    }
+
+    // ── Customer APIs ────────────────────────────────────────────────────────
+
+    fun getMe(): JSONObject = request("GET", "/api/me", auth = true)
+
+    fun getCategories(): List<String> {
+        val res = request("GET", "/api/categories", auth = false)
+        val arr = res.optJSONArray("categories") ?: return listOf("ID Proof", "Education", "Finance", "General")
+        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+    }
+
+    fun getLedger(): JSONObject = request("GET", "/api/me/ledger", auth = true).getJSONObject("ledger")
+
+    fun changePassword(currentPassword: String, newPassword: String) {
+        request(
+            "POST",
+            "/api/me/password",
+            JSONObject().put("current_password", currentPassword).put("new_password", newPassword),
+            auth = true,
+        )
+    }
+
+    fun uploadPhoto(photoDataUrl: String) {
+        request("POST", "/api/me/photo", JSONObject().put("photo_base64", photoDataUrl), auth = true)
+    }
+
+    fun listDocuments(): JSONArray = request("GET", "/api/documents", auth = true).getJSONArray("documents")
+
+    fun uploadDocument(
+        filename: String,
+        title: String,
+        category: String,
+        bytes: ByteArray,
+        subCategory: String = "",
+        issueDate: String = "",
+        expiryDate: String = "",
+    ): JSONObject {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val res = request(
+            "POST",
+            "/api/documents/upload",
+            JSONObject()
+                .put("filename", filename)
+                .put("title", title)
+                .put("category", category)
+                .put("sub_category", subCategory)
+                .put("issue_date", issueDate)
+                .put("expiry_date", expiryDate)
+                .put("content_base64", b64),
+            auth = true,
+            timeoutMs = 60_000,
+        )
+        return res.getJSONObject("document")
+    }
+
+    fun updateDocumentMeta(
+        docUid: String,
+        title: String,
+        category: String,
+        subCategory: String,
+        issueDate: String,
+        expiryDate: String,
+    ): JSONObject {
+        val res = request(
+            "PUT",
+            "/api/documents/$docUid",
+            JSONObject()
+                .put("title", title)
+                .put("category", category)
+                .put("sub_category", subCategory)
+                .put("issue_date", issueDate)
+                .put("expiry_date", expiryDate),
+            auth = true,
+        )
+        return res.getJSONObject("document")
+    }
+
+    fun processStudioDocument(
+        docUid: String,
+        format: String,
+        rotateDeg: Int,
+        targetKb: Int?,
+        cropPct: FloatArray?,
+        brightness: Double,
+        contrast: Double,
+        saturation: Double,
+        sharpness: Double,
+        smooth: Double,
+        grayscale: Boolean,
+    ): JSONObject {
+        val body = JSONObject()
+            .put("format", format)
+            .put("rotate_deg", rotateDeg)
+            .put("brightness", brightness)
+            .put("contrast", contrast)
+            .put("saturation", saturation)
+            .put("sharpness", sharpness)
+            .put("smooth", smooth)
+            .put("grayscale", grayscale)
+        if (targetKb != null && targetKb > 0) body.put("target_kb", targetKb)
+        if (cropPct != null && cropPct.size == 4) {
+            body.put(
+                "crop_pct",
+                JSONArray().put(cropPct[0].toDouble()).put(cropPct[1].toDouble()).put(cropPct[2].toDouble()).put(cropPct[3].toDouble()),
+            )
+        }
+        return request("POST", "/api/documents/$docUid/process", body, auth = true, timeoutMs = 60_000)
+            .getJSONObject("document")
+    }
+
+    fun deleteDocument(docUid: String) {
+        request("DELETE", "/api/documents/$docUid", auth = true)
+    }
+
+    fun downloadBytes(path: String): ByteArray {
+        val conn = (URL("${cleanBase()}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 45_000
+            setRequestProperty("User-Agent", USER_AGENT)
+            if (!sessionToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $sessionToken")
+            }
+        }
+        if (conn.responseCode !in 200..299) {
+            throw HttpStatusException(conn.responseCode, "Download failed: HTTP ${conn.responseCode}")
+        }
+        return conn.inputStream.use { it.readBytes() }
+    }
+
+    fun downloadDocumentBytes(docUid: String): ByteArray = downloadBytes("/api/documents/$docUid/download")
+
+    fun downloadPreviewImageBytes(docUid: String, page: Int = 1): ByteArray =
+        downloadBytes("/api/documents/$docUid/preview-image?page=$page")
+
+    // ── Support Admin (ADMIN-1) APIs ─────────────────────────────────────────
+
+    fun adminMe(): JSONObject = request("GET", "/api/admin/me", auth = true).getJSONObject("admin")
+
+    fun adminListCustomers(): JSONObject = request("GET", "/api/admin/customers", auth = true)
+
+    fun adminCreateCustomer(
+        userId: String,
+        fullName: String,
+        phone: String,
+        email: String,
+        address: String,
+        password: String,
+    ): JSONObject {
+        return request(
+            "POST",
+            "/api/admin/customers",
+            JSONObject()
+                .put("user_id", userId.trim())
+                .put("full_name", fullName.trim())
+                .put("phone", phone.trim())
+                .put("email", email.trim())
+                .put("address", address.trim())
+                .put("password", password),
+            auth = true,
+        ).getJSONObject("customer")
+    }
+
+    fun adminSoftDeleteCustomer(customerId: Int) {
+        request("POST", "/api/admin/customers/$customerId/delete", JSONObject(), auth = true)
+    }
+
+    fun adminListTrash(): JSONArray = request("GET", "/api/admin/customers/trash", auth = true).getJSONArray("customers")
+
+    fun adminRestoreCustomer(customerId: Int) {
+        request("POST", "/api/admin/customers/$customerId/restore", JSONObject(), auth = true)
+    }
+
+    fun adminListTasks(): JSONArray = request("GET", "/api/admin/tasks", auth = true).getJSONArray("tasks")
+
+    fun adminAddTask(
+        customerId: Int?,
+        title: String,
+        dueDate: String,
+        amount: Double,
+        discount: Double,
+        gstPct: Double,
+    ): JSONObject {
+        val body = JSONObject()
+            .put("title", title.trim())
+            .put("due_date", dueDate.trim())
+            .put("amount", amount)
+            .put("discount", discount)
+            .put("gst_pct", gstPct)
+        if (customerId != null && customerId > 0) body.put("customer_id", customerId)
+        return request("POST", "/api/admin/tasks", body, auth = true).getJSONObject("task")
+    }
+
+    fun adminCompleteTask(taskId: Int) {
+        request("POST", "/api/admin/tasks/$taskId/complete", JSONObject(), auth = true)
+    }
+
+    fun adminListPayments(): JSONObject = request("GET", "/api/admin/payments", auth = true)
+
+    fun adminAddPayment(customerId: Int?, amount: Double, paidDate: String, note: String): JSONObject {
+        val body = JSONObject()
+            .put("amount", amount)
+            .put("paid_date", paidDate.trim())
+            .put("note", note.trim())
+        if (customerId != null && customerId > 0) body.put("customer_id", customerId)
+        return request("POST", "/api/admin/payments", body, auth = true).getJSONObject("payment")
+    }
+}

@@ -125,10 +125,10 @@ class HybridVaultStorage:
     3) 2nd Backup Telegram Private Channel
     """
 
-    def __init__(self, offline_dir: Path) -> None:
+    def __init__(self, offline_dir: Path, vault_key: str | None = None) -> None:
         self.offline_dir = Path(offline_dir)
         self.offline_dir.mkdir(parents=True, exist_ok=True)
-        self.vault_key = get_vault_master_key(self.offline_dir.parent)
+        self.vault_key = (vault_key or "").strip() or get_vault_master_key(self.offline_dir.parent)
         self.primary = TelegramBotBackend(
             os.environ.get("TG_PRIMARY_BOT_TOKEN", ""),
             os.environ.get("TG_PRIMARY_CHAT_ID", ""),
