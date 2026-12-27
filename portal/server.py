@@ -1068,7 +1068,8 @@ class PortalHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     admins = PORTAL_DB.ensure_default_admins()
-    print(f"[portal] Dual Admin IDs ready: {', '.join(a['admin_id'] for a in admins)}")
+    print(f"[portal] Dual Admin IDs ready: {', '.join(a['admin_id'] for a in admins)}", flush=True)
+    print(f"[portal] Storage status: {HYBRID_STORAGE.status()}", flush=True)
     if os.environ.get("PORTAL_SEED_DEMO", "1") == "1":
         demo = PORTAL_DB.ensure_demo_customer()
         if demo:

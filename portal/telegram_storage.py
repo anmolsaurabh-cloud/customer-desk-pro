@@ -79,10 +79,18 @@ class TelegramBotBackend:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             if not payload.get("ok"):
+                print(f"[tg:{self.label}] upload rejected: {payload}", flush=True)
                 return None
             doc = payload.get("result", {}).get("document", {})
-            return str(doc.get("file_id") or "") or None
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            fid = str(doc.get("file_id") or "") or None
+            print(f"[tg:{self.label}] upload OK file_id={fid}", flush=True)
+            return fid
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            print(f"[tg:{self.label}] HTTP {exc.code}: {err_body}", flush=True)
+            return None
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            print(f"[tg:{self.label}] upload error: {exc}", flush=True)
             return None
 
     def download_document(self, file_id: str) -> bytes | None:
