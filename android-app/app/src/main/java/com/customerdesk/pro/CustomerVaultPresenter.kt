@@ -39,6 +39,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -235,11 +237,13 @@ class CustomerVaultPresenter(
         scope.launch {
             try {
                 val (meRes, docsArr, cats, lg) = withContext(Dispatchers.IO) {
-                    val me = api.getMe()
-                    val dArr = api.listDocuments()
-                    val cList = api.getCategories()
-                    val lObj = api.getLedger()
-                    Quad(me, dArr, cList, lObj)
+                    coroutineScope {
+                        val meDef = async { api.getMe() }
+                        val docsDef = async { api.listDocuments() }
+                        val catsDef = async { api.getCategories() }
+                        val ledgerDef = async { api.getLedger() }
+                        Quad(meDef.await(), docsDef.await(), catsDef.await(), ledgerDef.await())
+                    }
                 }
                 meRes.optJSONObject("customer")?.let {
                     customer = it
@@ -868,8 +872,9 @@ class CustomerVaultPresenter(
                                 }
                             }
                         }
-                        val bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size)
-                            ?: throw IllegalStateException("Could not decode image preview")
+                        val bmp = withContext(Dispatchers.Default) {
+                            decodeSampledBitmap(imgBytes, 1400)
+                        } ?: throw IllegalStateException("Could not decode image preview")
                         zoomView.setBitmap(bmp)
                         statusLbl.text = "Pinch to Zoom • Double-tap to Reset"
                         pageLbl.text = "  Page $pg  "
@@ -1102,14 +1107,28 @@ class CustomerVaultPresenter(
         return scroll
     }
 
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 1280): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
     private fun uploadIdCardPhoto(bytes: ByteArray, cardView: UiKit.Cr80IdCardView) {
         scope.launch {
             try {
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@launch
-                val scaled = Bitmap.createScaledBitmap(bmp, 320, (320f * bmp.height / bmp.width.coerceAtLeast(1)).toInt().coerceAtLeast(120), true)
-                val bos = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 86, bos)
-                val dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                val dataUrl = withContext(Dispatchers.Default) {
+                    val bmp = decodeSampledBitmap(bytes, 480) ?: return@withContext null
+                    val scaled = Bitmap.createScaledBitmap(bmp, 320, (320f * bmp.height / bmp.width.coerceAtLeast(1)).toInt().coerceAtLeast(120), true)
+                    val bos = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 86, bos)
+                    "data:image/jpeg;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                } ?: return@launch
                 withContext(Dispatchers.IO) { api.uploadPhoto(dataUrl) }
                 customer.put("photo_base64", dataUrl)
                 cache.updateSessionUser(customer)
@@ -1172,7 +1191,7 @@ class CustomerVaultPresenter(
                     if (isPdf) cache.getPreviewOrFetch(docUid, 1, api)
                     else cache.getDocOrNull(docUid) ?: api.downloadPreviewImageBytes(docUid, 1)
                 }
-                studioBitmap = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size)
+                studioBitmap = withContext(Dispatchers.Default) { decodeSampledBitmap(imgBytes, 1080) }
                 studioCropView?.setBitmap(studioBitmap)
             } catch (ex: Exception) {
                 toast("Studio load error: ${ex.message}")

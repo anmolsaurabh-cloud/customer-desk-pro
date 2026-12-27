@@ -36,6 +36,7 @@ a = Analysis(
         "ui_cloud_settings",
         "local_legacy_migrator",
         "local_sync_queue",
+        "net_client",
         "updater",
         "PySide6.QtPrintSupport",
         "PySide6.QtMultimedia",

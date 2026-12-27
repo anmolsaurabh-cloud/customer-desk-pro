@@ -16,13 +16,17 @@ import os
 import sqlite3
 import sys
 import threading
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    from net_client import KeepAliveHttpClient
+except ImportError:
+    from app.net_client import KeepAliveHttpClient  # type: ignore[no-redef]
+
 _REGISTRY_LOCK = threading.Lock()
+_CLIENT_LOCAL = threading.local()
 
 
 def default_data_dir() -> Path:
@@ -208,30 +212,28 @@ def scan_legacy_customers(db_path: Path | str) -> list[dict[str, Any]]:
         conn.close()
 
 
+def _get_client(base_url: str) -> KeepAliveHttpClient:
+    """Return a thread-local Keep-Alive HTTP client to avoid per-request TLS handshakes."""
+    clients: dict[str, KeepAliveHttpClient] | None = getattr(_CLIENT_LOCAL, "clients", None)
+    if clients is None:
+        clients = {}
+        _CLIENT_LOCAL.clients = clients
+    key = base_url.rstrip("/")
+    client = clients.get(key)
+    if client is None:
+        client = KeepAliveHttpClient(key)
+        clients[key] = client
+    return client
+
+
 def _http_json(base_url: str, token: str, method: str, path: str, body: dict | None = None, timeout: int = 45) -> dict[str, Any]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}{path}",
-        data=data,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.5",
-        },
-        method=method,
+    return _get_client(base_url).request_json(
+        method,
+        path,
+        body=body,
+        token=token,
+        timeout=float(timeout),
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_msg = f"HTTP {exc.code}"
-        try:
-            err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
-            if err_obj.get("error"):
-                err_msg = str(err_obj["error"])
-        except Exception:
-            pass
-        raise RuntimeError(err_msg) from exc
 
 
 def _photo_data_url(legacy_cust: dict[str, Any]) -> str:

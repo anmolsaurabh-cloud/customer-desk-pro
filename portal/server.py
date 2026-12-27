@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import gzip
 import hmac
 import json
 import os
@@ -94,9 +95,15 @@ class PortalHandler(BaseHTTPRequestHandler):
         payload: dict[str, Any],
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(raw) >= 512 and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+        if use_gzip:
+            raw = gzip.compress(raw, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
@@ -263,15 +270,16 @@ class PortalHandler(BaseHTTPRequestHandler):
             if doc["ext"].lower() == ".pdf":
                 qs = urllib.parse.parse_qs(parsed.query)
                 page = max(1, int((qs.get("page") or ["1"])[0]))
+                dpi = max(72, min(180, int((qs.get("dpi") or ["110"])[0])))
                 try:
-                    png_bytes = render_pdf_page_png(raw, page=page, dpi=140)
+                    png_bytes = render_pdf_page_png(raw, page=page, dpi=dpi)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": f"PDF preview failed: {exc}"})
                     return
-                self._send_bytes(200, png_bytes, "image/png")
+                self._send_bytes(200, png_bytes, "image/png", cache="private, max-age=3600")
                 return
             ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
-            self._send_bytes(200, raw, ctype)
+            self._send_bytes(200, raw, ctype, cache="private, max-age=3600")
             return
 
         if path.startswith("/api/documents/") and (path.endswith("/view") or path.endswith("/download")):
@@ -356,6 +364,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             self._send_json(200, {"ok": True, "customers": PORTAL_DB.list_deleted_customers()})
+            return
+
+        if path == "/api/admin/bootstrap":
+            if not self._require_admin():
+                return
+            boot = PORTAL_DB.get_admin_bootstrap()
+            boot["ok"] = True
+            boot["storage"] = HYBRID_STORAGE.status()
+            self._send_json(200, boot)
             return
 
         if path == "/api/admin/customers":
@@ -581,26 +598,25 @@ class PortalHandler(BaseHTTPRequestHandler):
                     data=out_bytes,
                     uploaded_by="customer_studio",
                 )
-                PORTAL_DB.update_document_meta(
+                new_doc = PORTAL_DB.update_document_meta(
                     new_doc["doc_uid"],
                     sub_category=doc.get("sub_category", ""),
                     issue_date=doc.get("issue_date", ""),
                     expiry_date=doc.get("expiry_date", ""),
-                )
-                stored = HYBRID_STORAGE.store(
+                ) or new_doc
+
+                def _on_proc_tg(f1: str, f2: str, duid: str = new_doc["doc_uid"]) -> None:
+                    PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
+                    _async_backup_db()
+
+                HYBRID_STORAGE.store_async(
                     customer_id=cust["id"],
                     doc_uid=new_doc["doc_uid"],
                     ext=new_ext,
                     filename=new_filename,
                     data=out_bytes,
+                    on_synced=_on_proc_tg,
                 )
-                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
-                    PORTAL_DB.set_document_cloud_refs(
-                        new_doc["doc_uid"],
-                        stored["tg_primary_file_id"],
-                        stored["tg_backup_file_id"],
-                    )
-                    new_doc = PORTAL_DB.get_document_for_customer(cust["id"], new_doc["doc_uid"]) or new_doc
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -647,20 +663,18 @@ class PortalHandler(BaseHTTPRequestHandler):
                     issue_date=str(body.get("issue_date", "")),
                     expiry_date=str(body.get("expiry_date", "")),
                 )
-                stored = HYBRID_STORAGE.store(
+                def _on_tg_done(f1: str, f2: str, duid: str = doc["doc_uid"]) -> None:
+                    PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
+                    _async_backup_db()
+
+                HYBRID_STORAGE.store_async(
                     customer_id=cust["id"],
                     doc_uid=doc["doc_uid"],
                     ext=ext,
                     filename=filename,
                     data=raw,
+                    on_synced=_on_tg_done,
                 )
-                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
-                    PORTAL_DB.set_document_cloud_refs(
-                        doc["doc_uid"],
-                        stored["tg_primary_file_id"],
-                        stored["tg_backup_file_id"],
-                    )
-                    doc = PORTAL_DB.get_document_for_customer(cust["id"], doc["doc_uid"]) or doc
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -962,20 +976,18 @@ class PortalHandler(BaseHTTPRequestHandler):
                     issue_date=str(body.get("issue_date", "")),
                     expiry_date=str(body.get("expiry_date", "")),
                 )
-                stored = HYBRID_STORAGE.store(
+                def _on_tg_done(f1: str, f2: str, duid: str = doc["doc_uid"]) -> None:
+                    PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
+                    _async_backup_db()
+
+                HYBRID_STORAGE.store_async(
                     customer_id=cid,
                     doc_uid=doc["doc_uid"],
                     ext=ext,
                     filename=filename,
                     data=raw,
+                    on_synced=_on_tg_done,
                 )
-                if stored["tg_primary_file_id"] or stored["tg_backup_file_id"]:
-                    PORTAL_DB.set_document_cloud_refs(
-                        doc["doc_uid"],
-                        stored["tg_primary_file_id"],
-                        stored["tg_backup_file_id"],
-                    )
-                    doc = PORTAL_DB.get_document_for_customer(cid, doc["doc_uid"]) or doc
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -1002,6 +1014,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             cid = int(parts[3])
             ok = PORTAL_DB.soft_delete_customer(cid) if parts[4] == "delete" else PORTAL_DB.restore_customer(cid)
             self._send_json(200, {"ok": ok})
+            return
+
+        if path == "/api/admin/bootstrap":
+            if not self._require_admin():
+                return
+            boot = PORTAL_DB.get_admin_bootstrap()
+            boot["ok"] = True
+            boot["storage"] = HYBRID_STORAGE.status()
+            self._send_json(200, boot)
             return
 
         if path == "/api/admin/customers":

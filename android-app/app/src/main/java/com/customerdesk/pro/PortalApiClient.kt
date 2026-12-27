@@ -7,6 +7,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 
 /**
  * Customer Desk Pro — Unified Cloud Portal API Client for Android (v2.6.0).
@@ -49,6 +50,7 @@ class PortalApiClient(
             readTimeout = timeoutMs
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept-Encoding", "gzip")
             setRequestProperty("User-Agent", USER_AGENT)
             if (auth && !sessionToken.isNullOrBlank()) {
                 setRequestProperty("Authorization", "Bearer $sessionToken")
@@ -59,7 +61,12 @@ class PortalApiClient(
             }
         }
         val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val rawStream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val stream = if (rawStream != null && conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+            GZIPInputStream(rawStream)
+        } else {
+            rawStream
+        }
         val text = if (stream != null) {
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
         } else {
@@ -334,6 +341,8 @@ class PortalApiClient(
     // ── Admin APIs (ADMIN-1 Support + ADMIN-2 Owner) ─────────────────────────
 
     fun adminMe(): JSONObject = request("GET", "/api/admin/me", auth = true).getJSONObject("admin")
+
+    fun adminBootstrap(): JSONObject = request("GET", "/api/admin/bootstrap", auth = true)
 
     fun adminListCustomers(): JSONObject = request("GET", "/api/admin/customers", auth = true)
 

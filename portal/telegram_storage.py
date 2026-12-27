@@ -18,8 +18,9 @@ import os
 import secrets
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from portal.crypto_vault import decrypt_bytes, encrypt_bytes, get_vault_master_key
 
@@ -140,6 +141,7 @@ class HybridVaultStorage:
             label="backup",
         )
         self.save_offline = os.environ.get("PORTAL_OFFLINE_BACKUP", "1").strip() != "0"
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cdp-tg")
 
     def status(self) -> dict[str, Any]:
         return {
@@ -148,8 +150,24 @@ class HybridVaultStorage:
             "cloud_backup_configured": self.backup.configured,
         }
 
+    def _upload_dual_parallel(self, doc_uid: str, ext: str, filename: str, customer_id: int, payload: bytes) -> tuple[str, str]:
+        caption = f"{doc_uid} | CUST-{int(customer_id)} | {filename}"
+        fut1 = (
+            self._executor.submit(self.primary.upload_document, f"{doc_uid}{ext}.enc", payload, caption)
+            if self.primary.configured
+            else None
+        )
+        fut2 = (
+            self._executor.submit(self.backup.upload_document, f"{doc_uid}{ext}.enc", payload, f"[BACKUP] {caption}")
+            if self.backup.configured
+            else None
+        )
+        fid1 = (fut1.result() or "") if fut1 is not None else ""
+        fid2 = (fut2.result() or "") if fut2 is not None else ""
+        return fid1, fid2
+
     def store(self, *, customer_id: int, doc_uid: str, ext: str, filename: str, data: bytes) -> dict[str, str]:
-        """Store encrypted bytes in offline + primary TG + backup TG. Never raises if TG is unconfigured."""
+        """Store encrypted bytes in offline + parallel primary/backup TG."""
         payload = encrypt_bytes(data, self.vault_key)
         result = {"tg_primary_file_id": "", "tg_backup_file_id": "", "stored_name": f"{doc_uid}{ext}"}
         if self.save_offline:
@@ -160,16 +178,40 @@ class HybridVaultStorage:
                 raise ValueError("Unsafe storage path")
             dest.write_bytes(payload)
 
-        caption = f"{doc_uid} | CUST-{int(customer_id)} | {filename}"
-        if self.primary.configured:
-            fid = self.primary.upload_document(f"{doc_uid}{ext}.enc", payload, caption=caption)
-            if fid:
-                result["tg_primary_file_id"] = fid
-        if self.backup.configured:
-            bfid = self.backup.upload_document(f"{doc_uid}{ext}.enc", payload, caption=f"[BACKUP] {caption}")
-            if bfid:
-                result["tg_backup_file_id"] = bfid
+        fid1, fid2 = self._upload_dual_parallel(doc_uid, ext, filename, customer_id, payload)
+        result["tg_primary_file_id"] = fid1
+        result["tg_backup_file_id"] = fid2
         return result
+
+    def store_async(
+        self,
+        *,
+        customer_id: int,
+        doc_uid: str,
+        ext: str,
+        filename: str,
+        data: bytes,
+        on_synced: Callable[[str, str], None] | None = None,
+    ) -> dict[str, str]:
+        """Encrypt & save locally immediately (<10ms), then upload to both Telegram channels concurrently in background."""
+        payload = encrypt_bytes(data, self.vault_key)
+        stored_name = f"{doc_uid}{ext}"
+        if self.save_offline:
+            cust_dir = self.offline_dir / f"cust_{int(customer_id)}"
+            cust_dir.mkdir(parents=True, exist_ok=True)
+            dest = (cust_dir / stored_name).resolve()
+            if dest.parent != cust_dir.resolve():
+                raise ValueError("Unsafe storage path")
+            dest.write_bytes(payload)
+
+        if self.primary.configured or self.backup.configured:
+            def _bg() -> None:
+                fid1, fid2 = self._upload_dual_parallel(doc_uid, ext, filename, customer_id, payload)
+                if (fid1 or fid2) and on_synced is not None:
+                    on_synced(fid1, fid2)
+
+            self._executor.submit(_bg)
+        return {"tg_primary_file_id": "", "tg_backup_file_id": "", "stored_name": stored_name}
 
     def retrieve(
         self,

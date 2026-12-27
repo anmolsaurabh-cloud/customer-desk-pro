@@ -385,13 +385,28 @@
       }
     }
 
-    async function refreshAdminDashboard() {
-      const listData = await api("/api/admin/customers");
-      admState.customers = listData.customers || [];
-      renderCategories(listData.categories || []);
+    function applyAdminBootstrap(data, saveCache = false) {
+      admState.customers = data.customers || [];
+      renderCategories(data.categories || []);
       renderCustomers();
-      await loadTasksAndPayments();
+      renderTasksAndPaymentsData(data.tasks || [], data.payments || [], data.total_amount || 0);
       syncCustomerDropdowns();
+      if (saveCache && admState.admin) {
+        try {
+          localStorage.setItem(`cdp_admin_boot_${admState.admin.admin_id || "ADMIN"}`, JSON.stringify(data));
+        } catch (_) {}
+      }
+    }
+
+    async function refreshAdminDashboard() {
+      if (admState.admin) {
+        try {
+          const cached = localStorage.getItem(`cdp_admin_boot_${admState.admin.admin_id || "ADMIN"}`);
+          if (cached) applyAdminBootstrap(JSON.parse(cached), false);
+        } catch (_) {}
+      }
+      const boot = await api("/api/admin/bootstrap");
+      applyAdminBootstrap(boot, true);
     }
 
     function enterAdminSession(admin) {
@@ -533,9 +548,8 @@
         renderCategories(r.categories || []);
       } catch (err) { showAdmErr(err.message); }
     });
-    async function loadTasksAndPayments() {
-      const [tr, pr] = await Promise.all([api("/api/admin/tasks"), api("/api/admin/payments")]);
-      admState.tasks = tr.tasks || [];
+    function renderTasksAndPaymentsData(tasksList, paymentsList, totalAmount) {
+      admState.tasks = tasksList || [];
       const tl = $("adm-task-list"); tl.innerHTML = "";
       for (const t of admState.tasks) {
         const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
@@ -551,14 +565,18 @@
         tl.appendChild(d);
       }
       const pl = $("adm-pay-list"); pl.innerHTML = "";
-      $("adm-total-money").textContent = `₹${Number(pr.total_amount || 0).toFixed(2)}`;
-      for (const p of pr.payments || []) {
+      $("adm-total-money").textContent = `₹${Number(totalAmount || 0).toFixed(2)}`;
+      for (const p of paymentsList || []) {
         const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
         const custLabel = p.customer_user_id ? ` [${p.customer_user_id}]` : "";
         d.innerHTML = `<span><strong>₹${p.amount}</strong>${custLabel} &middot; ${p.note || "Payment"}</span><span class="muted">${p.paid_date || ""}</span>`;
         pl.appendChild(d);
       }
       syncPaymentTasks();
+    }
+    async function loadTasksAndPayments() {
+      const [tr, pr] = await Promise.all([api("/api/admin/tasks"), api("/api/admin/payments")]);
+      renderTasksAndPaymentsData(tr.tasks || [], pr.payments || [], pr.total_amount || 0);
     }
     $("adm-task-form").addEventListener("submit", async (e) => {
       e.preventDefault();

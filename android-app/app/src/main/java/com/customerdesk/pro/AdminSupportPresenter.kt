@@ -177,30 +177,41 @@ class AdminSupportPresenter(
         }
         rootLayout.addView(bottomNav)
 
+        loadCachedFirst()
         renderTab()
         refreshAll(false)
         return rootLayout
     }
 
+    private fun adminCacheKey(): String =
+        "admin_bootstrap_${admin.optString("admin_id", "ADMIN").uppercase()}"
+
+    private fun applyBootstrapJson(res: JSONObject) {
+        val cArr = res.optJSONArray("customers") ?: JSONArray()
+        customers = (0 until cArr.length()).map { cArr.getJSONObject(it) }
+        val catArr = res.optJSONArray("categories")
+        if (catArr != null) {
+            categories = (0 until catArr.length()).mapNotNull { catArr.optString(it).takeIf { s -> s.isNotBlank() } }
+        }
+        val tArr = res.optJSONArray("tasks") ?: JSONArray()
+        tasks = (0 until tArr.length()).map { tArr.getJSONObject(it) }
+        val pArr = res.optJSONArray("payments") ?: JSONArray()
+        payments = (0 until pArr.length()).map { pArr.getJSONObject(it) }
+        totalCollection = res.optDouble("total_amount", 0.0)
+    }
+
+    private fun loadCachedFirst() {
+        cache.loadJsonObject(adminCacheKey())?.let { applyBootstrapJson(it) }
+    }
+
     fun refreshAll(showToast: Boolean = false) {
         scope.launch {
             try {
-                val (cRes, tArr, pRes) = withContext(Dispatchers.IO) {
-                    val c = api.adminListCustomers()
-                    val t = api.adminListTasks()
-                    val py = api.adminListPayments()
-                    Triple(c, t, py)
+                val res = withContext(Dispatchers.IO) {
+                    api.adminBootstrap()
                 }
-                val cArr = cRes.optJSONArray("customers") ?: JSONArray()
-                customers = (0 until cArr.length()).map { cArr.getJSONObject(it) }
-                val catArr = cRes.optJSONArray("categories")
-                if (catArr != null) {
-                    categories = (0 until catArr.length()).mapNotNull { catArr.optString(it).takeIf { s -> s.isNotBlank() } }
-                }
-                tasks = (0 until tArr.length()).map { tArr.getJSONObject(it) }
-                val pArr = pRes.optJSONArray("payments") ?: JSONArray()
-                payments = (0 until pArr.length()).map { pArr.getJSONObject(it) }
-                totalCollection = pRes.optDouble("total_amount", 0.0)
+                applyBootstrapJson(res)
+                cache.saveJsonObject(adminCacheKey(), res)
                 renderTab()
                 if (showToast) toast("Synced live data (${customers.size} customers)")
             } catch (ex: Exception) {

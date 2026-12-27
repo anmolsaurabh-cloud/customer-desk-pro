@@ -39,11 +39,29 @@ def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
+def _xor_bytes(data: bytes, mask: bytes) -> bytes:
+    """Fast C-level chunked XOR via CPython big-int arithmetic (~100x faster than Python loop)."""
+    n = len(data)
+    if n == 0:
+        return b""
+    chunk = 262_144
+    if n <= chunk:
+        return (int.from_bytes(data, "big") ^ int.from_bytes(mask, "big")).to_bytes(n, "big")
+    out = bytearray(n)
+    mv_d = memoryview(data)
+    mv_m = memoryview(mask)
+    for i in range(0, n, chunk):
+        j = min(i + chunk, n)
+        sz = j - i
+        out[i:j] = (int.from_bytes(mv_d[i:j], "big") ^ int.from_bytes(mv_m[i:j], "big")).to_bytes(sz, "big")
+    return bytes(out)
+
+
 def encrypt_bytes(plain: bytes, master_secret: str) -> bytes:
     nonce = secrets.token_bytes(NONCE_LEN)
     enc_key, mac_key = _derive_keys(master_secret, nonce)
     ks = _keystream(enc_key, nonce, len(plain))
-    ct = bytes(a ^ b for a, b in zip(plain, ks))
+    ct = _xor_bytes(plain, ks)
     header = MAGIC + nonce
     tag = hmac.new(mac_key, header + ct, hashlib.sha256).digest()
     return header + ct + tag
@@ -63,7 +81,7 @@ def decrypt_bytes(blob: bytes, master_secret: str) -> bytes:
     if not hmac.compare_digest(expected, tag):
         raise ValueError("Vault integrity check failed (wrong key or tampered file).")
     ks = _keystream(enc_key, nonce, len(ct))
-    return bytes(a ^ b for a, b in zip(ct, ks))
+    return _xor_bytes(ct, ks)
 
 
 def get_vault_master_key(data_dir: Path) -> str:

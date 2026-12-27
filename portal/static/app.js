@@ -351,8 +351,7 @@
   }
 
   async function loadPortalData() {
-    const me = await api("/api/me");
-    const docsRes = await api("/api/documents");
+    const [me, docsRes] = await Promise.all([api("/api/me"), api("/api/documents")]);
     state.customer = me.customer;
     state.docs = docsRes.documents || [];
     renderProfile(me.customer, me.doc_count, me.total_bytes);

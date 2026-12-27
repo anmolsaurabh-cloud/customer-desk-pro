@@ -7,10 +7,12 @@ Synced live with the shared `portal/` backend (zero webview).
 
 from __future__ import annotations
 
-import json
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+try:
+    from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
+except ImportError:
+    from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -86,6 +88,10 @@ class AdminPortalWindow(QDialog):
         )
         self.customers: list[dict] = []
         self.tasks: list[dict] = []
+        self._http = KeepAliveHttpClient(self.base_url)
+        self._cache = DesktopDiskCache()
+        self._refresh_gen = 0
+        self._had_cache = False
         self.legacy_db_path: Path | None = find_default_legacy_db()
         self.legacy_customers: list[dict] = []
         self._sync_workers: dict[str, _LegacySyncWorker] = {}
@@ -102,9 +108,12 @@ class AdminPortalWindow(QDialog):
         title = QLabel(f"<b>{self.admin_info.get('display_name', self.admin_id)}</b> &nbsp; [{role_lbl}]")
         title.setStyleSheet("font-size:15px;")
         hdr.addWidget(title)
+        self.sync_status_lbl = QLabel("Loading...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
+        hdr.addWidget(self.sync_status_lbl)
         hdr.addStretch()
         btn_ref = QPushButton("Refresh All")
-        btn_ref.clicked.connect(self.refresh_all)
+        btn_ref.clicked.connect(lambda _c=False: self.refresh_all(silent=False))
         hdr.addWidget(btn_ref)
         root.addLayout(hdr)
 
@@ -234,62 +243,102 @@ class AdminPortalWindow(QDialog):
         self.legacy_tab_idx = tabs.addTab(old_tab, "Old Local Customers")
 
         root.addWidget(tabs, 1)
-        self.refresh_all()
+        self._load_cached_first()
+        self._refresh_legacy_customers()
+        self.refresh_all(silent=True)
 
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.5",
+            "User-Agent": "CustomerDeskPro-Desktop/2.6",
         }
 
-    def _api(self, method: str, path: str, body: dict | None = None) -> dict:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_msg = f"HTTP {exc.code}"
+    def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 25.0) -> dict:
+        return self._http.request_json(
+            method,
+            path,
+            body=body,
+            token=self.token,
+            timeout=timeout,
+        )
+
+    def _bootstrap_cache_key(self) -> str:
+        return f"admin_bootstrap_{self.admin_id or 'ADMIN'}"
+
+    def _apply_bootstrap_payload(self, payload: dict, *, save_cache: bool) -> None:
+        self.customers = list(payload.get("customers", []) or [])
+        self._render_customers()
+
+        self.tasks = list(payload.get("tasks", []) or [])
+        self.task_list.clear()
+        for t in self.tasks:
+            self.task_list.addItem(
+                f"[{t.get('status', 'pending').upper()}]  {t.get('title', '')}  —  Due: {t.get('due_date', '—') or '—'}  |  ₹{t.get('total_payable') or t.get('amount') or 0}"
+            )
+
+        self.pay_total_lbl.setText(f"Total Collection: ₹{float(payload.get('total_amount', 0) or 0):.2f}")
+        self.pay_list.clear()
+        for p in payload.get("payments", []) or []:
+            self.pay_list.addItem(
+                f"₹{p.get('amount', 0)}  •  {p.get('note', 'Payment') or 'Payment'}  —  {p.get('paid_date', '') or str(p.get('created_at', ''))[:10]}"
+            )
+        if save_cache:
+            self._cache.save_json(self._bootstrap_cache_key(), payload)
+        self._had_cache = True
+        if hasattr(self, "legacy_customers"):
+            self._render_legacy_customers()
+
+    def _load_cached_first(self) -> None:
+        cached = self._cache.load_json(self._bootstrap_cache_key())
+        if isinstance(cached, dict) and (cached.get("customers") is not None):
+            self._apply_bootstrap_payload(cached, save_cache=False)
+            self.sync_status_lbl.setText(f"Cached ({len(self.customers)}) • Syncing...")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+
+    def refresh_all(self, _checked: bool = False, *, silent: bool = False) -> None:
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+        self.sync_status_lbl.setText("⏳ Syncing Cloud...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
+
+        def _fetch() -> dict:
             try:
-                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
-                if err_obj.get("error"):
-                    err_msg = str(err_obj["error"])
-            except Exception:
-                pass
-            raise RuntimeError(err_msg) from exc
-
-    def refresh_all(self) -> None:
-        try:
+                res = self._api("GET", "/api/admin/bootstrap")
+                if isinstance(res, dict) and "customers" in res:
+                    return res
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "404" not in msg and "not found" not in msg and "mock" not in msg:
+                    raise
             cres = self._api("GET", "/api/admin/customers")
-            self.customers = cres.get("customers", [])
-            self._render_customers()
-        except Exception as exc:
-            QMessageBox.warning(self, "Customers Error", str(exc))
-
-        try:
             tres = self._api("GET", "/api/admin/tasks")
-            self.tasks = tres.get("tasks", [])
-            self.task_list.clear()
-            for t in self.tasks:
-                self.task_list.addItem(
-                    f"[{t.get('status', 'pending').upper()}]  {t.get('title', '')}  —  Due: {t.get('due_date', '—') or '—'}  |  ₹{t.get('total_payable') or t.get('amount') or 0}"
-                )
-        except Exception:
-            pass
-
-        try:
             pres = self._api("GET", "/api/admin/payments")
-            self.pay_total_lbl.setText(f"Total Collection: ₹{float(pres.get('total_amount', 0)):.2f}")
-            self.pay_list.clear()
-            for p in pres.get("payments", []):
-                self.pay_list.addItem(
-                    f"₹{p.get('amount', 0)}  •  {p.get('note', 'Payment') or 'Payment'}  —  {p.get('paid_date', '') or p.get('created_at', '')[:10]}"
-                )
-        except Exception:
-            pass
+            return {
+                "ok": True,
+                "customers": cres.get("customers", []),
+                "categories": cres.get("categories", []),
+                "tasks": tres.get("tasks", []),
+                "payments": pres.get("payments", []),
+                "total_amount": pres.get("total_amount", 0),
+            }
 
-        self._refresh_legacy_customers()
+        def _ok(res: dict) -> None:
+            if gen != self._refresh_gen:
+                return
+            self._apply_bootstrap_payload(res, save_cache=True)
+            self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 10px;")
+
+        def _err(msg: str) -> None:
+            if gen != self._refresh_gen:
+                return
+            self.sync_status_lbl.setText("⚠ Offline / Sync delayed")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+            if not silent and not self._had_cache:
+                QMessageBox.warning(self, "Sync Error", msg)
+
+        run_bg(self, _fetch, _ok, _err)
 
     def choose_legacy_db(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -452,19 +501,27 @@ class AdminPortalWindow(QDialog):
         self._update_legacy_banner_and_tab(pending_cnt)
 
     def _refresh_cloud_customers_quiet(self) -> None:
-        try:
-            cres = self._api("GET", "/api/admin/customers")
-            self.customers = cres.get("customers", [])
+        def _ok(cres: dict) -> None:
+            self.customers = list(cres.get("customers", []) or [])
             self._render_customers()
-        except Exception:
-            pass
+            self._render_legacy_customers()
+
+        run_bg(self, lambda: self._api("GET", "/api/admin/customers"), _ok)
 
     def backup_cloud_db_now(self) -> None:
-        try:
-            self._api("POST", "/api/admin/backup-db", {})
+        self.sync_status_lbl.setText("⏳ Backing up DB...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
+
+        def _ok(_res: dict) -> None:
+            self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 10px;")
             QMessageBox.information(self, "Backup Complete", "Encrypted database snapshot backed up to Dual Telegram!")
-        except Exception as exc:
-            QMessageBox.warning(self, "Backup Error", str(exc))
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Backup error")
+            QMessageBox.warning(self, "Backup Error", msg)
+
+        run_bg(self, lambda: self._api("POST", "/api/admin/backup-db", {}, timeout=60.0), _ok, _err)
 
     def assign_and_sync_legacy_customer(self) -> None:
         items = getattr(self, "filtered_legacy", [])
@@ -696,12 +753,20 @@ class AdminPortalWindow(QDialog):
         form.addRow("", btn)
 
         def _go() -> None:
-            try:
-                res = self._api("POST", "/api/auth/login", {"user_id": cust["user_id"], "password": ed_pw.text()})
+            btn.setEnabled(False)
+            btn.setText("Verifying...")
+            payload = {"user_id": cust["user_id"], "password": ed_pw.text()}
+
+            def _ok(res: dict) -> None:
                 dlg.accept()
                 CustomerPortalWindow(self.base_url, res["token"], res["customer"], self).exec()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Unlock Failed", str(exc))
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Verify & Open Vault")
+                QMessageBox.warning(dlg, "Unlock Failed", msg)
+
+            run_bg(self, lambda: self._api("POST", "/api/auth/login", payload), _ok, _err)
 
         btn.clicked.connect(_go)
         dlg.exec()
@@ -710,11 +775,17 @@ class AdminPortalWindow(QDialog):
         cust = self._selected_customer()
         if not cust:
             return
-        try:
-            res = self._api("POST", "/api/admin/impersonate", {"customer_id": cust["id"]})
+        self.sync_status_lbl.setText(f"⏳ Opening {cust.get('user_id', '')}...")
+
+        def _ok(res: dict) -> None:
+            self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
             CustomerPortalWindow(self.base_url, res["token"], res["customer"], self).exec()
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", str(exc))
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Error")
+            QMessageBox.warning(self, "Error", msg)
+
+        run_bg(self, lambda: self._api("POST", "/api/admin/impersonate", {"customer_id": cust["id"]}), _ok, _err)
 
     def open_manage_admins(self) -> None:
         from PySide6.QtWidgets import QCheckBox, QComboBox
@@ -773,12 +844,19 @@ class AdminPortalWindow(QDialog):
             if not any((payload["new_admin_id"], payload["new_password"], payload["new_password2"])):
                 QMessageBox.information(dlg, "Nothing Selected", "Check at least one field to update.")
                 return
-            try:
-                self._api("POST", "/api/admin/manage-admins", payload)
+            btn.setEnabled(False)
+            btn.setText("Saving...")
+
+            def _ok(_res: dict) -> None:
                 QMessageBox.information(dlg, "Updated", f"{cb_target.currentText()} updated successfully!")
                 dlg.accept()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Save Selected Changes")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("POST", "/api/admin/manage-admins", payload), _ok, _err)
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -789,41 +867,63 @@ class AdminPortalWindow(QDialog):
             return
         if QMessageBox.question(self, "Move to Trash", f"Move '{cust.get('full_name', '')}' to Trash? Recoverable for 30 days.") != QMessageBox.Yes:
             return
-        try:
-            self._api("POST", f"/api/admin/customers/{cust['id']}/delete", {})
-            self.refresh_all()
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", str(exc))
+        self.sync_status_lbl.setText("⏳ Moving to Trash...")
+
+        def _ok(_res: dict) -> None:
+            self.refresh_all(silent=True)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Error")
+            QMessageBox.warning(self, "Error", msg)
+
+        run_bg(self, lambda: self._api("POST", f"/api/admin/customers/{cust['id']}/delete", {}), _ok, _err)
 
     def open_trash_dialog(self) -> None:
-        try:
-            deleted = self._api("GET", "/api/admin/customers/trash").get("customers", [])
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", str(exc))
-            return
         dlg = QDialog(self)
         dlg.setWindowTitle("Trash — Recover Deleted Customers (30 Days)")
         dlg.resize(620, 420)
         dlg.setStyleSheet(STUDIO_QSS)
         lay = QVBoxLayout(dlg)
         lst = QListWidget()
-        for c in deleted:
-            lst.addItem(f"{c.get('full_name', '')}  [{c.get('user_id', '')}]  —  Deleted: {c.get('deleted_at', '')}")
+        lst.addItem("Loading trash items...")
         lay.addWidget(lst, 1)
         btn = QPushButton("Restore Selected Customer")
+        btn.setEnabled(False)
         lay.addWidget(btn)
+        deleted_ref: list[dict] = []
+
+        def _loaded(res: dict) -> None:
+            deleted_ref[:] = list(res.get("customers", []) or [])
+            lst.clear()
+            for c in deleted_ref:
+                lst.addItem(f"{c.get('full_name', '')}  [{c.get('user_id', '')}]  —  Deleted: {c.get('deleted_at', '')}")
+            btn.setEnabled(bool(deleted_ref))
+
+        def _load_err(msg: str) -> None:
+            lst.clear()
+            lst.addItem(f"Failed to load trash: {msg}")
+
+        run_bg(self, lambda: self._api("GET", "/api/admin/customers/trash"), _loaded, _load_err)
 
         def _restore() -> None:
             idx = lst.currentRow()
-            if idx < 0 or idx >= len(deleted):
+            if idx < 0 or idx >= len(deleted_ref):
                 return
-            try:
-                self._api("POST", f"/api/admin/customers/{deleted[idx]['id']}/restore", {})
+            cid = deleted_ref[idx]["id"]
+            btn.setEnabled(False)
+            btn.setText("Restoring...")
+
+            def _ok(_res: dict) -> None:
                 QMessageBox.information(dlg, "Restored", "Customer restored successfully!")
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Restore Selected Customer")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("POST", f"/api/admin/customers/{cid}/restore", {}), _ok, _err)
 
         btn.clicked.connect(_restore)
         dlg.exec()
@@ -845,23 +945,27 @@ class AdminPortalWindow(QDialog):
         form.addRow("", btn)
 
         def _save() -> None:
-            try:
-                self._api(
-                    "POST",
-                    "/api/admin/customers",
-                    {
-                        "user_id": u.text().strip(),
-                        "full_name": n.text().strip(),
-                        "phone": ph.text().strip(),
-                        "email": em.text().strip(),
-                        "address": addr.text().strip(),
-                        "password": pw.text(),
-                    },
-                )
+            payload = {
+                "user_id": u.text().strip(),
+                "full_name": n.text().strip(),
+                "phone": ph.text().strip(),
+                "email": em.text().strip(),
+                "address": addr.text().strip(),
+                "password": pw.text(),
+            }
+            btn.setEnabled(False)
+            btn.setText("Creating...")
+
+            def _ok(_res: dict) -> None:
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Create")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("POST", "/api/admin/customers", payload), _ok, _err)
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -892,23 +996,27 @@ class AdminPortalWindow(QDialog):
         form.addRow("", btn)
 
         def _save() -> None:
-            try:
-                self._api(
-                    "PUT",
-                    f"/api/admin/customers/{cust['id']}",
-                    {
-                        "user_id": u.text().strip(),
-                        "full_name": n.text().strip(),
-                        "phone": ph.text().strip(),
-                        "email": em.text().strip(),
-                        "address": addr.text().strip(),
-                        "new_password": pw.text(),
-                    },
-                )
+            payload = {
+                "user_id": u.text().strip(),
+                "full_name": n.text().strip(),
+                "phone": ph.text().strip(),
+                "email": em.text().strip(),
+                "address": addr.text().strip(),
+                "new_password": pw.text(),
+            }
+            btn.setEnabled(False)
+            btn.setText("Saving...")
+
+            def _ok(_res: dict) -> None:
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Save Changes")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("PUT", f"/api/admin/customers/{cust['id']}", payload), _ok, _err)
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -938,23 +1046,27 @@ class AdminPortalWindow(QDialog):
         form.addRow("", btn)
 
         def _save() -> None:
-            try:
-                self._api(
-                    "POST",
-                    "/api/admin/tasks",
-                    {
-                        "customer_id": cb_cust.currentData(),
-                        "title": t.text().strip(),
-                        "due_date": d.text().strip(),
-                        "amount": amt.value(),
-                        "discount": disc.value(),
-                        "gst_pct": gst.value(),
-                    },
-                )
+            payload = {
+                "customer_id": cb_cust.currentData(),
+                "title": t.text().strip(),
+                "due_date": d.text().strip(),
+                "amount": amt.value(),
+                "discount": disc.value(),
+                "gst_pct": gst.value(),
+            }
+            btn.setEnabled(False)
+            btn.setText("Saving...")
+
+            def _ok(_res: dict) -> None:
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Save Task")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("POST", "/api/admin/tasks", payload), _ok, _err)
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -964,11 +1076,16 @@ class AdminPortalWindow(QDialog):
         if idx < 0 or idx >= len(self.tasks):
             return
         tid = self.tasks[idx]["id"]
-        try:
-            self._api("POST", f"/api/admin/tasks/{tid}/complete", {})
-            self.refresh_all()
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", str(exc))
+        self.sync_status_lbl.setText("⏳ Completing task...")
+
+        def _ok(_res: dict) -> None:
+            self.refresh_all(silent=True)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Error")
+            QMessageBox.warning(self, "Error", msg)
+
+        run_bg(self, lambda: self._api("POST", f"/api/admin/tasks/{tid}/complete", {}), _ok, _err)
 
     def add_payment(self) -> None:
         from PySide6.QtWidgets import QComboBox
@@ -1008,21 +1125,25 @@ class AdminPortalWindow(QDialog):
         def _save() -> None:
             t_label = cb_task.currentData()
             final_note = f"[{t_label}] {note.text().strip()}".strip() if t_label else note.text().strip()
-            try:
-                self._api(
-                    "POST",
-                    "/api/admin/payments",
-                    {
-                        "customer_id": cb_cust.currentData(),
-                        "amount": amt.value(),
-                        "paid_date": d.text().strip(),
-                        "note": final_note,
-                    },
-                )
+            payload = {
+                "customer_id": cb_cust.currentData(),
+                "amount": amt.value(),
+                "paid_date": d.text().strip(),
+                "note": final_note,
+            }
+            btn.setEnabled(False)
+            btn.setText("Saving...")
+
+            def _ok(_res: dict) -> None:
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Save Payment")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api("POST", "/api/admin/payments", payload), _ok, _err)
 
         btn.clicked.connect(_save)
         dlg.exec()

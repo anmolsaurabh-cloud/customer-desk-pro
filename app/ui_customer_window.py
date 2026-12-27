@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import base64
 import json
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+try:
+    from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
+except ImportError:
+    from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -58,6 +61,11 @@ class CustomerPortalWindow(QDialog):
         self._folder_locks: dict[str, str] = {}
         self._unlocked_folders: set[str] = set()
         self._preview_cache: dict[str, bytes] = {}
+        self._http = KeepAliveHttpClient(self.base_url)
+        self._cache = DesktopDiskCache()
+        self._preview_gen = 0
+        self._refresh_gen = 0
+        self._ledger_data: dict = {}
 
         self.setWindowTitle(f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})")
         self.resize(1280, 720)
@@ -157,9 +165,13 @@ class CustomerPortalWindow(QDialog):
             b.clicked.connect(fn)
             acts.addWidget(b)
         right.addLayout(acts)
+        self.sync_status_lbl = QLabel("Loading vault...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:11.5px;padding:2px 4px;")
+        right.addWidget(self.sync_status_lbl)
         root.addLayout(right, 2)
 
-        self.refresh_all()
+        self._load_cached_first()
+        self.refresh_all(silent=True)
 
     def _profile_html(self) -> str:
         c = self.customer
@@ -177,44 +189,52 @@ class CustomerPortalWindow(QDialog):
             "User-Agent": "CustomerDeskPro-Desktop/2.5",
         }
 
-    def _api_json(self, method: str, path: str, body: dict | None = None) -> dict:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(), method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_msg = f"HTTP {exc.code}"
-            try:
-                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
-                if err_obj.get("error"):
-                    err_msg = str(err_obj["error"])
-            except Exception:
-                pass
-            raise RuntimeError(err_msg) from exc
-
-    def _api_bytes(self, path: str) -> bytes:
-        if path in self._preview_cache:
-            return self._preview_cache[path]
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            headers={"Authorization": f"Bearer {self.token}", "User-Agent": "CustomerDeskPro-Desktop/2.5"},
-            method="GET",
+    def _api_json(self, method: str, path: str, body: dict | None = None, timeout: float = 45.0) -> dict:
+        return self._http.request_json(
+            method,
+            path,
+            body=body,
+            token=self.token,
+            timeout=timeout,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            err_msg = f"HTTP {exc.code}"
+
+    def _bytes_cache_key(self, path: str) -> str:
+        uid = str(self.customer.get("user_id") or "CUST").upper()
+        return f"cust_{uid}_{path}"
+
+    def _cached_bytes_or_none(self, path: str) -> bytes | None:
+        hit = self._preview_cache.get(path)
+        if hit:
+            return hit
+        disk = self._cache.get_bytes(self._bytes_cache_key(path))
+        if disk:
+            self._preview_cache[path] = disk
+            return disk
+        return None
+
+    def _api_bytes(self, path: str, *, allow_cache: bool = True) -> bytes:
+        if allow_cache:
+            cached = self._cached_bytes_or_none(path)
+            if cached is not None:
+                return cached
+        status, raw = self._http.request_raw(
+            "GET",
+            path,
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=25.0,
+        )
+        if status < 200 or status >= 300:
+            err_msg = f"HTTP {status}"
             try:
-                err_obj = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                err_obj = json.loads(raw.decode("utf-8", errors="ignore"))
                 if err_obj.get("error"):
                     err_msg = str(err_obj["error"])
             except Exception:
                 pass
-            raise RuntimeError(err_msg) from exc
-        if "/preview-image" in path:
+            raise RuntimeError(err_msg)
+        if "/preview-image" in path or "/download" in path:
             self._preview_cache[path] = raw
+            self._cache.put_bytes(self._bytes_cache_key(path), raw)
         return raw
 
     def _selected_doc(self) -> dict | None:
@@ -225,21 +245,71 @@ class CustomerPortalWindow(QDialog):
             return None
         return doc
 
-    def refresh_all(self) -> None:
-        try:
-            dres = self._api_json("GET", "/api/documents")
-            self.docs = dres.get("documents", [])
+    def _uid_key(self) -> str:
+        return str(self.customer.get("user_id") or "CUST").upper()
+
+    def _apply_ledger(self, lg: dict) -> None:
+        self._ledger_data = dict(lg or {})
+        self.ledger_lbl.setText(
+            f"Billed: ₹{self._ledger_data.get('total_billed', 0)}  |  "
+            f"Paid: ₹{self._ledger_data.get('total_paid', 0)}  |  "
+            f"Due: ₹{self._ledger_data.get('total_due', 0)}"
+        )
+
+    def _load_cached_first(self) -> None:
+        uid = self._uid_key()
+        cdocs = self._cache.load_json(f"cust_docs_{uid}")
+        if isinstance(cdocs, list):
+            self.docs = cdocs
             self._render_docs()
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", f"Could not load documents: {exc}")
-        try:
-            lres = self._api_json("GET", "/api/me/ledger")
-            lg = lres.get("ledger", {})
-            self.ledger_lbl.setText(
-                f"Billed: ₹{lg.get('total_billed', 0)}  |  Paid: ₹{lg.get('total_paid', 0)}  |  Due: ₹{lg.get('total_due', 0)}"
-            )
-        except Exception:
-            self.ledger_lbl.setText("Billed: ₹0  |  Paid: ₹0  |  Due: ₹0")
+        clg = self._cache.load_json(f"cust_ledger_{uid}")
+        if isinstance(clg, dict):
+            self._apply_ledger(clg)
+        if isinstance(cdocs, list) or isinstance(clg, dict):
+            self.sync_status_lbl.setText(f"Cached ({len(self.docs)} docs) • Syncing Cloud...")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:11.5px;padding:2px 4px;")
+
+    def refresh_all(self, _checked: bool = False, *, silent: bool = False) -> None:
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+        self.sync_status_lbl.setText("⏳ Syncing Cloud Vault...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:11.5px;padding:2px 4px;")
+
+        def _fetch() -> tuple[list[dict], dict | None]:
+            dres = self._api_json("GET", "/api/documents")
+            docs = list(dres.get("documents", []) or [])
+            try:
+                lres = self._api_json("GET", "/api/me/ledger")
+                lg = lres.get("ledger", {})
+            except Exception:
+                lg = None
+            return docs, lg
+
+        def _ok(res: tuple[list[dict], dict | None]) -> None:
+            if gen != self._refresh_gen:
+                return
+            docs, lg = res
+            uid = self._uid_key()
+            self.docs = docs
+            self._cache.save_json(f"cust_docs_{uid}", docs)
+            self._render_docs()
+            if lg is not None:
+                self._apply_ledger(lg)
+                self._cache.save_json(f"cust_ledger_{uid}", lg)
+            elif not self._ledger_data:
+                self._apply_ledger({})
+            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:11.5px;padding:2px 4px;")
+
+        def _err(msg: str) -> None:
+            if gen != self._refresh_gen:
+                return
+            self.sync_status_lbl.setText("⚠ Offline cache active")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:11.5px;padding:2px 4px;")
+            if not silent and not self.docs:
+                QMessageBox.warning(self, "Error", f"Could not load documents: {msg}")
+
+        run_bg(self, _fetch, _ok, _err)
 
     def _render_docs(self) -> None:
         q = self.search_edit.text().strip().lower()
@@ -325,14 +395,32 @@ class CustomerPortalWindow(QDialog):
         if not path:
             return
         fp = Path(path)
-        mime = "image/png" if fp.suffix.lower() == ".png" else "image/jpeg"
-        b64_url = f"data:{mime};base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
-        try:
-            self._api_json("POST", "/api/me/photo", {"photo_base64": b64_url})
+        self.sync_status_lbl.setText("⏳ Uploading ID photo...")
+
+        def _work() -> dict:
+            try:
+                import io
+                from PIL import Image
+                im = Image.open(fp).convert("RGB")
+                im.thumbnail((420, 420))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=86)
+                b64_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            except Exception:
+                mime = "image/png" if fp.suffix.lower() == ".png" else "image/jpeg"
+                b64_url = f"data:{mime};base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
+            return self._api_json("POST", "/api/me/photo", {"photo_base64": b64_url})
+
+        def _ok(_res: dict) -> None:
+            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
             self.card_widget.canvas.set_customer(self.customer, photo_path=fp)
             QMessageBox.information(self, "Updated", "ID Card photo saved!")
-        except Exception as exc:
-            QMessageBox.critical(self, "Photo Error", str(exc))
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Photo error")
+            QMessageBox.critical(self, "Photo Error", msg)
+
+        run_bg(self, _work, _ok, _err)
 
     def upload_doc(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -341,8 +429,10 @@ class CustomerPortalWindow(QDialog):
         if not path:
             return
         fp = Path(path)
-        try:
-            self._api_json(
+        self.sync_status_lbl.setText(f"⏳ Encrypting & uploading {fp.name}...")
+
+        def _work() -> dict:
+            return self._api_json(
                 "POST",
                 "/api/documents/upload",
                 {
@@ -351,35 +441,78 @@ class CustomerPortalWindow(QDialog):
                     "category": "General",
                     "content_base64": base64.b64encode(fp.read_bytes()).decode("ascii"),
                 },
+                timeout=90.0,
             )
-            self.refresh_all()
-        except Exception as exc:
-            QMessageBox.critical(self, "Upload Failed", str(exc))
+
+        def _ok(_res: dict) -> None:
+            self.refresh_all(silent=True)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Upload error")
+            QMessageBox.critical(self, "Upload Failed", msg)
+
+        run_bg(self, _work, _ok, _err)
+
+    def _set_inline_pixmap(self, raw: bytes) -> None:
+        pm = QPixmap()
+        if pm.loadFromData(raw):
+            self.inline_preview.setPixmap(pm.scaled(300, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.inline_preview.setText("")
+        else:
+            self.inline_preview.setPixmap(QPixmap())
+            self.inline_preview.setText("Preview unavailable")
 
     def _update_inline_preview(self, item) -> None:
         doc = item.data(0, Qt.UserRole) if item is not None else None
+        self._preview_gen += 1
+        gen = self._preview_gen
         if not isinstance(doc, dict):
             self.inline_preview.setPixmap(QPixmap())
             self.inline_preview.setText("Expand a folder & select a document")
             return
-        try:
-            raw = self._api_bytes(f"/api/documents/{doc['doc_uid']}/preview-image")
-            pm = QPixmap()
-            if pm.loadFromData(raw):
-                self.inline_preview.setPixmap(pm.scaled(300, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                self.inline_preview.setText("")
-            else:
+        path = f"/api/documents/{doc['doc_uid']}/preview-image"
+        cached = self._cached_bytes_or_none(path)
+        if cached is not None:
+            self._set_inline_pixmap(cached)
+            return
+        self.inline_preview.setPixmap(QPixmap())
+        self.inline_preview.setText("⏳ Loading preview...")
+
+        def _ok(raw: bytes) -> None:
+            if gen == self._preview_gen:
+                self._set_inline_pixmap(raw)
+
+        def _err(_msg: str) -> None:
+            if gen == self._preview_gen:
+                self.inline_preview.setPixmap(QPixmap())
                 self.inline_preview.setText("Preview unavailable")
-        except Exception:
-            self.inline_preview.setText("Preview unavailable")
+
+        run_bg(self, lambda: self._api_bytes(path), _ok, _err)
 
     def view_selected(self) -> None:
         doc = self._selected_doc()
         if not doc:
             return
+        path = f"/api/documents/{doc['doc_uid']}/preview-image"
+        cached = self._cached_bytes_or_none(path)
+        if cached is not None:
+            self._open_preview_dialog(doc, cached)
+            return
+        self.sync_status_lbl.setText(f"⏳ Loading {doc.get('title', 'document')}...")
+
+        def _ok(raw: bytes) -> None:
+            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self._open_preview_dialog(doc, raw)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Preview error")
+            QMessageBox.warning(self, "Preview Error", msg)
+
+        run_bg(self, lambda: self._api_bytes(path), _ok, _err)
+
+    def _open_preview_dialog(self, doc: dict, raw: bytes) -> None:
         try:
             from PySide6.QtWidgets import QScrollArea
-            raw = self._api_bytes(f"/api/documents/{doc['doc_uid']}/preview-image")
             pm = QPixmap()
             pm.loadFromData(raw)
             dlg = QDialog(self)
@@ -448,22 +581,26 @@ class CustomerPortalWindow(QDialog):
         form.addRow("", save_btn)
 
         def _save() -> None:
-            try:
-                self._api_json(
-                    "PUT",
-                    f"/api/documents/{doc['doc_uid']}",
-                    {
-                        "title": ed_title.text().strip(),
-                        "category": ed_cat.currentText(),
-                        "sub_category": ed_sub.text().strip(),
-                        "issue_date": ed_issue.text().strip(),
-                        "expiry_date": ed_exp.text().strip(),
-                    },
-                )
+            payload = {
+                "title": ed_title.text().strip(),
+                "category": ed_cat.currentText(),
+                "sub_category": ed_sub.text().strip(),
+                "issue_date": ed_issue.text().strip(),
+                "expiry_date": ed_exp.text().strip(),
+            }
+            save_btn.setEnabled(False)
+            save_btn.setText("Saving...")
+
+            def _ok(_res: dict) -> None:
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                save_btn.setEnabled(True)
+                save_btn.setText("Save Changes")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api_json("PUT", f"/api/documents/{doc['doc_uid']}", payload), _ok, _err)
 
         save_btn.clicked.connect(_save)
         dlg.exec()
@@ -472,11 +609,24 @@ class CustomerPortalWindow(QDialog):
         doc = self._selected_doc()
         if not doc:
             return
-        try:
-            src_raw = self._api_bytes(f"/api/documents/{doc['doc_uid']}/preview-image")
-        except Exception as exc:
-            QMessageBox.warning(self, "Studio Error", f"Could not load preview: {exc}")
+        path = f"/api/documents/{doc['doc_uid']}/preview-image"
+        cached = self._cached_bytes_or_none(path)
+        if cached is not None:
+            self._open_studio_dialog(doc, cached)
             return
+        self.sync_status_lbl.setText("⏳ Opening Studio...")
+
+        def _ok(raw: bytes) -> None:
+            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self._open_studio_dialog(doc, raw)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Studio error")
+            QMessageBox.warning(self, "Studio Error", f"Could not load preview: {msg}")
+
+        run_bg(self, lambda: self._api_bytes(path), _ok, _err)
+
+    def _open_studio_dialog(self, doc: dict, src_raw: bytes) -> None:
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Document Studio — {doc.get('title', '')}")
@@ -705,28 +855,37 @@ class CustomerPortalWindow(QDialog):
         _refresh_preview()
 
         def _process() -> None:
-            try:
-                self._api_json(
-                    "POST",
-                    f"/api/documents/{doc['doc_uid']}/process",
-                    {
-                        "format": cb_fmt.currentText(),
-                        "rotate_deg": sl_rot.value(),
-                        "brightness": sl_br.value() / 100.0,
-                        "contrast": sl_ct.value() / 100.0,
-                        "saturation": sl_sat.value() / 100.0,
-                        "sharpness": sl_shp.value() / 100.0,
-                        "smooth": float(sl_sm.value()),
-                        "grayscale": chk_gray.isChecked(),
-                        "target_kb": sp_kb.value() or None,
-                        "crop_pct": [sp_cl.value(), sp_ct.value(), sp_cr.value(), sp_cb.value()],
-                    },
-                )
+            payload = {
+                "format": cb_fmt.currentText(),
+                "rotate_deg": sl_rot.value(),
+                "brightness": sl_br.value() / 100.0,
+                "contrast": sl_ct.value() / 100.0,
+                "saturation": sl_sat.value() / 100.0,
+                "sharpness": sl_shp.value() / 100.0,
+                "smooth": float(sl_sm.value()),
+                "grayscale": chk_gray.isChecked(),
+                "target_kb": sp_kb.value() or None,
+                "crop_pct": [sp_cl.value(), sp_ct.value(), sp_cr.value(), sp_cb.value()],
+            }
+            save_btn.setEnabled(False)
+            save_btn.setText("Processing & Syncing...")
+
+            def _ok(_res: dict) -> None:
                 QMessageBox.information(dlg, "Saved", "Processed and saved as a new version!")
                 dlg.accept()
-                self.refresh_all()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Studio Error", str(exc))
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                save_btn.setEnabled(True)
+                save_btn.setText("Save as New Version (v2+)")
+                QMessageBox.warning(dlg, "Studio Error", msg)
+
+            run_bg(
+                self,
+                lambda: self._api_json("POST", f"/api/documents/{doc['doc_uid']}/process", payload, timeout=60.0),
+                _ok,
+                _err,
+            )
 
         save_btn.clicked.connect(_process)
         dlg.exec()
@@ -738,11 +897,27 @@ class CustomerPortalWindow(QDialog):
         save_path, _ = QFileDialog.getSaveFileName(self, "Save Document", doc.get("original_name", "document"))
         if not save_path:
             return
-        try:
-            Path(save_path).write_bytes(self._api_bytes(f"/api/documents/{doc['doc_uid']}/download"))
+        path = f"/api/documents/{doc['doc_uid']}/download"
+        cached = self._cached_bytes_or_none(path)
+        if cached is not None:
+            Path(save_path).write_bytes(cached)
+            QMessageBox.information(self, "Downloaded", f"Saved from cache to {save_path}")
+            return
+        self.sync_status_lbl.setText(f"⏳ Downloading {doc.get('title', '')}...")
+
+        def _work() -> None:
+            raw = self._api_bytes(path)
+            Path(save_path).write_bytes(raw)
+
+        def _ok(_res: None) -> None:
+            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
             QMessageBox.information(self, "Downloaded", f"Saved to {save_path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Download Failed", str(exc))
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Download error")
+            QMessageBox.critical(self, "Download Failed", msg)
+
+        run_bg(self, _work, _ok, _err)
 
     def delete_selected(self) -> None:
         doc = self._selected_doc()
@@ -750,18 +925,30 @@ class CustomerPortalWindow(QDialog):
             return
         if QMessageBox.question(self, "Delete", f"Delete '{doc.get('title', '')}'?") != QMessageBox.Yes:
             return
-        try:
-            self._api_json("DELETE", f"/api/documents/{doc['doc_uid']}")
-            self.refresh_all()
-        except Exception as exc:
-            QMessageBox.critical(self, "Delete Failed", str(exc))
+        self.sync_status_lbl.setText("⏳ Deleting...")
+
+        def _ok(_res: dict) -> None:
+            self.refresh_all(silent=True)
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Delete error")
+            QMessageBox.critical(self, "Delete Failed", msg)
+
+        run_bg(self, lambda: self._api_json("DELETE", f"/api/documents/{doc['doc_uid']}"), _ok, _err)
 
     def open_ledger_dialog(self) -> None:
-        try:
-            lg = self._api_json("GET", "/api/me/ledger").get("ledger", {})
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", str(exc))
+        if self._ledger_data:
+            self._show_ledger_dialog(self._ledger_data)
             return
+        self.sync_status_lbl.setText("⏳ Loading ledger...")
+        run_bg(
+            self,
+            lambda: self._api_json("GET", "/api/me/ledger").get("ledger", {}),
+            lambda lg: (self._apply_ledger(lg), self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)"), self._show_ledger_dialog(lg)),
+            lambda msg: QMessageBox.warning(self, "Error", msg),
+        )
+
+    def _show_ledger_dialog(self, lg: dict) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Tasks & Payments — {self.customer.get('full_name', '')}")
         dlg.resize(740, 520)
@@ -803,12 +990,20 @@ class CustomerPortalWindow(QDialog):
         form.addRow("", btn)
 
         def _upd() -> None:
-            try:
-                self._api_json("POST", "/api/me/password", {"current_password": cur.text(), "new_password": nw.text()})
+            payload = {"current_password": cur.text(), "new_password": nw.text()}
+            btn.setEnabled(False)
+            btn.setText("Updating...")
+
+            def _ok(_res: dict) -> None:
                 QMessageBox.information(dlg, "Updated", "Password updated!")
                 dlg.accept()
-            except Exception as exc:
-                QMessageBox.warning(dlg, "Error", str(exc))
+
+            def _err(msg: str) -> None:
+                btn.setEnabled(True)
+                btn.setText("Update Password")
+                QMessageBox.warning(dlg, "Error", msg)
+
+            run_bg(self, lambda: self._api_json("POST", "/api/me/password", payload), _ok, _err)
 
         btn.clicked.connect(_upd)
         dlg.exec()
