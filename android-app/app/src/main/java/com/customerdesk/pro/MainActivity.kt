@@ -308,6 +308,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         else -> {
                             cache.saveSession("customer", res.token, res.userJson)
+                            cache.saveCustomerProfile(res.userJson.optString("user_id"), res.userJson)
                             showCustomerWorkspace(res.userJson)
                         }
                     }
@@ -442,6 +443,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         cache.saveSession("customer", res.token, res.userJson)
+                        cache.saveCustomerProfile(res.userJson.optString("user_id"), res.userJson)
                         showCustomerWorkspace(res.userJson)
                     } catch (ex: Exception) {
                         Toast.makeText(this@MainActivity, "Registration failed: ${ex.message}", Toast.LENGTH_LONG).show()
@@ -525,6 +527,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showCustomerWorkspace(customer: JSONObject) {
         UiKit.applySystemBars(this, UiKit.paletteByName(cache.themeName))
+        cache.saveCustomerProfile(customer.optString("user_id"), customer)
         hostContainer.removeAllViews()
         val presenter = CustomerVaultPresenter(
             context = this,
@@ -582,6 +585,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openUnlockedCustomerVaultPopup(custApi: PortalApiClient, custObj: JSONObject) {
+        cache.saveCustomerProfile(custObj.optString("user_id"), custObj)
         val dlg = android.app.Dialog(this, R.style.Theme_CustomerDeskPro)
         val presenter = CustomerVaultPresenter(
             context = dlg.context,

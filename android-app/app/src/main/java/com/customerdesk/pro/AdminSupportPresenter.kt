@@ -204,15 +204,21 @@ class AdminSupportPresenter(
         cache.loadJsonObject(adminCacheKey())?.let { applyBootstrapJson(it) }
     }
 
-    fun refreshAll(showToast: Boolean = false) {
+    fun refreshAll(showToast: Boolean = false, force: Boolean = showToast) {
+        val syncKey = adminCacheKey()
+        if (!force && cache.loadJsonObject(syncKey) != null && !cache.shouldAutoSync(syncKey)) {
+            return
+        }
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
                     api.adminBootstrap()
                 }
+                val digest = cache.payloadDigest(res.toString())
                 applyBootstrapJson(res)
-                cache.saveJsonObject(adminCacheKey(), res)
-                renderTab()
+                cache.saveJsonObject(syncKey, res)
+                val changed = cache.markSyncedIfChanged(syncKey, digest)
+                if (changed || force) renderTab()
                 if (showToast) toast("Synced live data (${customers.size} customers)")
             } catch (ex: Exception) {
                 if (showToast) toast("Sync error: ${ex.message}")
@@ -330,7 +336,9 @@ class AdminSupportPresenter(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val avatar = UiKit.avatarView(context, c.optString("full_name"), c.optString("photo_base64"), p.cyan, 44).apply {
+            val cachedProf = cache.loadCustomerProfile(c.optString("user_id"))?.first
+            val avatarPhoto = c.optString("photo_base64").ifBlank { cachedProf?.optString("photo_base64").orEmpty() }
+            val avatar = UiKit.avatarView(context, c.optString("full_name"), avatarPhoto, p.cyan, 44).apply {
                 (layoutParams as LinearLayout.LayoutParams).rightMargin = d(12)
             }
             val infoCol = LinearLayout(context).apply {
@@ -493,7 +501,7 @@ class AdminSupportPresenter(
                             )
                         }
                         toast("Uploaded to ${cust.optString("user_id")} vault!")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Upload failed: ${ex.message}")
                     }
@@ -512,7 +520,7 @@ class AdminSupportPresenter(
                     try {
                         withContext(Dispatchers.IO) { api.adminSoftDeleteCustomer(c.getInt("id")) }
                         toast("Moved to Trash")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Error: ${ex.message}")
                     }
@@ -555,7 +563,7 @@ class AdminSupportPresenter(
                             )
                         }
                         toast("Customer created!")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Create failed: ${ex.message}")
                     }
@@ -599,7 +607,7 @@ class AdminSupportPresenter(
                             )
                         }
                         toast("Customer updated!")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Update failed: ${ex.message}")
                     }
@@ -643,7 +651,7 @@ class AdminSupportPresenter(
                                         withContext(Dispatchers.IO) { api.adminRestoreCustomer(c.getInt("id")) }
                                         toast("Restored ${c.optString("full_name")}")
                                         isEnabled = false
-                                        refreshAll()
+                                        refreshAll(showToast = false, force = true)
                                     } catch (ex: Exception) {
                                         toast("Restore failed: ${ex.message}")
                                     }
@@ -726,7 +734,7 @@ class AdminSupportPresenter(
                             try {
                                 withContext(Dispatchers.IO) { api.adminCompleteTask(t.getInt("id")) }
                                 toast("Task completed")
-                                refreshAll()
+                                refreshAll(showToast = false, force = true)
                             } catch (ex: Exception) {
                                 toast("Error: ${ex.message}")
                             }
@@ -784,7 +792,7 @@ class AdminSupportPresenter(
                             )
                         }
                         toast("Task saved")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Task failed: ${ex.message}")
                     }
@@ -908,7 +916,7 @@ class AdminSupportPresenter(
                             )
                         }
                         toast("Payment saved")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Payment failed: ${ex.message}")
                     }
@@ -1029,12 +1037,36 @@ class AdminSupportPresenter(
             orientation = LinearLayout.VERTICAL
             setPadding(d(16), d(14), d(16), d(14))
         }
+        val stats = cache.getBackupStats()
+        val mbText = "%.2f MB".format(stats.totalBytes / (1024.0 * 1024.0))
         sCol.addView(TextView(context).apply {
-            text = "Permissions, Sync & Backup"
+            text = "Permissions, Sync & Local Backup"
             textSize = 15.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(p.text)
+            setPadding(0, 0, 0, d(4))
+        })
+        sCol.addView(TextView(context).apply {
+            text = "Offline Vault: ${stats.profileCount} profiles • ${stats.docCount} docs • ${stats.previewCount} previews ($mbText)"
+            textSize = 12f
+            setTextColor(p.emerald)
             setPadding(0, 0, 0, d(10))
+        })
+        sCol.addView(UiKit.pillBtn(context, "Export Full Local Backup (.zip)", p.cyan).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener {
+                scope.launch {
+                    try {
+                        val msg = withContext(Dispatchers.IO) { cache.exportFullBackupZip(context) }
+                        toast(msg)
+                    } catch (ex: Exception) {
+                        toast("Local backup failed: ${ex.message}")
+                    }
+                }
+            }
         })
         sCol.addView(UiKit.pillBtn(context, "Backup Database to Dual Telegram", p.emerald).apply {
             layoutParams = LinearLayout.LayoutParams(

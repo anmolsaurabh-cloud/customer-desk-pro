@@ -87,6 +87,8 @@ class CustomerVaultPresenter(
     private var studioBitmap: Bitmap? = null
     private var studioCropView: UiKit.CropPreviewView? = null
     private var syncStatusText = "Local Cache Ready"
+    @Volatile
+    private var backupJobActive = false
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerBadge: TextView
@@ -212,13 +214,43 @@ class CustomerVaultPresenter(
         rootLayout.addView(bottomNav)
 
         loadCachedFirst()
-        refreshAll(showToast = false)
+        refreshAll(showToast = false, force = false)
         return rootLayout
     }
 
     private fun userIdKey(): String = customer.optString("user_id", "CUST").uppercase()
 
+    private fun updateBackupBadgeSummary() {
+        if (docs.isEmpty()) {
+            updateSyncBadge("Local Backup ✓ (0 files)", palette.emerald)
+            return
+        }
+        val cachedCount = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
+        if (cachedCount >= docs.size) {
+            updateSyncBadge("Local Backup ✓ (${docs.size}/${docs.size} files)", palette.emerald)
+        } else {
+            updateSyncBadge("Cached $cachedCount/${docs.size} • Syncing Backup...", palette.cyan)
+        }
+    }
+
     private fun loadCachedFirst() {
+        cache.loadCustomerProfile(userIdKey())?.let { (cachedCust, cachedAct) ->
+            if (cachedCust != null) {
+                val merged = JSONObject(cachedCust.toString())
+                val it = customer.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = customer.opt(k)
+                    if (v != null && v.toString().isNotBlank() && v.toString() != "null") {
+                        merged.put(k, v)
+                    }
+                }
+                customer = merged
+            }
+            if (cachedAct != null) {
+                recentActivity = (0 until cachedAct.length()).map { cachedAct.getJSONObject(it) }
+            }
+        }
         cache.loadJsonArray("docs_${userIdKey()}")?.let { arr ->
             docs = (0 until arr.length()).map { arr.getJSONObject(it) }
         }
@@ -229,11 +261,67 @@ class CustomerVaultPresenter(
         }
         // Expand first couple folders by default for instant browsing
         allKnownFolders().take(3).forEach { expandedFolders.add(it) }
+        updateBackupBadgeSummary()
         renderCurrentTab()
     }
 
-    fun refreshAll(showToast: Boolean = false) {
-        updateSyncBadge("Syncing...", palette.amber)
+    private fun backupUncachedDocsInBackground() {
+        if (backupJobActive || docs.isEmpty()) {
+            updateBackupBadgeSummary()
+            return
+        }
+        val targets = docs.filter { d ->
+            val uid = d.optString("doc_uid")
+            val isPdf = d.optString("ext").equals(".pdf", ignoreCase = true)
+            uid.isNotBlank() && (!cache.hasDocCached(uid) || (isPdf && !cache.hasPreviewCached(uid, 1)))
+        }
+        if (targets.isEmpty()) {
+            updateBackupBadgeSummary()
+            return
+        }
+        backupJobActive = true
+        val total = docs.size
+        scope.launch {
+            var newSaved = 0
+            try {
+                for ((idx, doc) in targets.withIndex()) {
+                    val uid = doc.optString("doc_uid")
+                    val isPdf = doc.optString("ext").equals(".pdf", ignoreCase = true)
+                    val doneNow = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
+                    updateSyncBadge("Backing up local ${doneNow}/$total...", palette.cyan)
+                    withContext(Dispatchers.IO) {
+                        if (!cache.hasDocCached(uid)) {
+                            val bytes = api.downloadDocumentBytes(uid)
+                            if (bytes.isNotEmpty()) {
+                                cache.putDoc(uid, bytes)
+                                newSaved++
+                            }
+                        }
+                        if (isPdf && !cache.hasPreviewCached(uid, 1)) {
+                            val prev = api.downloadPreviewImageBytes(uid, 1)
+                            if (prev.isNotEmpty()) cache.putPreview(uid, 1, prev)
+                        }
+                    }
+                    if ((idx + 1) % 2 == 0) updateBackupBadgeSummary()
+                }
+                updateBackupBadgeSummary()
+                if (newSaved > 0 && currentTab == 0) renderCurrentTab()
+            } catch (_: Exception) {
+                updateBackupBadgeSummary()
+            } finally {
+                backupJobActive = false
+            }
+        }
+    }
+
+    fun refreshAll(showToast: Boolean = false, force: Boolean = showToast) {
+        val syncKey = "cust_${userIdKey()}"
+        if (!force && cache.loadJsonArray("docs_${userIdKey()}") != null && !cache.shouldAutoSync(syncKey)) {
+            updateBackupBadgeSummary()
+            backupUncachedDocsInBackground()
+            return
+        }
+        updateSyncBadge("Syncing delta...", palette.amber)
         scope.launch {
             try {
                 val (meRes, docsArr, cats, lg) = withContext(Dispatchers.IO) {
@@ -245,11 +333,12 @@ class CustomerVaultPresenter(
                         Quad(meDef.await(), docsDef.await(), catsDef.await(), ledgerDef.await())
                     }
                 }
+                val actArr = meRes.optJSONArray("recent_activity") ?: JSONArray()
                 meRes.optJSONObject("customer")?.let {
                     customer = it
                     cache.updateSessionUser(it)
+                    cache.saveCustomerProfile(userIdKey(), it, actArr)
                 }
-                val actArr = meRes.optJSONArray("recent_activity") ?: JSONArray()
                 recentActivity = (0 until actArr.length()).map { actArr.getJSONObject(it) }
 
                 docs = (0 until docsArr.length()).map { docsArr.getJSONObject(it) }
@@ -261,11 +350,16 @@ class CustomerVaultPresenter(
                 ledger = lg
                 cache.saveJsonObject("ledger_${userIdKey()}", lg)
 
-                updateSyncBadge("Cloud Synced ✓", palette.emerald)
-                renderCurrentTab()
-                if (showToast) toast("Synced with Vault Cloud")
+                val digest = cache.payloadDigest(
+                    "${customer}|${docsArr}|${lg}|${categories.joinToString(",")}",
+                )
+                val changed = cache.markSyncedIfChanged(syncKey, digest)
+                updateBackupBadgeSummary()
+                if (changed || force) renderCurrentTab()
+                backupUncachedDocsInBackground()
+                if (showToast) toast("Synced & backed up locally (${docs.size} docs)")
             } catch (ex: Exception) {
-                updateSyncBadge("Offline Cache", palette.amber)
+                updateSyncBadge("Offline Local Backup", palette.amber)
                 if (showToast) toast("Offline mode: ${ex.message}")
             }
         }
@@ -731,7 +825,7 @@ class CustomerVaultPresenter(
                         }
                         expandedFolders.add(cat)
                         toast("Uploaded: ${doc.optString("title")}")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Upload failed: ${ex.message}")
                     }
@@ -789,7 +883,7 @@ class CustomerVaultPresenter(
                             )
                         }
                         toast("Document updated")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Update failed: ${ex.message}")
                     }
@@ -874,6 +968,9 @@ class CustomerVaultPresenter(
                         }
                         val bmp = withContext(Dispatchers.Default) {
                             decodeSampledBitmap(imgBytes, 1400)
+                        } ?: run {
+                            val prevBytes = withContext(Dispatchers.IO) { cache.getPreviewOrFetch(uid, pg, api) }
+                            withContext(Dispatchers.Default) { decodeSampledBitmap(prevBytes, 1400) }
                         } ?: throw IllegalStateException("Could not decode image preview")
                         zoomView.setBitmap(bmp)
                         statusLbl.text = "Pinch to Zoom • Double-tap to Reset"
@@ -967,7 +1064,7 @@ class CustomerVaultPresenter(
                     try {
                         withContext(Dispatchers.IO) { api.deleteDocument(doc.getString("doc_uid")) }
                         toast("Document deleted")
-                        refreshAll()
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Delete failed: ${ex.message}")
                     }
@@ -1072,6 +1169,30 @@ class CustomerVaultPresenter(
             ).apply { topMargin = d(10) }
             setOnClickListener { openChangePasswordDialog() }
         })
+        val st = cache.getBackupStats()
+        val cachedMine = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
+        pCol.addView(TextView(context).apply {
+            text = "Local Backup: $cachedMine/${docs.size} files offline (${"%.2f".format(st.totalBytes / (1024.0 * 1024.0))} MB total cached)"
+            textSize = 12f
+            setTextColor(p.emerald)
+            setPadding(0, d(10), 0, d(4))
+        })
+        pCol.addView(UiKit.pillBtn(context, "Save Offline Local Backup (.zip)", p.emerald, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                scope.launch {
+                    try {
+                        val msg = withContext(Dispatchers.IO) { cache.exportFullBackupZip(context) }
+                        toast(msg)
+                    } catch (ex: Exception) {
+                        toast("Backup export failed: ${ex.message}")
+                    }
+                }
+            }
+        })
         profCard.addView(pCol)
         col.addView(profCard)
 
@@ -1132,6 +1253,7 @@ class CustomerVaultPresenter(
                 withContext(Dispatchers.IO) { api.uploadPhoto(dataUrl) }
                 customer.put("photo_base64", dataUrl)
                 cache.updateSessionUser(customer)
+                cache.saveCustomerProfile(userIdKey(), customer)
                 cardView.customer = customer
                 toast("ID Card photo updated!")
             } catch (ex: Exception) {
@@ -1189,9 +1311,16 @@ class CustomerVaultPresenter(
                     val doc = docs.firstOrNull { it.optString("doc_uid") == docUid }
                     val isPdf = doc?.optString("ext")?.equals(".pdf", ignoreCase = true) == true
                     if (isPdf) cache.getPreviewOrFetch(docUid, 1, api)
-                    else cache.getDocOrNull(docUid) ?: api.downloadPreviewImageBytes(docUid, 1)
+                    else cache.getDocOrNull(docUid) ?: run {
+                        val fetched = api.downloadPreviewImageBytes(docUid, 1)
+                        cache.putDoc(docUid, fetched)
+                        fetched
+                    }
                 }
-                studioBitmap = withContext(Dispatchers.Default) { decodeSampledBitmap(imgBytes, 1080) }
+                studioBitmap = withContext(Dispatchers.Default) { decodeSampledBitmap(imgBytes, 1080) } ?: run {
+                    val prevBytes = withContext(Dispatchers.IO) { cache.getPreviewOrFetch(docUid, 1, api) }
+                    withContext(Dispatchers.Default) { decodeSampledBitmap(prevBytes, 1080) }
+                }
                 studioCropView?.setBitmap(studioBitmap)
             } catch (ex: Exception) {
                 toast("Studio load error: ${ex.message}")
@@ -1454,7 +1583,7 @@ class CustomerVaultPresenter(
                     }
                     studioSelectedDocUid = newDoc.optString("doc_uid")
                     toast("Saved ${newDoc.optString("title")}!")
-                    refreshAll()
+                    refreshAll(showToast = false, force = true)
                 } catch (ex: Exception) {
                     toast("Studio error: ${ex.message}")
                 } finally {
