@@ -44,9 +44,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          Copy-Item dist\CustomerDeskPro.exe release-out\CustomerDeskPro.exe -Force
           Compress-Archive -Path dist\CustomerDeskPro.exe, README.md, MASTER_PLAN_V2.md -DestinationPath release-out\CustomerDeskPro-Windows-x64.zip -Force
-          $hash = (Get-FileHash release-out\CustomerDeskPro-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  CustomerDeskPro-Windows-x64.zip" | Out-File -Encoding ascii release-out\SHA256SUMS-windows.txt
+          $hash = (Get-FileHash release-out\CustomerDeskPro.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  CustomerDeskPro.exe" | Out-File -Encoding ascii release-out\SHA256SUMS-windows.txt
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
