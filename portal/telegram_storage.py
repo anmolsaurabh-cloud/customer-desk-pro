@@ -196,3 +196,19 @@ class HybridVaultStorage:
                 return decrypt_bytes(raw, self.vault_key)
 
         return None
+
+    def backup_database_file(self, db_path: Path) -> dict[str, str]:
+        """Encrypt and upload a snapshot of portal.db to Primary & Backup Telegram channels."""
+        if not db_path.is_file():
+            return {"primary_file_id": "", "backup_file_id": ""}
+        payload = encrypt_bytes(db_path.read_bytes(), self.vault_key)
+        out = {"primary_file_id": "", "backup_file_id": ""}
+        if self.primary.configured:
+            fid = self.primary.upload_document("portal_db_backup.enc", payload, caption="CDP_DB_BACKUP")
+            if fid:
+                out["primary_file_id"] = fid
+        if self.backup.configured:
+            bfid = self.backup.upload_document("portal_db_backup.enc", payload, caption="[BACKUP] CDP_DB_BACKUP")
+            if bfid:
+                out["backup_file_id"] = bfid
+        return out

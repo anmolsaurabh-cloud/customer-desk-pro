@@ -719,6 +719,13 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "message": "Admin password reset successfully."})
             return
 
+        if path == "/api/admin/backup-db":
+            if not self._require_admin():
+                return
+            res = HYBRID_STORAGE.backup_database_file(DB_PATH)
+            self._send_json(200, {"ok": True, "backup": res})
+            return
+
         if path == "/api/admin/manage-admins":
             token = self._extract_token()
             payload = verify_session_token(token, SESSION_SECRET)
