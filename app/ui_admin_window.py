@@ -10,15 +10,20 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QTabWidget,
@@ -27,11 +32,43 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    from local_legacy_migrator import (
+        find_default_legacy_db,
+        load_migrated_registry,
+        scan_legacy_customers,
+        sync_legacy_customer_to_cloud,
+    )
     from ui_customer_window import CustomerPortalWindow
     from ui_theme import STUDIO_QSS
 except ImportError:
+    from app.local_legacy_migrator import (  # type: ignore[no-redef]
+        find_default_legacy_db,
+        load_migrated_registry,
+        scan_legacy_customers,
+        sync_legacy_customer_to_cloud,
+    )
     from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
     from app.ui_theme import STUDIO_QSS  # type: ignore[no-redef]
+
+
+class _LegacySyncWorker(QThread):
+    progress = Signal(str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, kwargs: dict) -> None:
+        super().__init__()
+        self._kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            res = sync_legacy_customer_to_cloud(
+                **self._kwargs,
+                progress_cb=lambda msg: self.progress.emit(msg),
+            )
+            self.finished_ok.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class AdminPortalWindow(QDialog):
@@ -48,6 +85,9 @@ class AdminPortalWindow(QDialog):
         )
         self.customers: list[dict] = []
         self.tasks: list[dict] = []
+        self.legacy_db_path: Path | None = find_default_legacy_db()
+        self.legacy_customers: list[dict] = []
+        self._sync_worker: _LegacySyncWorker | None = None
 
         role_lbl = "Full Owner Access" if self.is_owner else "Support Mode"
         self.setWindowTitle(f"Customer Desk Pro — {self.admin_id} ({role_lbl})")
@@ -144,6 +184,48 @@ class AdminPortalWindow(QDialog):
         pl.addWidget(b_add_p)
         tabs.addTab(pay_tab, "Payments & History")
 
+        # ── Tab 4: Old Local Customers (Assign ID/PW & Sync to Cloud) ───────
+        old_tab = QWidget()
+        ol = QVBoxLayout(old_tab)
+        db_hdr = QHBoxLayout()
+        self.legacy_db_lbl = QLabel(f"Local DB: {self.legacy_db_path or 'Not detected'}")
+        self.legacy_db_lbl.setStyleSheet("color:#94a3b8;font-size:12px;")
+        db_hdr.addWidget(self.legacy_db_lbl, 1)
+        b_pick_db = QPushButton("Choose .db File...")
+        b_pick_db.clicked.connect(self.choose_legacy_db)
+        b_ref_old = QPushButton("Rescan Local")
+        b_ref_old.clicked.connect(self._refresh_legacy_customers)
+        b_bkp_now = QPushButton("Backup DB to Cloud Now")
+        b_bkp_now.clicked.connect(self.backup_cloud_db_now)
+        db_hdr.addWidget(b_pick_db)
+        db_hdr.addWidget(b_ref_old)
+        db_hdr.addWidget(b_bkp_now)
+        ol.addLayout(db_hdr)
+
+        self.legacy_search = QLineEdit()
+        self.legacy_search.setPlaceholderText("Search old customers by ID, name, or phone...")
+        self.legacy_search.textChanged.connect(self._render_legacy_customers)
+        ol.addWidget(self.legacy_search)
+
+        self.legacy_list = QListWidget()
+        self.legacy_list.setStyleSheet(
+            "QListWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
+            "QListWidget::item { padding:4px; border-radius:10px; margin-bottom:4px; }"
+            "QListWidget::item:selected { background:#1d4ed8; }"
+        )
+        self.legacy_list.itemDoubleClicked.connect(lambda _it: self.assign_and_sync_legacy_customer())
+        ol.addWidget(self.legacy_list, 1)
+
+        old_btns = QHBoxLayout()
+        b_assign = QPushButton("Assign ID / Password && Sync to Cloud")
+        b_assign.clicked.connect(self.assign_and_sync_legacy_customer)
+        old_btns.addWidget(b_assign)
+        old_btns.addStretch()
+        ol.addLayout(old_btns)
+
+        self.tabs = tabs
+        self.legacy_tab_idx = tabs.addTab(old_tab, "Old Local Customers")
+
         root.addWidget(tabs, 1)
         self.refresh_all()
 
@@ -199,6 +281,222 @@ class AdminPortalWindow(QDialog):
                 )
         except Exception:
             pass
+
+        self._refresh_legacy_customers()
+
+    def choose_legacy_db(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Old Customer Desk Database",
+            str(self.legacy_db_path.parent if self.legacy_db_path else Path.home()),
+            "SQLite Databases (*.db);;All Files (*)",
+        )
+        if chosen:
+            self.legacy_db_path = Path(chosen)
+            self._refresh_legacy_customers()
+
+    def _refresh_legacy_customers(self) -> None:
+        if hasattr(self, "legacy_db_lbl"):
+            self.legacy_db_lbl.setText(f"Local DB: {self.legacy_db_path or 'Not found'}")
+        if self.legacy_db_path and self.legacy_db_path.is_file():
+            try:
+                self.legacy_customers = scan_legacy_customers(self.legacy_db_path)
+            except Exception:
+                self.legacy_customers = []
+        else:
+            self.legacy_customers = []
+        self._render_legacy_customers()
+
+    def _render_legacy_customers(self) -> None:
+        if not hasattr(self, "legacy_list"):
+            return
+        reg = load_migrated_registry()
+        cloud_uids = {str(c.get("user_id", "")).upper(): c for c in self.customers}
+        q = self.legacy_search.text().strip().lower() if hasattr(self, "legacy_search") else ""
+
+        pending_cnt = 0
+        self.filtered_legacy: list[dict] = []
+        self.legacy_list.clear()
+
+        for c in self.legacy_customers:
+            src_key = str(c.get("source_key", ""))
+            old_uid = str(c.get("old_user_id", "")).upper()
+            migrated = reg.get(src_key)
+            matched_cloud = migrated.get("cloud_user_id") if migrated else (old_uid if old_uid in cloud_uids else None)
+            if not matched_cloud:
+                pending_cnt += 1
+            if q and (
+                q not in str(c.get("full_name", "")).lower()
+                and q not in old_uid.lower()
+                and q not in str(c.get("phone", "")).lower()
+            ):
+                continue
+
+            item_data = dict(c)
+            item_data["_synced_cloud_uid"] = matched_cloud
+            self.filtered_legacy.append(item_data)
+
+            it = QListWidgetItem(self.legacy_list)
+            status_html = (
+                f"<span style='color:#34d399;font-weight:bold'>SYNCED ✓ [{matched_cloud}]</span>"
+                if matched_cloud
+                else "<span style='color:#fbbf24;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
+            )
+            docs_n = len(c.get("documents", []))
+            tasks_n = len(c.get("tasks", []))
+            pays_n = len(c.get("payments", []))
+            card = QLabel(
+                f"<div style='line-height:1.45'>"
+                f"<b style='color:#f8fafc;font-size:13px'>{c.get('full_name', '')}</b>"
+                f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {old_uid}]</span>"
+                f" &nbsp;&nbsp; {status_html}<br>"
+                f"<span style='color:#94a3b8;font-size:11px'>"
+                f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+                f"</span></div>"
+            )
+            card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
+            card.setMinimumHeight(62)
+            sh = card.sizeHint()
+            sh.setHeight(max(66, sh.height() + 12))
+            it.setSizeHint(sh)
+            self.legacy_list.addItem(it)
+            self.legacy_list.setItemWidget(it, card)
+
+        if hasattr(self, "tabs"):
+            lbl = f"Old Local Customers ({pending_cnt} Pending)" if pending_cnt else "Old Local Customers"
+            self.tabs.setTabText(self.legacy_tab_idx, lbl)
+
+    def backup_cloud_db_now(self) -> None:
+        try:
+            self._api("POST", "/api/admin/backup-db", {})
+            QMessageBox.information(self, "Backup Complete", "Encrypted database snapshot backed up to Dual Telegram!")
+        except Exception as exc:
+            QMessageBox.warning(self, "Backup Error", str(exc))
+
+    def assign_and_sync_legacy_customer(self) -> None:
+        items = getattr(self, "filtered_legacy", [])
+        idx = self.legacy_list.currentRow()
+        if idx < 0 or idx >= len(items):
+            QMessageBox.information(self, "Select Old Customer", "Please select an old customer from the list first.")
+            return
+        lc = items[idx]
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Assign Cloud ID & Sync — {lc.get('full_name', '')}")
+        dlg.setMinimumWidth(480)
+        dlg.setStyleSheet(STUDIO_QSS)
+        lay = QVBoxLayout(dlg)
+        form = QFormLayout()
+
+        ed_uid = QLineEdit(str(lc.get("_synced_cloud_uid") or lc.get("old_user_id", "")))
+        ed_name = QLineEdit(str(lc.get("full_name", "")))
+        ed_phone = QLineEdit(str(lc.get("phone", "")))
+        ed_email = QLineEdit(str(lc.get("email", "")))
+        ed_addr = QLineEdit(str(lc.get("address", "")))
+        ed_pw = QLineEdit()
+        ed_pw.setEchoMode(QLineEdit.Password)
+        ed_pw.setPlaceholderText("Assign Cloud Password (min 6 chars)")
+        ed_pw2 = QLineEdit()
+        ed_pw2.setEchoMode(QLineEdit.Password)
+        ed_pw2.setPlaceholderText("Confirm Password")
+
+        chk_docs = QCheckBox(f"Sync Documents & Versions ({len(lc.get('documents', []))} files -> Encrypted + Dual Telegram)")
+        chk_docs.setChecked(True)
+        chk_photo = QCheckBox("Sync ID Card Photo")
+        chk_photo.setChecked(True)
+        chk_ledger = QCheckBox(f"Sync Tasks ({len(lc.get('tasks', []))}) & Payments ({len(lc.get('payments', []))})")
+        chk_ledger.setChecked(True)
+        chk_backup = QCheckBox("Run Cloud Database Backup after sync")
+        chk_backup.setChecked(True)
+
+        form.addRow("Cloud User ID:", ed_uid)
+        form.addRow("Full Name:", ed_name)
+        form.addRow("Phone:", ed_phone)
+        form.addRow("Email:", ed_email)
+        form.addRow("Address:", ed_addr)
+        form.addRow("Assign Password:", ed_pw)
+        form.addRow("Confirm Password:", ed_pw2)
+        lay.addLayout(form)
+        lay.addWidget(chk_docs)
+        lay.addWidget(chk_photo)
+        lay.addWidget(chk_ledger)
+        lay.addWidget(chk_backup)
+
+        status_lbl = QLabel("Ready to assign ID/password and sync.")
+        status_lbl.setStyleSheet("color:#7dd3fc;padding:8px;background:#0b1222;border-radius:8px;")
+        status_lbl.setWordWrap(True)
+        lay.addWidget(status_lbl)
+
+        btn_go = QPushButton("Assign ID/Password && Backup to Cloud Now")
+        lay.addWidget(btn_go)
+
+        def _start() -> None:
+            uid = ed_uid.text().strip().upper()
+            pw = ed_pw.text()
+            pw2 = ed_pw2.text()
+            existing_match = next((c for c in self.customers if str(c.get("user_id", "")).upper() == uid), None)
+
+            if not uid:
+                QMessageBox.warning(dlg, "Missing User ID", "Please enter a Cloud User ID.")
+                return
+            if not existing_match and len(pw) < 6:
+                QMessageBox.warning(dlg, "Password Required", "Password must be at least 6 characters long.")
+                return
+            if pw and pw != pw2:
+                QMessageBox.warning(dlg, "Mismatch", "Password and Confirm Password do not match.")
+                return
+            if existing_match and pw and not self.is_owner:
+                QMessageBox.warning(
+                    dlg,
+                    "Existing Cloud ID",
+                    f"'{uid}' already exists on Cloud. Pick a unique new User ID (or sign in as ADMIN-2 to reset its password).",
+                )
+                return
+
+            btn_go.setEnabled(False)
+            status_lbl.setText("Starting encrypted sync to Cloud...")
+            worker = _LegacySyncWorker({
+                "base_url": self.base_url,
+                "token": self.token,
+                "legacy_cust": lc,
+                "assigned_user_id": uid,
+                "assigned_password": pw,
+                "full_name": ed_name.text().strip(),
+                "phone": ed_phone.text().strip(),
+                "email": ed_email.text().strip(),
+                "address": ed_addr.text().strip(),
+                "existing_cloud_customers": list(self.customers),
+                "is_owner": self.is_owner,
+                "sync_photo": chk_photo.isChecked(),
+                "sync_docs": chk_docs.isChecked(),
+                "sync_ledger": chk_ledger.isChecked(),
+                "trigger_backup": chk_backup.isChecked(),
+            })
+            self._sync_worker = worker
+            worker.progress.connect(status_lbl.setText)
+
+            def _ok(res: dict) -> None:
+                QMessageBox.information(
+                    dlg,
+                    "Synced to Cloud",
+                    f"Customer [{res.get('cloud_user_id')}] is now live on Cloud!\n"
+                    f"Docs uploaded: {res.get('docs_uploaded', 0)} (skipped missing: {res.get('docs_skipped', 0)})\n"
+                    f"Tasks synced: {res.get('tasks_synced', 0)} | Payments synced: {res.get('pays_synced', 0)}",
+                )
+                dlg.accept()
+                self.refresh_all()
+
+            def _err(msg: str) -> None:
+                btn_go.setEnabled(True)
+                status_lbl.setText(f"Error: {msg}")
+                QMessageBox.warning(dlg, "Sync Failed", msg)
+
+            worker.finished_ok.connect(_ok)
+            worker.failed.connect(_err)
+            worker.start()
+
+        btn_go.clicked.connect(_start)
+        dlg.exec()
 
     def _render_customers(self) -> None:
         from PySide6.QtWidgets import QListWidgetItem

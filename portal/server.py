@@ -897,6 +897,30 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(201, {"ok": True, "category": cat, "categories": PORTAL_DB.list_categories()})
             return
 
+        if path.startswith("/api/admin/customers/") and path.endswith("/photo"):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            cid = int(parts[3])
+            cust = PORTAL_DB.get_customer_public(cid)
+            if not cust:
+                self._send_json(404, {"ok": False, "error": "Customer not found"})
+                return
+            try:
+                body = self._read_json_body(max_bytes=4 * 1024 * 1024)
+                photo_b64 = str(body.get("photo_base64", "")).strip()
+                if not photo_b64.startswith("data:image/"):
+                    raise ValueError("Invalid image data URL.")
+                PORTAL_DB.set_customer_photo(cid, photo_b64)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "photo_base64": photo_b64})
+            return
+
         if path.startswith("/api/admin/customers/") and path.endswith("/upload"):
             if not self._require_admin():
                 return
@@ -931,6 +955,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     ext=ext,
                     data=raw,
                     uploaded_by="admin",
+                    sub_category=str(body.get("sub_category", "")),
+                    issue_date=str(body.get("issue_date", "")),
+                    expiry_date=str(body.get("expiry_date", "")),
                 )
                 stored = HYBRID_STORAGE.store(
                     customer_id=cid,
@@ -945,6 +972,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                         stored["tg_primary_file_id"],
                         stored["tg_backup_file_id"],
                     )
+                    doc = PORTAL_DB.get_document_for_customer(cid, doc["doc_uid"]) or doc
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
