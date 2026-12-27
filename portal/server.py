@@ -228,11 +228,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not doc:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
                 return
-            fpath = PORTAL_DB.get_document_path(cust["id"], doc)
-            if not fpath:
+            raw = HYBRID_STORAGE.retrieve(
+                customer_id=cust["id"],
+                stored_name=doc["stored_name"],
+                tg_primary_file_id=doc.get("tg_primary_file_id", ""),
+                tg_backup_file_id=doc.get("tg_backup_file_id", ""),
+            )
+            if raw is None:
                 self._send_json(404, {"ok": False, "error": "Stored file missing"})
                 return
-            raw = fpath.read_bytes()
             if doc["ext"].lower() == ".pdf":
                 qs = urllib.parse.parse_qs(parsed.query)
                 page = max(1, int((qs.get("page") or ["1"])[0]))
@@ -260,11 +264,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not doc:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
                 return
-            fpath = PORTAL_DB.get_document_path(cust["id"], doc)
-            if not fpath:
+            raw = HYBRID_STORAGE.retrieve(
+                customer_id=cust["id"],
+                stored_name=doc["stored_name"],
+                tg_primary_file_id=doc.get("tg_primary_file_id", ""),
+                tg_backup_file_id=doc.get("tg_backup_file_id", ""),
+            )
+            if raw is None:
                 self._send_json(404, {"ok": False, "error": "Stored file missing"})
                 return
-            raw = fpath.read_bytes()
             ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
             safe_name = doc["original_name"].replace('"', "")
             disp = f'inline; filename="{safe_name}"' if mode == "view" else f'attachment; filename="{safe_name}"'
