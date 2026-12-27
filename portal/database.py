@@ -126,6 +126,8 @@ class PortalDatabase:
                 "ALTER TABLE tasks ADD COLUMN total_payable REAL NOT NULL DEFAULT 0",
                 "ALTER TABLE payments ADD COLUMN receipt_no TEXT DEFAULT ''",
                 "ALTER TABLE payments ADD COLUMN mode TEXT DEFAULT 'Cash'",
+                "ALTER TABLE customers ADD COLUMN deleted_at TEXT DEFAULT ''",
+                "ALTER TABLE admins ADD COLUMN password2_hash TEXT DEFAULT ''",
             ):
                 try:
                     conn.execute(col_sql)
@@ -214,6 +216,34 @@ class PortalDatabase:
             item = self._public_customer_dict(r)
             item["doc_count"] = int(r["doc_count"])
             out.append(item)
+        return out
+
+    def soft_delete_customer(self, customer_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE customers SET is_active = 0, deleted_at = ? WHERE id = ?",
+                (utc_now_iso(), int(customer_id)),
+            )
+        return cur.rowcount > 0
+
+    def restore_customer(self, customer_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE customers SET is_active = 1, deleted_at = '' WHERE id = ?",
+                (int(customer_id),),
+            )
+        return cur.rowcount > 0
+
+    def list_deleted_customers(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM customers WHERE is_active = 0 AND deleted_at != '' ORDER BY deleted_at DESC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = self._public_customer_dict(r)
+            d["deleted_at"] = r["deleted_at"]
+            out.append(d)
         return out
 
     def update_password(self, customer_id: int, new_password: str) -> None:
@@ -406,6 +436,30 @@ class PortalDatabase:
         if not verify_password(password or "", row["password_hash"]):
             return None
         return {"id": int(row["id"]), "admin_id": row["admin_id"], "display_name": row["display_name"], "role": row["role"]}
+
+    def update_admin_credentials(
+        self,
+        target_admin_id: str,
+        *,
+        new_admin_id: str | None = None,
+        new_password: str | None = None,
+        new_password2: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM admins WHERE admin_id = ? COLLATE NOCASE",
+                ((target_admin_id or "").strip(),),
+            ).fetchone()
+            if not row:
+                return None
+            aid = (new_admin_id.strip().upper() if new_admin_id and new_admin_id.strip() else row["admin_id"])
+            conn.execute("UPDATE admins SET admin_id = ? WHERE id = ?", (aid, int(row["id"])))
+            if new_password:
+                conn.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (hash_password(new_password), int(row["id"])))
+            if new_password2:
+                conn.execute("UPDATE admins SET password2_hash = ? WHERE id = ?", (hash_password(new_password2), int(row["id"])))
+            updated = conn.execute("SELECT id, admin_id, display_name, role FROM admins WHERE id = ?", (int(row["id"]),)).fetchone()
+        return dict(updated) if updated else None
 
     def recover_admin_password(self, admin_id: str, recovery_code: str, new_password: str) -> bool:
         with self._connect() as conn:

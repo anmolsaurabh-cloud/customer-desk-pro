@@ -359,6 +359,12 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "payments": pays, "total_amount": total})
             return
 
+        if path == "/api/admin/customers/trash":
+            if not self._require_admin():
+                return
+            self._send_json(200, {"ok": True, "customers": PORTAL_DB.list_deleted_customers()})
+            return
+
         if path == "/api/admin/customers":
             if not self._require_admin():
                 return
@@ -713,6 +719,35 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "message": "Admin password reset successfully."})
             return
 
+        if path == "/api/admin/manage-admins":
+            token = self._extract_token()
+            payload = verify_session_token(token, SESSION_SECRET)
+            if not payload or str(payload.get("admin_id", "")).upper() != "ADMIN-2":
+                self._send_json(403, {"ok": False, "error": "Only ADMIN-2 (Master Admin) can manage admin credentials."})
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                npw = str(body.get("new_password", "") or "")
+                npw2 = str(body.get("new_password2", "") or "")
+                if npw:
+                    validate_password_strength(npw)
+                if npw2:
+                    validate_password_strength(npw2)
+                updated = PORTAL_DB.update_admin_credentials(
+                    str(body.get("target_admin_id", "")),
+                    new_admin_id=body.get("new_admin_id"),
+                    new_password=npw or None,
+                    new_password2=npw2 or None,
+                )
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if not updated:
+                self._send_json(404, {"ok": False, "error": "Target admin not found."})
+                return
+            self._send_json(200, {"ok": True, "admin": updated})
+            return
+
         if path == "/api/admin/impersonate":
             token = self._extract_token()
             payload = verify_session_token(token, SESSION_SECRET)
@@ -773,10 +808,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body(max_bytes=8192)
+                cid_raw = body.get("customer_id")
                 p = PORTAL_DB.add_payment(
                     amount=float(body.get("amount", 0) or 0),
                     note=str(body.get("note", "")),
                     paid_date=str(body.get("paid_date", "")),
+                    customer_id=int(cid_raw) if cid_raw not in (None, "", 0, "0") else None,
                 )
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -889,6 +926,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             pays = PORTAL_DB.list_payments()
             total = sum(float(p["amount"]) for p in pays)
             self._send_json(200, {"ok": True, "payments": pays, "total_amount": total})
+            return
+
+        if path.startswith("/api/admin/customers/") and (path.endswith("/delete") or path.endswith("/restore")):
+            if not self._require_admin():
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._send_json(400, {"ok": False, "error": "Invalid customer ID"})
+                return
+            cid = int(parts[3])
+            ok = PORTAL_DB.soft_delete_customer(cid) if parts[4] == "delete" else PORTAL_DB.restore_customer(cid)
+            self._send_json(200, {"ok": ok})
             return
 
         if path == "/api/admin/customers":

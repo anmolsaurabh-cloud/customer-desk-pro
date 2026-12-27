@@ -701,6 +701,39 @@ def main() -> int:
         if not lock.exec():
             return 0
 
+    if os.environ.get("CDP_REQUIRE_PORTAL_LOGIN", "1") == "1":
+        try:
+            from ui_portal_login import PortalLoginDialog
+        except ImportError:
+            from app.ui_portal_login import PortalLoginDialog  # type: ignore[no-redef]
+        login_dlg = PortalLoginDialog()
+        if not login_dlg.exec():
+            return 0
+        if login_dlg.role_mode == "customer":
+            try:
+                from ui_customer_window import CustomerPortalWindow
+            except ImportError:
+                from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
+            cust_win = CustomerPortalWindow(
+                login_dlg.url_edit.text().strip(),
+                login_dlg.session_token,
+                login_dlg.user_info,
+            )
+            cust_win.exec()
+            return 0
+        if login_dlg.role_mode == "admin":
+            try:
+                from ui_admin_window import AdminPortalWindow
+            except ImportError:
+                from app.ui_admin_window import AdminPortalWindow  # type: ignore[no-redef]
+            adm_win = AdminPortalWindow(
+                login_dlg.url_edit.text().strip(),
+                login_dlg.session_token,
+                login_dlg.user_info,
+            )
+            adm_win.exec()
+            return 0
+
     win = CustomerDeskWindow(db)
     win.show()
     return app.exec()

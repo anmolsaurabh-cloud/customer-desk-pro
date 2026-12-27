@@ -572,12 +572,17 @@ class CustomerProfileDialog(QDialog):
         btn_qr.setStyleSheet("padding: 4px 10px; font-size: 11px;")
         btn_qr.clicked.connect(self.open_qr_id_card)
 
+        btn_3d = AnimatedButton("✨ 3D ID Card", glow_color="#a78bfa")
+        btn_3d.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        btn_3d.clicked.connect(self.open_3d_id_card)
+
         btn_photo = AnimatedButton("📷 Photo", glow_color="#38BDF8")
         btn_photo.setStyleSheet("padding: 4px 10px; font-size: 11px;")
         btn_photo.clicked.connect(self._change_photo)
 
         top_util.addWidget(btn_edit)
         top_util.addWidget(btn_qr)
+        top_util.addWidget(btn_3d)
         top_util.addStretch()
         top_util.addWidget(btn_photo)
         clay.addLayout(top_util)
@@ -790,6 +795,35 @@ class CustomerProfileDialog(QDialog):
         if path:
             self.db.set_customer_photo(self.customer_id, path)
             self.refresh_summary()
+
+    def open_3d_id_card(self) -> None:
+        try:
+            from ui_3d_card import CR80CardWidget
+        except ImportError:
+            from app.ui_3d_card import CR80CardWidget  # type: ignore[no-redef]
+        cust = self.db.get_customer(self.customer_id) or {}
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"3D ID Card — {cust.get('customer_code', '')} • {cust.get('name', '')}")
+        dlg.resize(540, 380)
+        lay = QVBoxLayout(dlg)
+        card = CR80CardWidget(
+            {
+                "user_id": cust.get("customer_code", ""),
+                "full_name": cust.get("name", ""),
+                "phone": cust.get("phone", ""),
+                "email": cust.get("email", ""),
+                "address": cust.get("address", ""),
+                "blood_group": cust.get("blood_group", "—") or "—",
+                "tier": "VERIFIED MEMBER",
+                "since": str(cust.get("created_at", "2026"))[:4],
+            },
+            dlg,
+        )
+        photo_path = cust.get("photo_path")
+        if photo_path:
+            card.canvas.set_customer(card.canvas.customer, photo_path=photo_path)
+        lay.addWidget(card)
+        dlg.exec()
 
     def open_qr_id_card(self) -> None:
         cust = self.db.get_customer(self.customer_id)

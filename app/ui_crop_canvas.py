@@ -290,6 +290,34 @@ class CropCanvasWidget(QWidget):
                 painter.drawEllipse(wp, 8.0, 8.0)
                 painter.setPen(QColor("#FDE68A"))
                 painter.drawText(QPointF(wp.x() + 10, wp.y() - 6), labels[idx])
+            # 4x circular magnifier loupe while dragging a corner
+            dc = self._active_corner
+            if 0 <= dc < len(self._corners) and self._pixmap and not self._pixmap.isNull():
+                nx, ny = self._corners[dc]
+                wp = pts[dc]
+                pw, ph = self._pixmap.width(), self._pixmap.height()
+                loupe_r = 68.0
+                src_half = loupe_r / 4.0 * (pw / max(1.0, self._img_rect.width()))
+                sx = nx * pw
+                sy = ny * ph
+                src_rect = QRectF(sx - src_half, sy - src_half, src_half * 2, src_half * 2)
+                lx = wp.x() - loupe_r - 18 if wp.x() > self.width() / 2 else wp.x() + 18
+                ly = max(12.0, min(self.height() - loupe_r * 2 - 12, wp.y() - loupe_r))
+                lrect = QRectF(lx, ly, loupe_r * 2, loupe_r * 2)
+                from PySide6.QtGui import QPainterPath
+                clip = QPainterPath()
+                clip.addEllipse(lrect)
+                painter.save()
+                painter.setClipPath(clip)
+                painter.fillRect(lrect, QColor("#020617"))
+                painter.drawPixmap(lrect, self._pixmap, src_rect)
+                painter.setPen(QPen(QColor("#38BDF8"), 1.5))
+                painter.drawLine(QPointF(lrect.center().x() - 14, lrect.center().y()), QPointF(lrect.center().x() + 14, lrect.center().y()))
+                painter.drawLine(QPointF(lrect.center().x(), lrect.center().y() - 14), QPointF(lrect.center().x(), lrect.center().y() + 14))
+                painter.restore()
+                painter.setPen(QPen(QColor("#38BDF8"), 3.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(lrect)
             return
 
         if self._mode == MODE_STAMP:

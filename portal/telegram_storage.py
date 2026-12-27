@@ -21,6 +21,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from portal.crypto_vault import decrypt_bytes, encrypt_bytes, get_vault_master_key
+
 
 def _multipart_body(fields: dict[str, str], file_field: str, filename: str, data: bytes) -> tuple[bytes, str]:
     boundary = f"----CDPVault{secrets.token_hex(12)}"
@@ -118,6 +120,7 @@ class HybridVaultStorage:
     def __init__(self, offline_dir: Path) -> None:
         self.offline_dir = Path(offline_dir)
         self.offline_dir.mkdir(parents=True, exist_ok=True)
+        self.vault_key = get_vault_master_key(self.offline_dir.parent)
         self.primary = TelegramBotBackend(
             os.environ.get("TG_PRIMARY_BOT_TOKEN", ""),
             os.environ.get("TG_PRIMARY_CHAT_ID", ""),
@@ -138,7 +141,8 @@ class HybridVaultStorage:
         }
 
     def store(self, *, customer_id: int, doc_uid: str, ext: str, filename: str, data: bytes) -> dict[str, str]:
-        """Store bytes in offline + primary TG + backup TG. Never raises if TG is unconfigured."""
+        """Store encrypted bytes in offline + primary TG + backup TG. Never raises if TG is unconfigured."""
+        payload = encrypt_bytes(data, self.vault_key)
         result = {"tg_primary_file_id": "", "tg_backup_file_id": "", "stored_name": f"{doc_uid}{ext}"}
         if self.save_offline:
             cust_dir = self.offline_dir / f"cust_{int(customer_id)}"
@@ -146,15 +150,15 @@ class HybridVaultStorage:
             dest = (cust_dir / result["stored_name"]).resolve()
             if dest.parent != cust_dir.resolve():
                 raise ValueError("Unsafe storage path")
-            dest.write_bytes(data)
+            dest.write_bytes(payload)
 
         caption = f"{doc_uid} | CUST-{int(customer_id)} | {filename}"
         if self.primary.configured:
-            fid = self.primary.upload_document(f"{doc_uid}{ext}", data, caption=caption)
+            fid = self.primary.upload_document(f"{doc_uid}{ext}.enc", payload, caption=caption)
             if fid:
                 result["tg_primary_file_id"] = fid
         if self.backup.configured:
-            bfid = self.backup.upload_document(f"{doc_uid}{ext}", data, caption=f"[BACKUP] {caption}")
+            bfid = self.backup.upload_document(f"{doc_uid}{ext}.enc", payload, caption=f"[BACKUP] {caption}")
             if bfid:
                 result["tg_backup_file_id"] = bfid
         return result
@@ -171,16 +175,16 @@ class HybridVaultStorage:
         cust_dir = (self.offline_dir / f"cust_{int(customer_id)}").resolve()
         candidate = (cust_dir / stored_name).resolve()
         if candidate.parent == cust_dir and candidate.is_file():
-            return candidate.read_bytes()
+            return decrypt_bytes(candidate.read_bytes(), self.vault_key)
 
         if tg_primary_file_id and self.primary.configured:
             raw = self.primary.download_document(tg_primary_file_id)
             if raw is not None:
-                return raw
+                return decrypt_bytes(raw, self.vault_key)
 
         if tg_backup_file_id and self.backup.configured:
             raw = self.backup.download_document(tg_backup_file_id)
             if raw is not None:
-                return raw
+                return decrypt_bytes(raw, self.vault_key)
 
         return None
