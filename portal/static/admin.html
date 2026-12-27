@@ -556,6 +556,29 @@
       $("admin-app-view").classList.add("hidden");
       $("admin-login-view").classList.remove("hidden");
     });
+
+    // Auto-resume existing Admin session cookie on page refresh (7-day TTL)
+    (async () => {
+      try {
+        const listData = await api("/api/admin/customers");
+        if (listData && listData.ok) {
+          $("admin-login-view").classList.add("hidden");
+          $("admin-app-view").classList.remove("hidden");
+          $("adm-role-label").textContent = "Session Active";
+          const box = $("adm-list");
+          box.innerHTML = "";
+          for (const c of listData.customers || []) {
+            const row = document.createElement("div");
+            row.className = "doc-item";
+            row.innerHTML = `<div class="doc-info"><div class="doc-title"></div><div class="doc-meta"><span class="cat-tag"></span><span>${c.phone || "No phone"}</span><span>${c.doc_count || 0} docs</span></div></div>`;
+            row.querySelector(".doc-title").textContent = c.full_name;
+            row.querySelector(".cat-tag").textContent = c.user_id;
+            box.appendChild(row);
+          }
+          loadTasksAndPayments().catch(() => {});
+        }
+      } catch (_) {}
+    })();
   </script>
 </body>
 </html>
