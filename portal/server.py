@@ -685,6 +685,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 detail=f"{doc['doc_uid']} ({doc['original_name']}, {doc['size_bytes']} B)",
                 ip_addr=self._client_ip(),
             )
+            _async_backup_db()
             self._send_json(201, {"ok": True, "document": doc})
             return
 
@@ -1086,6 +1087,12 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
         ctype = CONTENT_TYPES.get(fpath.suffix.lower(), "application/octet-stream")
         self._send_bytes(200, fpath.read_bytes(), ctype, cache="no-cache")
+
+
+def _async_backup_db() -> None:
+    """Best-effort encrypted portal.db snapshot upload to both Telegram channels."""
+    import threading
+    threading.Thread(target=lambda: HYBRID_STORAGE.backup_database_file(DB_PATH), daemon=True).start()
 
 
 def main() -> None:
