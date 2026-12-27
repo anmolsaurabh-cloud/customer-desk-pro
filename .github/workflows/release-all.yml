@@ -68,10 +68,11 @@ jobs:
         working-directory: android-app
         run: |
           if [ -f gradlew ]; then chmod +x gradlew && ./gradlew assembleDebug; else gradle assembleDebug; fi
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk android-app/app/build/outputs/apk/debug/CustomerDeskPro.apk 2>/dev/null || cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/CustomerDeskPro.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android-release
-          path: android-app/app/build/outputs/apk/debug/*.apk
+          path: android-app/app/build/outputs/apk/debug/CustomerDeskPro.apk
 
   publish-release:
     needs: [build-linux, build-windows, build-android]
