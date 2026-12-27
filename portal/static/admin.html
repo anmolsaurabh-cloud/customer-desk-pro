@@ -316,7 +316,22 @@
           }),
         });
         $("adm-create-modal").classList.add("hidden");
-        location.reload();
+        const refreshRes = await api("/api/admin/customers");
+        $("adm-list").innerHTML = "";
+        for (const c of refreshRes.customers || []) {
+          const row = document.createElement("div");
+          row.className = "doc-item";
+          row.innerHTML = `<div class="doc-info"><div class="doc-title"></div><div class="doc-meta"><span class="cat-tag"></span><span>${c.phone || "No phone"}</span><span>${c.doc_count || 0} docs</span></div></div><div class="doc-actions"><button class="btn btn-primary sm">Open Vault</button></div>`;
+          row.querySelector(".doc-title").textContent = c.full_name;
+          row.querySelector(".cat-tag").textContent = c.user_id;
+          row.querySelector("button").onclick = async () => {
+            await api("/api/admin/impersonate", { method: "POST", body: JSON.stringify({ customer_id: c.id }) });
+            $("cust-docs-title").textContent = `${c.full_name} (${c.user_id}) — Full Customer Panel`;
+            $("cust-panel-frame").src = "/";
+            $("cust-docs-modal").classList.remove("hidden");
+          };
+          $("adm-list").appendChild(row);
+        }
       } catch (err) {
         $("ac-err").textContent = err.message;
         $("ac-err").classList.remove("hidden");
@@ -338,7 +353,22 @@
           }),
         });
         $("adm-edit-modal").classList.add("hidden");
-        location.reload();
+        const refreshRes = await api("/api/admin/customers");
+        $("adm-list").innerHTML = "";
+        for (const c of refreshRes.customers || []) {
+          const row = document.createElement("div");
+          row.className = "doc-item";
+          row.innerHTML = `<div class="doc-info"><div class="doc-title"></div><div class="doc-meta"><span class="cat-tag"></span><span>${c.phone || "No phone"}</span><span>${c.doc_count || 0} docs</span></div></div><div class="doc-actions"><button class="btn btn-primary sm">Open Vault</button></div>`;
+          row.querySelector(".doc-title").textContent = c.full_name;
+          row.querySelector(".cat-tag").textContent = c.user_id;
+          row.querySelector("button").onclick = async () => {
+            await api("/api/admin/impersonate", { method: "POST", body: JSON.stringify({ customer_id: c.id }) });
+            $("cust-docs-title").textContent = `${c.full_name} (${c.user_id}) — Full Customer Panel`;
+            $("cust-panel-frame").src = "/";
+            $("cust-docs-modal").classList.remove("hidden");
+          };
+          $("adm-list").appendChild(row);
+        }
       } catch (err) {
         $("ae-err").textContent = err.message;
         $("ae-err").classList.remove("hidden");
