@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - headless non-GUI usage
     QThread = object  # type: ignore[assignment,misc]
     Signal = lambda *_a, **_kw: None  # type: ignore[assignment]
 
-USER_AGENT = "CustomerDeskPro-Desktop/2.6"
+USER_AGENT = "CustomerDeskPro-Desktop/2.7"
 
 
 def cache_base_dir() -> Path:

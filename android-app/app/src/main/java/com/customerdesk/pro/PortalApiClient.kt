@@ -23,7 +23,7 @@ class PortalApiClient(
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/2.6"
+        private const val USER_AGENT = "CustomerDeskPro-Android/2.7"
     }
 
     data class AuthResult(
@@ -207,6 +207,47 @@ class PortalApiClient(
     // ── Customer APIs ────────────────────────────────────────────────────────
 
     fun getMe(): JSONObject = request("GET", "/api/me", auth = true)
+
+    fun customerBootstrap(): JSONObject = request("GET", "/api/customer/bootstrap", auth = true)
+
+    fun checkLatestApkRelease(
+        currentVersion: String = "2.7.0",
+        repo: String = "anmolsaurabh-cloud/customer-desk-pro",
+    ): Pair<String, String>? {
+        val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        if (conn.responseCode !in 200..299) return null
+        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val json = JSONObject(text)
+        val tag = json.optString("tag_name").trim()
+        val remoteVer = tag.trimStart('v', 'V')
+        if (remoteVer.isBlank() || remoteVer == currentVersion) return null
+        val rParts = remoteVer.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val cParts = currentVersion.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val maxLen = maxOf(rParts.size, cParts.size)
+        var newer = false
+        for (i in 0 until maxLen) {
+            val rv = rParts.getOrElse(i) { 0 }
+            val cv = cParts.getOrElse(i) { 0 }
+            if (rv > cv) { newer = true; break }
+            if (rv < cv) return null
+        }
+        if (!newer) return null
+        val assets = json.optJSONArray("assets") ?: return null
+        for (i in 0 until assets.length()) {
+            val a = assets.getJSONObject(i)
+            val name = a.optString("name")
+            if (name.endsWith(".apk", ignoreCase = true)) {
+                return tag to a.optString("browser_download_url")
+            }
+        }
+        return null
+    }
 
     fun getCategories(): List<String> {
         val res = request("GET", "/api/categories", auth = false)

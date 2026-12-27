@@ -39,8 +39,6 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -187,7 +185,7 @@ class CustomerVaultPresenter(
         }
         syncStrip.addView(syncBadge)
         syncStrip.addView(TextView(context).apply {
-            text = "AES-CTR Encrypted"
+            text = "AES-CTR • v2.7.0"
             textSize = 10.5f
             setTextColor(p.muted)
         })
@@ -324,29 +322,31 @@ class CustomerVaultPresenter(
         updateSyncBadge("Syncing delta...", palette.amber)
         scope.launch {
             try {
-                val (meRes, docsArr, cats, lg) = withContext(Dispatchers.IO) {
-                    coroutineScope {
-                        val meDef = async { api.getMe() }
-                        val docsDef = async { api.listDocuments() }
-                        val catsDef = async { api.getCategories() }
-                        val ledgerDef = async { api.getLedger() }
-                        Quad(meDef.await(), docsDef.await(), catsDef.await(), ledgerDef.await())
-                    }
+                val boot = withContext(Dispatchers.IO) {
+                    api.customerBootstrap()
                 }
-                val actArr = meRes.optJSONArray("recent_activity") ?: JSONArray()
-                meRes.optJSONObject("customer")?.let {
+                val actArr = boot.optJSONArray("recent_activity") ?: JSONArray()
+                boot.optJSONObject("customer")?.let {
                     customer = it
                     cache.updateSessionUser(it)
                     cache.saveCustomerProfile(userIdKey(), it, actArr)
                 }
                 recentActivity = (0 until actArr.length()).map { actArr.getJSONObject(it) }
 
+                val docsArr = boot.optJSONArray("documents") ?: JSONArray()
                 docs = (0 until docsArr.length()).map { docsArr.getJSONObject(it) }
                 cache.saveJsonArray("docs_${userIdKey()}", docsArr)
 
+                val catArr = boot.optJSONArray("categories")
+                val cats = if (catArr != null) {
+                    (0 until catArr.length()).mapNotNull { catArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                } else {
+                    emptyList()
+                }
                 categories = cats.ifEmpty { categories }
                 cache.saveJsonArray("categories_all", JSONArray(categories))
 
+                val lg = boot.optJSONObject("ledger") ?: JSONObject()
                 ledger = lg
                 cache.saveJsonObject("ledger_${userIdKey()}", lg)
 

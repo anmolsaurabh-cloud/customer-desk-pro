@@ -350,21 +350,37 @@
     }
   }
 
-  async function loadPortalData() {
-    const [me, docsRes] = await Promise.all([api("/api/me"), api("/api/documents")]);
-    state.customer = me.customer;
-    state.docs = docsRes.documents || [];
-    renderProfile(me.customer, me.doc_count, me.total_bytes);
+  function applyCustomerBootstrap(boot, saveCache = false) {
+    state.customer = boot.customer;
+    state.docs = boot.documents || [];
+    renderProfile(boot.customer, boot.doc_count ?? state.docs.length, boot.total_bytes ?? 0);
     renderDocuments();
 
     const audit = $("audit-list");
     audit.innerHTML = "";
-    for (const item of me.recent_activity || []) {
+    for (const item of boot.recent_activity || []) {
       const li = document.createElement("li");
       li.innerHTML = `<span><strong>${item.action}</strong> &middot; ${item.detail}</span><span class="muted">${item.created_at.slice(5, 16)}</span>`;
       audit.appendChild(li);
     }
     showPortal();
+    if (saveCache && boot.customer?.user_id) {
+      try {
+        localStorage.setItem(`cdp_cust_boot_${String(boot.customer.user_id).toUpperCase()}`, JSON.stringify(boot));
+      } catch (_) {}
+    }
+  }
+
+  async function loadPortalData() {
+    const uidHint = (state.customer?.user_id || $("login-uid")?.value || "").trim().toUpperCase();
+    if (uidHint) {
+      try {
+        const cached = localStorage.getItem(`cdp_cust_boot_${uidHint}`);
+        if (cached) applyCustomerBootstrap(JSON.parse(cached), false);
+      } catch (_) {}
+    }
+    const boot = await api("/api/customer/bootstrap");
+    applyCustomerBootstrap(boot, true);
   }
 
   function fileToBase64(file) {

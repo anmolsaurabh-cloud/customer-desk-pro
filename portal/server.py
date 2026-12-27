@@ -69,7 +69,9 @@ RATE_LIMITER = LoginRateLimiter(max_attempts=8, window_seconds=300)
 
 
 class PortalHandler(BaseHTTPRequestHandler):
-    server_version = "CustomerDeskPortal/2.0"
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    server_version = "CustomerDeskPortal/2.7"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("PORTAL_QUIET", "0") != "1":
@@ -211,12 +213,31 @@ class PortalHandler(BaseHTTPRequestHandler):
 
     # ── Routing ─────────────────────────────────────────────────────────────
 
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self._send_security_headers()
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "service": "customer-desk-portal", "version": "2.0.0"})
+            self._send_json(200, {"ok": True, "service": "customer-desk-portal", "version": "2.7.0"})
+            return
+
+        if path == "/api/customer/bootstrap":
+            cust = self._require_customer()
+            if not cust:
+                return
+            boot = PORTAL_DB.get_customer_bootstrap(cust["id"])
+            if not boot:
+                self._send_json(404, {"ok": False, "error": "Customer not found"})
+                return
+            boot["ok"] = True
+            boot["version"] = "2.7.0"
+            self._send_json(200, boot)
             return
 
         if path == "/api/me":
@@ -1148,7 +1169,20 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "Asset not found"})
             return
         ctype = CONTENT_TYPES.get(fpath.suffix.lower(), "application/octet-stream")
-        self._send_bytes(200, fpath.read_bytes(), ctype, cache="no-cache")
+        raw = fpath.read_bytes()
+        use_gzip = len(raw) >= 512 and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+        if use_gzip:
+            raw = gzip.compress(raw, compresslevel=5)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "public, max-age=30, must-revalidate")
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(raw)
 
 
 def _async_backup_db() -> None:

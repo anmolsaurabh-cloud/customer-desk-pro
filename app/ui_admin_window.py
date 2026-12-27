@@ -251,7 +251,7 @@ class AdminPortalWindow(QDialog):
         return {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.6",
+            "User-Agent": "CustomerDeskPro-Desktop/2.7",
         }
 
     def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 25.0) -> dict:

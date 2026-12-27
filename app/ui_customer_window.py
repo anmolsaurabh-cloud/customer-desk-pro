@@ -186,7 +186,7 @@ class CustomerPortalWindow(QDialog):
         return {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.5",
+            "User-Agent": "CustomerDeskPro-Desktop/2.7",
         }
 
     def _api_json(self, method: str, path: str, body: dict | None = None, timeout: float = 45.0) -> dict:
@@ -276,6 +276,16 @@ class CustomerPortalWindow(QDialog):
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:11.5px;padding:2px 4px;")
 
         def _fetch() -> tuple[list[dict], dict | None]:
+            try:
+                boot = self._api_json("GET", "/api/customer/bootstrap")
+                if isinstance(boot, dict) and "documents" in boot:
+                    if isinstance(boot.get("customer"), dict):
+                        self.customer.update(boot["customer"])
+                    return list(boot.get("documents", []) or []), boot.get("ledger", {})
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "404" not in msg and "not found" not in msg and "mock" not in msg:
+                    raise
             dres = self._api_json("GET", "/api/documents")
             docs = list(dres.get("documents", []) or [])
             try:

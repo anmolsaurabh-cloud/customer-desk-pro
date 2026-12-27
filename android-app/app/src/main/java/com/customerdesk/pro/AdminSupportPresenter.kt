@@ -2,8 +2,10 @@ package com.customerdesk.pro
 
 import android.app.DatePickerDialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -111,7 +113,7 @@ class AdminSupportPresenter(
             })
             addView(TextView(context).apply {
                 val roleLbl = if (isOwner) "Master Owner" else "Support Staff"
-                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl"
+                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v2.7.0"
                 textSize = 11.5f
                 setTextColor(if (isOwner) p.emerald else p.cyan)
                 maxLines = 1
@@ -1090,6 +1092,28 @@ class AdminSupportPresenter(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(8) }
             setOnClickListener { requestStorageAndCameraPerms() }
+        })
+        sCol.addView(UiKit.pillBtn(context, "Check App Update (GitHub v2.7.0)", p.indigo).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener {
+                scope.launch {
+                    try {
+                        val found = withContext(Dispatchers.IO) { api.checkLatestApkRelease("2.7.0") }
+                        if (found == null) {
+                            toast("You are already on the latest Android release (v2.7.0)")
+                        } else {
+                            val (tag, dlUrl) = found
+                            toast("Downloading $tag APK...")
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(dlUrl)))
+                        }
+                    } catch (ex: Exception) {
+                        toast("Update check failed: ${ex.message}")
+                    }
+                }
+            }
         })
         sCol.addView(UiKit.pillBtn(context, "Clear Local Offline Cache", p.rose).apply {
             layoutParams = LinearLayout.LayoutParams(

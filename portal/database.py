@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import secrets
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,12 +21,42 @@ def utc_now_iso() -> str:
 
 
 class PortalDatabase:
+    _READ_TTL_SEC = 20.0
+
     def __init__(self, db_path: Path, storage_dir: Path) -> None:
         self.db_path = Path(db_path)
         self.storage_dir = Path(storage_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_lock = threading.Lock()
+        self._read_cache: dict[str, tuple[float, Any]] = {}
         self._init_schema()
+
+    def _cache_get(self, key: str) -> Any | None:
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._read_cache.get(key)
+            if not entry:
+                return None
+            ts, val = entry
+            if (now - ts) > self._READ_TTL_SEC:
+                self._read_cache.pop(key, None)
+                return None
+            return copy.deepcopy(val)
+
+    def _cache_set(self, key: str, val: Any) -> Any:
+        with self._cache_lock:
+            self._read_cache[key] = (time.monotonic(), copy.deepcopy(val))
+        return val
+
+    def _cache_invalidate(self, *prefixes: str) -> None:
+        with self._cache_lock:
+            if not prefixes:
+                self._read_cache.clear()
+                return
+            for k in list(self._read_cache.keys()):
+                if any(k.startswith(p) for p in prefixes):
+                    self._read_cache.pop(k, None)
 
     def _connect(self):
         if has_postgres_url():
@@ -147,6 +180,17 @@ class PortalDatabase:
                     "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
                     (default_cat, utc_now_iso()),
                 )
+            for idx_sql in (
+                "CREATE INDEX IF NOT EXISTS idx_portal_docs_cust ON documents(customer_id, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_portal_tasks_cust ON tasks(customer_id, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_portal_pay_cust ON payments(customer_id, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_portal_audit_cust ON audit_logs(customer_id, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_portal_cust_active ON customers(is_active, id DESC)",
+            ):
+                try:
+                    conn.execute(idx_sql)
+                except Exception:
+                    pass
 
     def get_or_create_setting(self, key: str, generator) -> str:
         """Persist secrets/config in the primary DB (survives Render ephemeral disk wipes)."""
@@ -191,6 +235,7 @@ class PortalDatabase:
                 (uid, full_name.strip() or uid, phone.strip(), email.strip(), address.strip(), dob.strip(), blood_group.strip(), tier.strip() or "VERIFIED MEMBER", pw_hash, now),
             )
             cid = cur.lastrowid
+        self._cache_invalidate("admin_boot", "customers_list")
         return self.get_customer_public(int(cid))  # type: ignore[return-value]
 
     def authenticate(self, user_id: str, password: str) -> dict[str, Any] | None:
@@ -209,12 +254,19 @@ class PortalDatabase:
         return self._public_customer_dict(row)
 
     def get_customer_public(self, customer_id: int) -> dict[str, Any] | None:
+        ckey = f"cust:{int(customer_id)}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM customers WHERE id = ?",
                 (int(customer_id),),
             ).fetchone()
-        return self._public_customer_dict(row) if row else None
+        out = self._public_customer_dict(row) if row else None
+        if out is not None:
+            self._cache_set(ckey, out)
+        return out
 
     def get_customer_by_user_id(self, user_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -226,6 +278,9 @@ class PortalDatabase:
 
     def list_customers(self) -> list[dict[str, Any]]:
         """Lightweight customer listing (excludes heavy photo_base64 blobs for 10x faster loads)."""
+        cached = self._cache_get("customers_list")
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -246,10 +301,13 @@ class PortalDatabase:
             item["has_photo"] = bool(r["has_photo"]) if "has_photo" in r.keys() else False
             item["doc_count"] = int(r["doc_count"])
             out.append(item)
-        return out
+        return self._cache_set("customers_list", out)
 
     def get_admin_bootstrap(self) -> dict[str, Any]:
         """Single-connection bundle for Admin UI (customers + tasks + payments + categories)."""
+        cached = self._cache_get("admin_boot")
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             c_rows = conn.execute(
                 """
@@ -294,13 +352,63 @@ class PortalDatabase:
         payments = [dict(r) for r in p_rows]
         total_amount = round(sum(float(p["amount"] or 0.0) for p in payments), 2)
         categories = [str(r["name"]) for r in cat_rows]
-        return {
-            "customers": customers,
+        return self._cache_set(
+            "admin_boot",
+            {
+                "customers": customers,
+                "tasks": tasks,
+                "payments": payments,
+                "total_amount": total_amount,
+                "categories": categories,
+            },
+        )
+
+    def get_customer_bootstrap(self, customer_id: int) -> dict[str, Any] | None:
+        """Single-connection bundle for Customer Vault (profile + docs + audit + ledger + categories)."""
+        cid = int(customer_id)
+        ckey = f"cust_boot:{cid}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+        with self._connect() as conn:
+            c_row = conn.execute("SELECT * FROM customers WHERE id = ?", (cid,)).fetchone()
+            if not c_row:
+                return None
+            d_rows = conn.execute("SELECT * FROM documents WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
+            a_rows = conn.execute(
+                "SELECT action, detail, ip_addr, created_at FROM audit_logs WHERE customer_id = ? ORDER BY id DESC LIMIT 15",
+                (cid,),
+            ).fetchall()
+            t_rows = conn.execute("SELECT * FROM tasks WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
+            p_rows = conn.execute("SELECT * FROM payments WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
+            cat_rows = conn.execute("SELECT name FROM categories ORDER BY id ASC").fetchall()
+        cust = self._public_customer_dict(c_row)
+        docs = [self._doc_dict(r) for r in d_rows]
+        tasks = [dict(r) for r in t_rows]
+        pays = [dict(r) for r in p_rows]
+        billed = sum(float(t.get("total_payable") or t.get("amount") or 0.0) for t in tasks)
+        discount = sum(float(t.get("discount") or 0.0) for t in tasks)
+        paid = sum(float(p.get("amount") or 0.0) for p in pays)
+        pending = sum(1 for t in tasks if t.get("status") != "completed")
+        ledger = {
             "tasks": tasks,
-            "payments": payments,
-            "total_amount": total_amount,
-            "categories": categories,
+            "payments": pays,
+            "total_billed": round(billed, 2),
+            "total_discount": round(discount, 2),
+            "total_paid": round(paid, 2),
+            "total_due": round(max(0.0, billed - paid), 2),
+            "pending_tasks": pending,
         }
+        res = {
+            "customer": cust,
+            "documents": docs,
+            "doc_count": len(docs),
+            "total_bytes": sum(int(d.get("size_bytes") or 0) for d in docs),
+            "recent_activity": [dict(r) for r in a_rows],
+            "ledger": ledger,
+            "categories": [str(r["name"]) for r in cat_rows],
+        }
+        return self._cache_set(ckey, res)
 
     def soft_delete_customer(self, customer_id: int) -> bool:
         with self._connect() as conn:
@@ -308,6 +416,7 @@ class PortalDatabase:
                 "UPDATE customers SET is_active = 0, deleted_at = ? WHERE id = ?",
                 (utc_now_iso(), int(customer_id)),
             )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
         return cur.rowcount > 0
 
     def restore_customer(self, customer_id: int) -> bool:
@@ -316,6 +425,7 @@ class PortalDatabase:
                 "UPDATE customers SET is_active = 1, deleted_at = '' WHERE id = ?",
                 (int(customer_id),),
             )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
         return cur.rowcount > 0
 
     def list_deleted_customers(self) -> list[dict[str, Any]]:
@@ -389,9 +499,14 @@ class PortalDatabase:
                 ),
             )
             doc_id = cur.lastrowid
+        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{int(customer_id)}", f"docs:{int(customer_id)}")
         return self.get_document_for_customer(int(customer_id), doc_uid)  # type: ignore[return-value]
 
     def list_documents_for_customer(self, customer_id: int) -> list[dict[str, Any]]:
+        ckey = f"docs:{int(customer_id)}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -401,7 +516,7 @@ class PortalDatabase:
                 """,
                 (int(customer_id),),
             ).fetchall()
-        return [self._doc_dict(r) for r in rows]
+        return self._cache_set(ckey, [self._doc_dict(r) for r in rows])
 
     def get_document_for_customer(self, customer_id: int, doc_uid: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -436,6 +551,7 @@ class PortalDatabase:
                 "DELETE FROM documents WHERE customer_id = ? AND doc_uid = ?",
                 (int(customer_id), doc_uid.strip().upper()),
             )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{int(customer_id)}", f"docs:{int(customer_id)}")
         return cur.rowcount > 0
 
     def log_audit(
@@ -455,6 +571,8 @@ class PortalDatabase:
                 """,
                 (customer_id, user_id[:64], action[:48], detail[:240], ip_addr[:64], utc_now_iso()),
             )
+        if customer_id is not None:
+            self._cache_invalidate(f"cust_boot:{int(customer_id)}")
 
     def list_audit_for_customer(self, customer_id: int, limit: int = 25) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -538,9 +656,16 @@ class PortalDatabase:
         return out
 
     def get_admin_public(self, admin_pk: int) -> dict[str, Any] | None:
+        ckey = f"adm:{int(admin_pk)}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM admins WHERE id = ?", (int(admin_pk),)).fetchone()
-        return self._admin_public_dict(row) if row else None
+        out = self._admin_public_dict(row) if row else None
+        if out is not None:
+            self._cache_set(ckey, out)
+        return out
 
     def authenticate_admin(self, admin_id: str, password: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -588,6 +713,7 @@ class PortalDatabase:
             if new_password2:
                 conn.execute("UPDATE admins SET password2_hash = ? WHERE id = ?", (hash_password(new_password2), int(row["id"])))
             updated = conn.execute("SELECT * FROM admins WHERE id = ?", (int(row["id"]),)).fetchone()
+        self._cache_invalidate("adm:")
         return self._admin_public_dict(updated) if updated else None
 
     def recover_admin_password(self, admin_id: str, recovery_code: str, new_password: str) -> bool:
@@ -625,6 +751,7 @@ class PortalDatabase:
                 "UPDATE documents SET tg_primary_file_id = ?, tg_backup_file_id = ? WHERE doc_uid = ?",
                 (tg_primary_file_id or "", tg_backup_file_id or "", doc_uid),
             )
+        self._cache_invalidate("docs:", "cust_boot:")
 
     def update_customer_by_admin(
         self,
@@ -665,12 +792,16 @@ class PortalDatabase:
                     "UPDATE customers SET password_hash = ? WHERE id = ?",
                     (hash_password(new_password), int(customer_id)),
                 )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
         return self.get_customer_public(int(customer_id))
 
     def list_categories(self) -> list[str]:
+        cached = self._cache_get("categories")
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             rows = conn.execute("SELECT name FROM categories ORDER BY id ASC").fetchall()
-        return [str(r["name"]) for r in rows]
+        return self._cache_set("categories", [str(r["name"]) for r in rows])
 
     def add_category(self, name: str) -> str:
         clean = (name or "").strip()[:40]
@@ -681,6 +812,7 @@ class PortalDatabase:
                 "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
                 (clean, utc_now_iso()),
             )
+        self._cache_invalidate("categories", "admin_boot", "cust_boot:")
         return clean
 
     def update_document_meta(
@@ -711,6 +843,8 @@ class PortalDatabase:
                 (new_title, new_cat, new_sub, new_issue, new_exp, doc_uid.strip().upper()),
             )
             updated = conn.execute("SELECT * FROM documents WHERE doc_uid = ?", (doc_uid.strip().upper(),)).fetchone()
+        if updated:
+            self._cache_invalidate("docs:", "cust_boot:")
         return self._doc_dict(updated) if updated else None
 
     def set_customer_photo(self, customer_id: int, photo_base64: str) -> None:
@@ -719,10 +853,12 @@ class PortalDatabase:
                 "UPDATE customers SET photo_base64 = ? WHERE id = ?",
                 ((photo_base64 or "").strip(), int(customer_id)),
             )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
 
     def delete_category(self, name: str) -> bool:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM categories WHERE LOWER(name) = LOWER(?)", ((name or "").strip(),))
+        self._cache_invalidate("categories", "admin_boot", "cust_boot:")
         return cur.rowcount > 0
 
     def add_task(
@@ -752,14 +888,20 @@ class PortalDatabase:
                 (customer_id, clean, (due_date or "").strip()[:20], base, disc, float(gst_pct or 0.0), total_payable, utc_now_iso()),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
         return dict(row)
 
     def complete_task(self, task_id: int, status: str = "completed") -> bool:
         with self._connect() as conn:
             cur = conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, int(task_id)))
+        self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
         return cur.rowcount > 0
 
     def get_customer_ledger(self, customer_id: int) -> dict[str, Any]:
+        ckey = f"ledger:{int(customer_id)}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
         with self._connect() as conn:
             tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE customer_id = ? ORDER BY id DESC", (int(customer_id),)).fetchall()]
             pays = [dict(r) for r in conn.execute("SELECT * FROM payments WHERE customer_id = ? ORDER BY id DESC", (int(customer_id),)).fetchall()]
@@ -767,15 +909,18 @@ class PortalDatabase:
         discount = sum(float(t.get("discount") or 0.0) for t in tasks)
         paid = sum(float(p.get("amount") or 0.0) for p in pays)
         pending = sum(1 for t in tasks if t.get("status") != "completed")
-        return {
-            "tasks": tasks,
-            "payments": pays,
-            "total_billed": round(billed, 2),
-            "total_discount": round(discount, 2),
-            "total_paid": round(paid, 2),
-            "total_due": round(max(0.0, billed - paid), 2),
-            "pending_tasks": pending,
-        }
+        return self._cache_set(
+            ckey,
+            {
+                "tasks": tasks,
+                "payments": pays,
+                "total_billed": round(billed, 2),
+                "total_discount": round(discount, 2),
+                "total_paid": round(paid, 2),
+                "total_due": round(max(0.0, billed - paid), 2),
+                "pending_tasks": pending,
+            },
+        )
 
     def list_tasks(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -799,6 +944,7 @@ class PortalDatabase:
                 (customer_id, float(amount), (note or "").strip()[:160], (paid_date or "").strip()[:20], utc_now_iso()),
             )
             row = conn.execute("SELECT * FROM payments WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
         return dict(row)
 
     def list_payments(self) -> list[dict[str, Any]]:

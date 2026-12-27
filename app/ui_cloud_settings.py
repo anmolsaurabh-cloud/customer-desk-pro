@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.error
 import urllib.request
 
@@ -130,7 +131,8 @@ class CloudAndUpdaterDialog(QDialog):
 
     def _check_updates(self) -> None:
         repo = self.repo_edit.text().strip() or DEFAULT_GITHUB_REPO
-        rel = check_latest_release(repo=repo, asset_keyword="Linux", current_version=CURRENT_VERSION)
+        kw = "Windows" if sys.platform == "win32" else "Linux"
+        rel = check_latest_release(repo=repo, asset_keyword=kw, current_version=CURRENT_VERSION)
         if not rel:
             self.upd_status.setText(f"You are on the latest version (v{CURRENT_VERSION}) or offline.")
             return
