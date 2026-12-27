@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from portal.pg_compat import PgConnectionWrapper, has_postgres_url
 from portal.security import hash_password, sanitize_filename, verify_password
 
 
@@ -23,7 +25,9 @@ class PortalDatabase:
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self):
+        if has_postgres_url():
+            return PgConnectionWrapper(os.environ["DATABASE_URL"].strip())
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
