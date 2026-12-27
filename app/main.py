@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QEvent, QPoint, Qt, QTimer
-from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -692,6 +692,13 @@ class CustomerDeskWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Customer Desk Pro")
+    for icon_cand in (
+        Path(__file__).resolve().parent / "logo.svg",
+        Path(__file__).resolve().parent.parent / "portal" / "static" / "logo.svg",
+    ):
+        if icon_cand.is_file():
+            app.setWindowIcon(QIcon(str(icon_cand)))
+            break
     data_dir = os.environ.get("CUSTOMER_DESK_DATA")
     db = Database(data_dir=data_dir)
     apply_app_theme(db.get_setting("theme_mode", "dark"))

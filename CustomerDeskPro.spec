@@ -10,7 +10,7 @@ a = Analysis(
     [str(APP_DIR / "main.py")],
     pathex=[str(APP_DIR)],
     binaries=[],
-    datas=[],
+    datas=[(str(APP_DIR / "logo.svg"), ".")],
     hiddenimports=[
         "db",
         "doc_engine",

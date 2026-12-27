@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Customer Desk
-Comment=Customer Documents, Studio (Crop/Rotate/Resize KB), Tasks, Payments & History
+Name=Customer Desk Pro
+Comment=Secure Customer Vault, 3D ID Card, Document Studio & Old Local Migration
 Exec=/home/yuvarudransh/Projects/customer-desk/launch.sh
-Icon=system-users
+Icon=customer-desk-pro
 Terminal=false
 Categories=Office;Utility;Qt;
