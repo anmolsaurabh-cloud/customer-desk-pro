@@ -19,10 +19,13 @@ from PySide6.QtWidgets import (
 )
 
 
+DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
+
+
 class PortalLoginDialog(QDialog):
     """Authenticates Desktop users against the shared `portal/` backend."""
 
-    def __init__(self, parent=None, default_url: str = "http://localhost:8080") -> None:
+    def __init__(self, parent=None, default_url: str = DEFAULT_PORTAL_URL) -> None:
         super().__init__(parent)
         self.setWindowTitle("Customer Desk Pro — Sign In")
         self.setMinimumWidth(400)
@@ -37,13 +40,13 @@ class PortalLoginDialog(QDialog):
 
         form = QFormLayout()
         self.url_edit = QLineEdit(default_url)
+        self.url_edit.setVisible(False)
         self.uid_edit = QLineEdit()
         self.uid_edit.setPlaceholderText("Enter your User ID")
         self.pw_edit = QLineEdit()
         self.pw_edit.setEchoMode(QLineEdit.Password)
         self.pw_edit.setPlaceholderText("Enter your Password")
 
-        form.addRow("Server URL:", self.url_edit)
         form.addRow("User ID:", self.uid_edit)
         form.addRow("Password:", self.pw_edit)
         layout.addLayout(form)

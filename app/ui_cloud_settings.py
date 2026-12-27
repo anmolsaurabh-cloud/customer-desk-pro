@@ -24,7 +24,7 @@ from app.updater import CURRENT_VERSION, DEFAULT_GITHUB_REPO, check_latest_relea
 class CloudAndUpdaterDialog(QDialog):
     """Connects the native Desktop App to the Cloud Portal API & GitHub Auto-Updater."""
 
-    def __init__(self, parent=None, default_portal_url: str = "http://localhost:8080") -> None:
+    def __init__(self, parent=None, default_portal_url: str = "https://customer-desk-pro.onrender.com") -> None:
         super().__init__(parent)
         self.setWindowTitle("Customer Desk Pro — Cloud Portal & Auto-Updater")
         self.setMinimumWidth(520)

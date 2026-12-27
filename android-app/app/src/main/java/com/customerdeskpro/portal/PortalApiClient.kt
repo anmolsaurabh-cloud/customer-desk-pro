@@ -13,7 +13,11 @@ import java.net.URL
  * Connects directly to the same backend used by Web & Desktop (Linux/Windows).
  * Uses Bearer session tokens; never exposes Telegram storage details.
  */
-class PortalApiClient(private val baseUrl: String) {
+class PortalApiClient(private val baseUrl: String = DEFAULT_PORTAL_URL) {
+
+    companion object {
+        const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
+    }
 
     @Volatile
     var sessionToken: String? = null
