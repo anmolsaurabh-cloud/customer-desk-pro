@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import gc
 import importlib
 import io
 import json
@@ -15,7 +17,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -161,7 +163,7 @@ class CryptoAndDesktopHardeningTests(unittest.TestCase):
 class PortalEndToEndSecurityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory()
+        cls._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls.data_dir = Path(cls._tmp.name)
         cls._old_env = {k: os.environ.get(k) for k in (
             "PORTAL_DATA_DIR",
@@ -193,11 +195,16 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        try:
+            cls.server_mod.HYBRID_STORAGE._executor.shutdown(wait=True)
+        except Exception:
+            pass
         for k, v in cls._old_env.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        gc.collect()
         cls._tmp.cleanup()
 
     def test_01_security_headers_csp_and_public_register_disabled(self) -> None:
@@ -260,7 +267,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         cust_id = cust_res["customer"]["id"]
 
         # Raw SQLite inspection: confirm PII fields are encrypted in DB (no plaintext leak!)
-        with sqlite3.connect(self.data_dir / "portal.db") as conn:
+        with contextlib.closing(sqlite3.connect(self.data_dir / "portal.db")) as conn:
             row = conn.execute(
                 "SELECT phone, email, address, dob, blood_group FROM customers WHERE id = ?",
                 (cust_id,),
@@ -490,6 +497,21 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         self.assertEqual(last_code, 429)
 
 
+class _InstantStubHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        body = b'{"ok":false,"error":"stub"}'
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+
 class DesktopOffscreenQtTests(unittest.TestCase):
     def test_qt_windows_construct_cleanly(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -498,30 +520,46 @@ class DesktopOffscreenQtTests(unittest.TestCase):
         import ui_customer_window
         import ui_admin_window
 
-        app = QApplication.instance() or QApplication([])
-        dlg = ui_portal_login.PortalLoginDialog(default_url="http://127.0.0.1:1")
-        self.assertIsNotNone(dlg)
-        dlg.close()
+        stub_srv = ThreadingHTTPServer(("127.0.0.1", 0), _InstantStubHandler)
+        stub_port = stub_srv.server_address[1]
+        threading.Thread(target=stub_srv.serve_forever, daemon=True).start()
+        stub_url = f"http://127.0.0.1:{stub_port}"
 
-        cw = ui_customer_window.CustomerPortalWindow(
-            base_url="http://127.0.0.1:1",
-            token="dummy-token",
-            customer={"id": 1, "user_id": "CUST-1", "full_name": "Test User", "categories": ["General"], "custom_fields": []},
-        )
-        self.assertIsNotNone(cw)
+        old_cd_data = os.environ.get("CUSTOMER_DESK_DATA")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            os.environ["CUSTOMER_DESK_DATA"] = tmp
+            try:
+                app = QApplication.instance() or QApplication([])
+                dlg = ui_portal_login.PortalLoginDialog(default_url=stub_url)
+                self.assertIsNotNone(dlg)
+                dlg.close()
 
-        aw = ui_admin_window.AdminPortalWindow(
-            base_url="http://127.0.0.1:1",
-            token="dummy-token",
-            admin_info={"id": 2, "admin_id": "ADMIN-2", "role": "backup_admin", "is_owner": True},
-        )
-        self.assertIsNotNone(aw)
+                cw = ui_customer_window.CustomerPortalWindow(
+                    base_url=stub_url,
+                    token="dummy-token",
+                    customer={"id": 1, "user_id": "CUST-1", "full_name": "Test User", "categories": ["General"], "custom_fields": []},
+                )
+                self.assertIsNotNone(cw)
 
-        for w in (cw, aw):
-            for th in list(getattr(w, "_bg_workers", [])):
-                th.wait(3000)
-            w.close()
-        app.processEvents()
+                aw = ui_admin_window.AdminPortalWindow(
+                    base_url=stub_url,
+                    token="dummy-token",
+                    admin_info={"id": 2, "admin_id": "ADMIN-2", "role": "backup_admin", "is_owner": True},
+                )
+                self.assertIsNotNone(aw)
+
+                for w in (cw, aw):
+                    for th in list(getattr(w, "_bg_workers", [])):
+                        th.wait(10000)
+                    w.close()
+                app.processEvents()
+            finally:
+                if old_cd_data is None:
+                    os.environ.pop("CUSTOMER_DESK_DATA", None)
+                else:
+                    os.environ["CUSTOMER_DESK_DATA"] = old_cd_data
+                stub_srv.shutdown()
+                stub_srv.server_close()
 
 
 if __name__ == "__main__":

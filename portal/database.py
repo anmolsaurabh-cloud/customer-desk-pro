@@ -19,9 +19,10 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from portal.crypto_vault import decrypt_text, encrypt_text, get_vault_master_key
 from portal.pg_compat import PgConnectionWrapper, has_postgres_url
@@ -92,14 +93,21 @@ class PortalDatabase:
                 if any(k.startswith(p) for p in prefixes):
                     self._read_cache.pop(k, None)
 
-    def _connect(self):
+    @contextmanager
+    def _connect(self) -> Iterator[Any]:
         if has_postgres_url():
-            return PgConnectionWrapper(os.environ["DATABASE_URL"].strip())
+            with PgConnectionWrapper(os.environ["DATABASE_URL"].strip()) as pg_conn:
+                yield pg_conn
+            return
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

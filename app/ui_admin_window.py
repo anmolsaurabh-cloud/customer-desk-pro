@@ -849,6 +849,9 @@ class AdminPortalWindow(QDialog):
                 return
             for w in running:
                 w.wait(2000)
+        for th in list(getattr(self, "_bg_workers", [])):
+            if th.isRunning():
+                th.wait(5000)
         super().closeEvent(event)
 
     def _render_customers(self) -> None:

@@ -1422,5 +1422,11 @@ class CustomerPortalWindow(QDialog):
         btn.clicked.connect(_upd)
         dlg.exec()
 
+    def closeEvent(self, event) -> None:
+        for th in list(getattr(self, "_bg_workers", [])):
+            if th.isRunning():
+                th.wait(5000)
+        super().closeEvent(event)
+
     # Keep backwards-compatible alias
     open_change_password = open_security_dialog
