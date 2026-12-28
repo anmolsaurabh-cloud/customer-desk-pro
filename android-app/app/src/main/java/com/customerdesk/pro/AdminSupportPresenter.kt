@@ -2,10 +2,7 @@ package com.customerdesk.pro
 
 import android.app.DatePickerDialog
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
-import android.graphics.Typeface
-import android.net.Uri
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -22,7 +19,8 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.material.bottomnavigation.BottomNavigationView
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import eightbitlab.com.blurview.BlurTarget
+import eightbitlab.com.blurview.BlurView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -34,10 +32,7 @@ import java.util.Calendar
 import java.util.Locale
 
 /**
- * Full Unified Admin Console (ADMIN-1 Support & ADMIN-2 Master Owner) for Android v2.6.0.
- * - Fixed 60dp header + 4-tab bottom navigation (Customers, Tasks, Payments, Owner/Settings)
- * - ADMIN-1: +New Customer, Password-Gated Unlock Vault, Admin Upload Doc, Trash 30-Day Recovery, Tasks, Payments, Backup DB
- * - ADMIN-2: All of ADMIN-1 PLUS Direct Open Vault, Edit / Reset PW, Manage Admins (ADMIN-1/ADMIN-2), Categories, 5 Themes
+ * Unified Management Console (v4.1) — Full Frosted Glass UI.
  */
 class AdminSupportPresenter(
     private val context: Context,
@@ -70,7 +65,13 @@ class AdminSupportPresenter(
     private var totalCollection = 0.0
     private var searchQuery = ""
 
-    private lateinit var rootLayout: LinearLayout
+    private var chromeTopPx = 0
+    private var chromeBottomPx = 0
+
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var blurTarget: BlurTarget
+    private lateinit var topBlurBar: BlurView
+    private lateinit var bottomBlurBar: BlurView
     private lateinit var bodyContainer: FrameLayout
     private lateinit var bottomNav: BottomNavigationView
 
@@ -78,27 +79,50 @@ class AdminSupportPresenter(
         palette = UiKit.paletteByName(cache.themeName)
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
+        chromeTopPx = d(68)
+        chromeBottomPx = d(68)
 
-        rootLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.bg)
+        rootLayout = FrameLayout(context).apply {
+            background = UiKit.auroraBackground(p)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
 
-        // Fixed 60dp Header Bar
+        blurTarget = BlurTarget(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        bodyContainer = FrameLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        blurTarget.addView(bodyContainer)
+        rootLayout.addView(blurTarget)
+
+        // Frosted Top Header Bar
+        topBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 20f).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP,
+            )
+        }
+        val topChrome = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(14), d(8), d(14), d(8))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(60))
+            setPadding(d(12), d(8), d(12), d(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(62))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
-            layoutParams = LinearLayout.LayoutParams(d(36), d(36)).apply { rightMargin = d(10) }
+            layoutParams = LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(10) }
         }
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -106,17 +130,17 @@ class AdminSupportPresenter(
                 rightMargin = d(8)
             }
             addView(TextView(context).apply {
-                text = admin.optString("display_name", if (isOwner) "Master Owner" else "Support Desk")
+                text = admin.optString("display_name", if (isOwner) "Owner Console" else "Support Console")
                 textSize = 15.5f
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = UiKit.fontBold(context)
                 setTextColor(p.text)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
             addView(TextView(context).apply {
-                val roleLbl = if (isOwner) "Master Owner" else "Support Staff"
-                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v4.0"
-                textSize = 11.5f
+                text = "${admin.optString("admin_id", "STAFF")} · v${InAppUpdater.CURRENT_APP_VERSION}"
+                textSize = 11f
+                typeface = UiKit.fontMono(context)
                 setTextColor(if (isOwner) p.emerald else p.cyan)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -124,67 +148,93 @@ class AdminSupportPresenter(
         }
         topBar.addView(logoIv)
         topBar.addView(titleCol)
-        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber).apply {
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber, 36).apply {
             (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
             setOnClickListener {
-                onSelectTheme(if (cache.isDarkMode) "daylight" else "midnight")
+                UiKit.showThemePickerDialog(context, p, cache.themeName, onSelectTheme)
             }
         })
-        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, p.cardAlt, p.cyan).apply {
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, p.cardAlt, p.cyan, 36).apply {
             (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
             setOnClickListener { refreshAll(true) }
         })
-        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_logout, Color.argb(40, 251, 113, 133), p.rose).apply {
-            setOnClickListener { onLogout() }
-        })
-        rootLayout.addView(topBar)
-
-        // Slim Full-Width Role Indicator Strip
-        val roleStrip = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val accent = if (isOwner) p.emerald else p.cyan
-            setBackgroundColor(Color.argb(24, Color.red(accent), Color.green(accent), Color.blue(accent)))
-            setPadding(d(14), d(5), d(14), d(5))
-            addView(TextView(context).apply {
-                text = if (isOwner) {
-                    "ADMIN-2 OWNER  •  Vault, Username/PW, Categories, Sub-Categories & Admin Security"
-                } else {
-                    "ADMIN-1 SUPPORT  •  New Customer, Password-Gated Unlock, Tasks & Payments"
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_more_vert, p.cardAlt, p.text, 36).apply {
+            setOnClickListener { anchor ->
+                UiKit.showFrostedMenu(
+                    anchor,
+                    p,
+                    listOf(
+                        UiKit.FrostedMenuItem(1, "Switch Theme", R.drawable.ic_action_theme, p.amber),
+                        UiKit.FrostedMenuItem(2, "Check App Updates", R.drawable.ic_download, p.emerald),
+                        UiKit.FrostedMenuItem(3, "About App", R.drawable.ic_shield_lock, p.cyan),
+                        UiKit.FrostedMenuItem(4, "Sign Out", R.drawable.ic_action_logout, p.rose),
+                    ),
+                ) { id ->
+                    when (id) {
+                        1 -> UiKit.showThemePickerDialog(context, p, cache.themeName, onSelectTheme)
+                        2 -> InAppUpdater.checkAndPrompt(context, scope, api, p) { toast(it) }
+                        3 -> UiKit.showAboutDialog(context, p, InAppUpdater.CURRENT_APP_VERSION)
+                        4 -> onLogout()
+                    }
                 }
-                textSize = 10.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(accent)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
-        }
-        rootLayout.addView(roleStrip)
-        rootLayout.addView(UiKit.hairlineDivider(context, p))
+            }
+        })
+        topChrome.addView(topBar)
+        topChrome.addView(UiKit.hairlineDivider(context, p))
+        topBlurBar.addView(topChrome)
+        rootLayout.addView(topBlurBar)
 
-        bodyContainer = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        // Frosted Bottom Nav
+        bottomBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 20f).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            )
         }
-        rootLayout.addView(bodyContainer)
-        rootLayout.addView(UiKit.hairlineDivider(context, p))
-
+        val bottomCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        bottomCol.addView(UiKit.hairlineDivider(context, p))
         bottomNav = UiKit.styledBottomNav(context, p).apply {
             menu.add(0, 0, 0, "Customers").setIcon(R.drawable.ic_nav_customers)
             menu.add(0, 1, 1, "Tasks").setIcon(R.drawable.ic_nav_tasks)
             menu.add(0, 2, 2, "Payments").setIcon(R.drawable.ic_nav_payments)
-            menu.add(0, 3, 3, if (isOwner) "Owner" else "Settings").setIcon(R.drawable.ic_nav_settings)
+            menu.add(0, 3, 3, "Settings").setIcon(R.drawable.ic_nav_settings)
             setOnItemSelectedListener { item ->
                 currentTab = item.itemId
                 renderTab()
                 true
             }
         }
-        rootLayout.addView(bottomNav)
+        bottomCol.addView(bottomNav)
+        bottomBlurBar.addView(bottomCol)
+        rootLayout.addView(bottomBlurBar)
+
+        topBlurBar.addOnLayoutChangeListener { v, _, top, _, bottom, _, _, _, _ ->
+            val h = (bottom - top).coerceAtLeast(v.height)
+            if (h > 0 && h != chromeTopPx) {
+                chromeTopPx = h
+                applyTabChromePadding(bodyContainer.getChildAt(0))
+            }
+        }
+        bottomBlurBar.addOnLayoutChangeListener { v, _, top, _, bottom, _, _, _, _ ->
+            val h = (bottom - top).coerceAtLeast(v.height)
+            if (h > 0 && h != chromeBottomPx) {
+                chromeBottomPx = h
+                applyTabChromePadding(bodyContainer.getChildAt(0))
+            }
+        }
 
         loadCachedFirst()
         renderTab()
         refreshAll(false)
         return rootLayout
+    }
+
+    private fun applyTabChromePadding(tabView: View?) {
+        val scroll = tabView as? ScrollView ?: return
+        val d = { v: Int -> UiKit.dp(context, v) }
+        scroll.clipToPadding = false
+        scroll.getChildAt(0)?.setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
     }
 
     private fun adminCacheKey(): String =
@@ -248,16 +298,18 @@ class AdminSupportPresenter(
     private fun renderTab() {
         if (!::bodyContainer.isInitialized) return
         bodyContainer.removeAllViews()
-        when (currentTab) {
-            0 -> bodyContainer.addView(buildCustomersTab())
-            1 -> bodyContainer.addView(buildTasksTab())
-            2 -> bodyContainer.addView(buildPaymentsTab())
-            else -> bodyContainer.addView(buildSettingsTab())
+        val tabView = when (currentTab) {
+            0 -> buildCustomersTab()
+            1 -> buildTasksTab()
+            2 -> buildPaymentsTab()
+            else -> buildSettingsTab()
         }
+        applyTabChromePadding(tabView)
+        bodyContainer.addView(tabView)
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 1: CUSTOMERS (KPIs, Search, +New, Trash, Open/Unlock, Edit, Upload)
+    // TAB 1: CUSTOMERS
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildCustomersTab(): View {
@@ -266,7 +318,7 @@ class AdminSupportPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
 
         if (isOwner && securityWarnings.isNotEmpty()) {
@@ -279,12 +331,12 @@ class AdminSupportPresenter(
             val wCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(d(14), d(10), d(14), d(10))
-                setBackgroundColor(Color.argb(28, 251, 191, 36))
+                background = UiKit.frostedSurfaceDrawable(context, p, p.amber, 14, 0.14f)
             }
             wCol.addView(TextView(context).apply {
-                text = "Security Hardening Notice"
+                text = "Security Notice"
                 textSize = 13f
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = UiKit.fontBold(context)
                 setTextColor(p.amber)
             })
             wCol.addView(TextView(context).apply {
@@ -394,15 +446,16 @@ class AdminSupportPresenter(
                 addView(TextView(context).apply {
                     text = c.optString("full_name")
                     textSize = 15.5f
-                    typeface = Typeface.DEFAULT_BOLD
+                    typeface = UiKit.fontBold(context)
                     setTextColor(p.text)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 })
                 addView(TextView(context).apply {
                     val ph = c.optString("phone", "No phone").ifBlank { "No phone" }
-                    text = "${c.optString("user_id")}  •  $ph  •  ${c.optInt("doc_count", 0)} docs"
+                    text = "${c.optString("user_id")} · $ph · ${c.optInt("doc_count", 0)} docs"
                     textSize = 12f
+                    typeface = UiKit.fontRegular(context)
                     setTextColor(p.muted)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -469,60 +522,97 @@ class AdminSupportPresenter(
 
     private fun promptUnlockCustomer(cust: JSONObject) {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val (pwTil, pwEd) = UiKit.inputBox(context, p, "Customer Password for ${cust.optString("user_id")}", password = true)
         box.addView(pwTil)
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Verify & Open Vault")
-            .setView(box)
-            .setPositiveButton("Unlock") { _, _ ->
-                val pw = pwEd.text?.toString().orEmpty()
-                scope.launch {
-                    try {
-                        val res = withContext(Dispatchers.IO) {
-                            api.loginCustomerOnly(cust.getString("user_id"), pw)
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Unlock Customer Vault",
+            body = box,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Unlock", p.cyan) {
+                    val pw = pwEd.text?.toString().orEmpty()
+                    scope.launch {
+                        try {
+                            val res = withContext(Dispatchers.IO) {
+                                api.loginCustomerOnly(cust.getString("user_id"), pw)
+                            }
+                            val custClient = api.cloneWithToken(res.token)
+                            onOpenUnlockedCustomer(custClient, res.userJson)
+                        } catch (ex: Exception) {
+                            toast("Unlock failed: ${ex.message}")
                         }
-                        val custClient = api.cloneWithToken(res.token)
-                        onOpenUnlockedCustomer(custClient, res.userJson)
-                    } catch (ex: Exception) {
-                        toast("Unlock failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openAdminUploadMenu(cust: JSONObject) {
-        val opts = arrayOf("Choose Document File (PDF / Image)", "Scan with Camera", "Pick from Gallery")
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Upload to ${cust.optString("user_id")}")
-            .setItems(opts) { _, which ->
-                val onPicked: (String, ByteArray) -> Unit = { fname, bytes ->
-                    openAdminUploadConfirm(cust, fname, bytes)
-                }
-                when (which) {
-                    0 -> requestFilePick(onPicked)
-                    1 -> requestCameraCapture(onPicked)
-                    else -> requestGalleryPick(onPicked)
-                }
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dlg: android.app.Dialog
+
+        val onPicked: (String, ByteArray) -> Unit = { fname, bytes ->
+            openAdminUploadConfirm(cust, fname, bytes)
+        }
+        val opts = listOf(
+            Triple("Upload File (PDF / Image)", R.drawable.ic_upload, p.cyan) to { requestFilePick(onPicked) },
+            Triple("Scan with Camera", R.drawable.ic_camera, p.indigo) to { requestCameraCapture(onPicked) },
+            Triple("Choose from Gallery", R.drawable.ic_nav_studio, p.emerald) to { requestGalleryPick(onPicked) },
+        )
+        opts.forEach { (meta, action) ->
+            val (label, iconRes, tint) = meta
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(d(14), d(12), d(14), d(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(8) }
             }
-            .show()
+            UiKit.attachFrostedTouch(
+                row,
+                p,
+                UiKit.mixColors(p.cardAlt, tint, 0.20f, if (p.dark) 175 else 220),
+                UiKit.mixColors(p.border, tint, 0.50f, 155),
+                14,
+                1,
+            )
+            row.addView(ImageView(context).apply {
+                setImageResource(iconRes)
+                setColorFilter(tint)
+                layoutParams = LinearLayout.LayoutParams(d(20), d(20)).apply { rightMargin = d(12) }
+            })
+            row.addView(TextView(context).apply {
+                text = label
+                textSize = 14f
+                typeface = UiKit.fontSemiBold(context)
+                setTextColor(p.text)
+            })
+            row.setOnClickListener {
+                dlg.dismiss()
+                action()
+            }
+            col.addView(row)
+        }
+
+        dlg = UiKit.frostedDialog(
+            context,
+            p,
+            "Upload to ${cust.optString("user_id")}",
+            col,
+            listOf(UiKit.FrostedAction("Cancel", p.cardAlt) {}),
+        )
     }
 
     private fun openAdminUploadConfirm(cust: JSONObject, filename: String, bytes: ByteArray) {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val defTitle = filename.substringBeforeLast(".").ifBlank { "Document" }
         val (tTil, tEd) = UiKit.inputBox(context, p, "Document Title", defTitle)
         col.addView(tTil)
@@ -530,142 +620,147 @@ class AdminSupportPresenter(
         val cSpin = Spinner(context).apply { adapter = UiKit.spinnerAdapter(context, p, cats) }
         col.addView(cSpin)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Upload (${(bytes.size / 1024).coerceAtLeast(1)} KB) -> ${cust.optString("user_id")}")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Upload Now") { _, _ ->
-                val cat = cats.getOrElse(cSpin.selectedItemPosition) { "General" }
-                toast("Encrypting & uploading...")
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminUploadForCustomer(
-                                cust.getInt("id"),
-                                filename,
-                                tEd.text?.toString()?.trim().orEmpty().ifBlank { defTitle },
-                                cat,
-                                bytes,
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Upload (${(bytes.size / 1024).coerceAtLeast(1)} KB)",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Upload", p.emerald) {
+                    val cat = cats.getOrElse(cSpin.selectedItemPosition) { "General" }
+                    toast("Uploading...")
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminUploadForCustomer(
+                                    cust.getInt("id"),
+                                    filename,
+                                    tEd.text?.toString()?.trim().orEmpty().ifBlank { defTitle },
+                                    cat,
+                                    bytes,
+                                )
+                            }
+                            toast("Uploaded to ${cust.optString("user_id")}")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Upload failed: ${ex.message}")
                         }
-                        toast("Uploaded to ${cust.optString("user_id")} vault!")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Upload failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun confirmTrashCustomer(c: JSONObject) {
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Move to Trash?")
-            .setMessage("Move '${c.optString("full_name")}' to 30-day Trash?")
-            .setPositiveButton("Move to Trash") { _, _ ->
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { api.adminSoftDeleteCustomer(c.getInt("id")) }
-                        toast("Moved to Trash")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Error: ${ex.message}")
-                    }
+        UiKit.showFrostedConfirm(
+            ctx = context,
+            p = palette,
+            title = "Move to Trash?",
+            message = "Move '${c.optString("full_name")}' to 30-day Trash?",
+            confirmLabel = "Move to Trash",
+            confirmColor = palette.rose,
+        ) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { api.adminSoftDeleteCustomer(c.getInt("id")) }
+                    toast("Moved to Trash")
+                    refreshAll(showToast = false, force = true)
+                } catch (ex: Exception) {
+                    toast("Error: ${ex.message}")
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 
     private fun openNewCustomerDialog() {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (uTil, uEd) = UiKit.inputBox(context, p, "Customer User ID (e.g. CUST-1005)")
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "Customer User ID")
         val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name")
-        val (phTil, phEd) = UiKit.inputBox(context, p, "Phone")
+        val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number")
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email")
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address")
         val (pwTil, pwEd) = UiKit.inputBox(context, p, "Password (min 8 chars, mixed types)", password = true)
         listOf(uTil, nTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Create New Customer")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Create") { _, _ ->
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminCreateCustomer(
-                                uEd.text?.toString().orEmpty(),
-                                nEd.text?.toString().orEmpty(),
-                                phEd.text?.toString().orEmpty(),
-                                emEd.text?.toString().orEmpty(),
-                                adEd.text?.toString().orEmpty(),
-                                pwEd.text?.toString().orEmpty(),
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Create New Customer",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Create", p.emerald) {
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminCreateCustomer(
+                                    uEd.text?.toString().orEmpty(),
+                                    nEd.text?.toString().orEmpty(),
+                                    phEd.text?.toString().orEmpty(),
+                                    emEd.text?.toString().orEmpty(),
+                                    adEd.text?.toString().orEmpty(),
+                                    pwEd.text?.toString().orEmpty(),
+                                )
+                            }
+                            toast("Customer created")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Create failed: ${ex.message}")
                         }
-                        toast("Customer created!")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Create failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openEditCustomerDialog(cust: JSONObject) {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID (ADMIN-2 Assigned)", cust.optString("user_id"))
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID", cust.optString("user_id"))
         val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name", cust.optString("full_name"))
-        val (phTil, phEd) = UiKit.inputBox(context, p, "Phone", cust.optString("phone"))
+        val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number", cust.optString("phone"))
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email", cust.optString("email"))
         val (dobTil, dobEd) = UiKit.inputBox(context, p, "Date of Birth (YYYY-MM-DD)", cust.optString("dob"))
+        dobEd.setOnClickListener { showDatePicker(dobEd) }
         val (bgTil, bgEd) = UiKit.inputBox(context, p, "Blood Group", cust.optString("blood_group"))
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address", cust.optString("address"))
         val (pwTil, pwEd) = UiKit.inputBox(context, p, "New Password (optional, min 8 chars)", password = true)
         listOf(uTil, nTil, phTil, emTil, dobTil, bgTil, adTil, pwTil).forEach { col.addView(it) }
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Edit / Assign Username / Reset PW")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save Changes") { _, _ ->
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminUpdateCustomer(
-                                cust.getInt("id"),
-                                uEd.text?.toString().orEmpty(),
-                                nEd.text?.toString().orEmpty(),
-                                phEd.text?.toString().orEmpty(),
-                                emEd.text?.toString().orEmpty(),
-                                adEd.text?.toString().orEmpty(),
-                                pwEd.text?.toString().orEmpty(),
-                                dobEd.text?.toString()?.trim(),
-                                bgEd.text?.toString()?.trim(),
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Edit Customer",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save", p.indigo) {
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminUpdateCustomer(
+                                    cust.getInt("id"),
+                                    uEd.text?.toString().orEmpty(),
+                                    nEd.text?.toString().orEmpty(),
+                                    phEd.text?.toString().orEmpty(),
+                                    emEd.text?.toString().orEmpty(),
+                                    adEd.text?.toString().orEmpty(),
+                                    pwEd.text?.toString().orEmpty(),
+                                    dobEd.text?.toString()?.trim(),
+                                    bgEd.text?.toString()?.trim(),
+                                )
+                            }
+                            toast("Customer updated")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Update failed: ${ex.message}")
                         }
-                        toast("Customer updated!")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Update failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openTrashDialog() {
@@ -674,36 +769,47 @@ class AdminSupportPresenter(
         scope.launch {
             try {
                 val deleted = withContext(Dispatchers.IO) { api.adminListTrash() }
-                val col = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(p.card)
-                    setPadding(d(16), d(10), d(16), d(10))
-                }
+                val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
                 if (deleted.length() == 0) {
-                    col.addView(TextView(context).apply { text = "Trash is empty."; setTextColor(p.muted) })
+                    col.addView(TextView(context).apply {
+                        text = "Trash is empty."
+                        typeface = UiKit.fontRegular(context)
+                        setTextColor(p.muted)
+                        setPadding(d(4), d(8), d(4), d(8))
+                    })
                 } else {
                     for (i in 0 until deleted.length()) {
                         val c = deleted.getJSONObject(i)
                         val row = LinearLayout(context).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
-                            setPadding(0, d(6), 0, d(6))
+                            background = UiKit.frostedSurfaceDrawable(context, p, p.amber, 12, 0.10f)
+                            setPadding(d(12), d(10), d(12), d(10))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply { bottomMargin = d(8) }
                         }
                         row.addView(TextView(context).apply {
                             text = "${c.optString("full_name")} [${c.optString("user_id")}]\nDeleted: ${c.optString("deleted_at").take(10)}"
                             setTextColor(p.text)
                             textSize = 13f
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            typeface = UiKit.fontRegular(context)
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                rightMargin = d(8)
+                            }
                         })
                         row.addView(UiKit.pillBtn(context, "Restore", p.emerald, Color.WHITE, compact = true).apply {
-                            setOnClickListener {
+                            setOnClickListener { btn ->
+                                btn.isEnabled = false
                                 scope.launch {
                                     try {
                                         withContext(Dispatchers.IO) { api.adminRestoreCustomer(c.getInt("id")) }
                                         toast("Restored ${c.optString("full_name")}")
-                                        isEnabled = false
+                                        col.removeView(row)
                                         refreshAll(showToast = false, force = true)
                                     } catch (ex: Exception) {
+                                        btn.isEnabled = true
                                         toast("Restore failed: ${ex.message}")
                                     }
                                 }
@@ -712,11 +818,13 @@ class AdminSupportPresenter(
                         col.addView(row)
                     }
                 }
-                MaterialAlertDialogBuilder(context)
-                    .setTitle("Trash — 30-Day Recovery")
-                    .setView(ScrollView(context).apply { addView(col) })
-                    .setPositiveButton("Close", null)
-                    .show()
+                UiKit.frostedDialog(
+                    ctx = context,
+                    p = p,
+                    title = "Trash · 30-Day Recovery",
+                    body = col,
+                    actions = listOf(UiKit.FrostedAction("Close", p.cardAlt) {}),
+                )
             } catch (ex: Exception) {
                 toast("Error: ${ex.message}")
             }
@@ -733,9 +841,9 @@ class AdminSupportPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
-        col.addView(UiKit.pillBtn(context, "+ Add Customer Task (GST / Discount / Due Date)", p.indigo).apply {
+        col.addView(UiKit.pillBtn(context, "+ Add Customer Task", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -765,13 +873,14 @@ class AdminSupportPresenter(
                 addView(TextView(context).apply {
                     text = "${t.optString("title")}$custTag"
                     setTextColor(p.text)
-                    typeface = Typeface.DEFAULT_BOLD
+                    typeface = UiKit.fontBold(context)
                     textSize = 14.5f
                 })
                 addView(TextView(context).apply {
                     val amt = t.optDouble("total_payable", t.optDouble("amount", 0.0))
-                    text = "Due: ${t.optString("due_date", "—").ifBlank { "—" }}  •  Payable ₹%.2f".format(amt)
+                    text = "Due: ${t.optString("due_date", "—").ifBlank { "—" }} · Payable ₹%.2f".format(amt)
                     setTextColor(p.muted)
+                    typeface = UiKit.fontRegular(context)
                     textSize = 12f
                 })
             }
@@ -803,11 +912,7 @@ class AdminSupportPresenter(
     private fun openAddTaskDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val labels = listOf("— General / Unassigned —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
         val cSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, labels)
@@ -825,32 +930,36 @@ class AdminSupportPresenter(
         val (gTil, gEd) = UiKit.inputBox(context, p, "GST %", "0", numeric = true)
         listOf(tTil, dTil, aTil, dsTil, gTil).forEach { col.addView(it) }
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Create Task")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save Task") { _, _ ->
-                val cid = if (cSpin.selectedItemPosition > 0) customers[cSpin.selectedItemPosition - 1].optInt("id") else null
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminAddTask(
-                                customerId = cid,
-                                title = tEd.text?.toString().orEmpty(),
-                                dueDate = dEd.text?.toString().orEmpty(),
-                                amount = aEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
-                                discount = dsEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
-                                gstPct = gEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Create Task",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save Task", p.indigo) {
+                    val cid = if (cSpin.selectedItemPosition > 0) customers[cSpin.selectedItemPosition - 1].optInt("id") else null
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminAddTask(
+                                    customerId = cid,
+                                    title = tEd.text?.toString().orEmpty(),
+                                    dueDate = dEd.text?.toString().orEmpty(),
+                                    amount = aEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
+                                    discount = dsEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
+                                    gstPct = gEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
+                                )
+                            }
+                            toast("Task saved")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Task failed: ${ex.message}")
                         }
-                        toast("Task saved")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Task failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -863,7 +972,7 @@ class AdminSupportPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
         val kpiRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -875,7 +984,7 @@ class AdminSupportPresenter(
         kpiRow.addView(UiKit.kpiTile(context, p, "Total Collection", "₹%.2f".format(totalCollection), p.emerald))
         col.addView(kpiRow)
 
-        col.addView(UiKit.pillBtn(context, "+ Record Payment (Customer & Task)", p.emerald).apply {
+        col.addView(UiKit.pillBtn(context, "+ Record Payment", p.emerald).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -893,8 +1002,9 @@ class AdminSupportPresenter(
             val custTag = py.optString("customer_user_id").let { if (it.isNotBlank()) " [$it]" else "" }
             val dt = py.optString("paid_date").ifBlank { py.optString("created_at").take(10) }
             card.addView(TextView(context).apply {
-                text = "₹%.2f%s  •  %s\n%s".format(py.optDouble("amount", 0.0), custTag, py.optString("note", "Payment").ifBlank { "Payment" }, dt)
+                text = "₹%.2f%s · %s\n%s".format(py.optDouble("amount", 0.0), custTag, py.optString("note", "Payment").ifBlank { "Payment" }, dt)
                 setTextColor(p.text)
+                typeface = UiKit.fontRegular(context)
                 textSize = 13.5f
                 setPadding(d(14), d(12), d(14), d(12))
             })
@@ -907,11 +1017,7 @@ class AdminSupportPresenter(
     private fun openAddPaymentDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val cLabels = listOf("— Select Customer —") + customers.map { "${it.optString("full_name")} [${it.optString("user_id")}]" }
         val cSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, cLabels)
@@ -949,36 +1055,40 @@ class AdminSupportPresenter(
         val (nTil, nEd) = UiKit.inputBox(context, p, "Payment Note")
         col.addView(aTil); col.addView(dTil); col.addView(nTil)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Record Payment")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save Payment") { _, _ ->
-                val cid = if (cSpin.selectedItemPosition > 0) customers[cSpin.selectedItemPosition - 1].optInt("id") else null
-                val tPrefix = if (tSpin.selectedItemPosition > 0) "[${filteredTasks[tSpin.selectedItemPosition - 1].optString("title")}] " else ""
-                val note = "$tPrefix${nEd.text?.toString()?.trim().orEmpty()}".trim()
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminAddPayment(
-                                customerId = cid,
-                                amount = aEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
-                                paidDate = dEd.text?.toString().orEmpty(),
-                                note = note,
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Record Payment",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save Payment", p.emerald) {
+                    val cid = if (cSpin.selectedItemPosition > 0) customers[cSpin.selectedItemPosition - 1].optInt("id") else null
+                    val tPrefix = if (tSpin.selectedItemPosition > 0) "[${filteredTasks[tSpin.selectedItemPosition - 1].optString("title")}] " else ""
+                    val note = "$tPrefix${nEd.text?.toString()?.trim().orEmpty()}".trim()
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminAddPayment(
+                                    customerId = cid,
+                                    amount = aEd.text?.toString()?.toDoubleOrNull() ?: 0.0,
+                                    paidDate = dEd.text?.toString().orEmpty(),
+                                    note = note,
+                                )
+                            }
+                            toast("Payment saved")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Payment failed: ${ex.message}")
                         }
-                        toast("Payment saved")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Payment failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 4: OWNER & SETTINGS (5 Themes, Manage Admins, Categories, Backups)
+    // TAB 4: OWNER & SETTINGS
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildSettingsTab(): View {
@@ -987,10 +1097,10 @@ class AdminSupportPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
 
-        // Theme Picker Card (5 Themes)
+        // Theme Picker Card
         val themeCard = UiKit.card(context, p, 16).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1004,7 +1114,7 @@ class AdminSupportPresenter(
         tCol.addView(TextView(context).apply {
             text = "Appearance & Themes"
             textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(context)
             setTextColor(p.text)
             setPadding(0, 0, 0, d(8))
         })
@@ -1015,17 +1125,17 @@ class AdminSupportPresenter(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(6) }
         }
-        listOf("midnight" to "Midnight", "ocean" to "Ocean", "emerald" to "Emerald").forEachIndexed { idx, (key, title) ->
-            val active = cache.themeName == key
+        UiKit.THEME_CHOICES.take(2).forEachIndexed { idx, (key, title) ->
+            val active = cache.themeName == key || (key == "frost-obsidian" && cache.themeName == "midnight")
             themeRow1.addView(UiKit.pillBtn(context, title, if (active) p.cyan else p.cardAlt, if (active) Color.WHITE else p.text, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 2) rightMargin = d(6)
+                    if (idx == 0) rightMargin = d(6)
                 }
                 setOnClickListener { onSelectTheme(key) }
             })
         }
         val themeRow2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("royal" to "Royal", "daylight" to "Daylight").forEachIndexed { idx, (key, title) ->
+        UiKit.THEME_CHOICES.drop(2).forEachIndexed { idx, (key, title) ->
             val active = cache.themeName == key
             themeRow2.addView(UiKit.pillBtn(context, title, if (active) p.indigo else p.cardAlt, if (active) Color.WHITE else p.text, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1039,7 +1149,7 @@ class AdminSupportPresenter(
         themeCard.addView(tCol)
         col.addView(themeCard)
 
-        // Owner Controls (ADMIN-2 Only)
+        // Owner Controls
         if (isOwner) {
             val ownerCard = UiKit.card(context, p, 16).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1052,13 +1162,13 @@ class AdminSupportPresenter(
                 setPadding(d(16), d(14), d(16), d(14))
             }
             oCol.addView(TextView(context).apply {
-                text = "Master Owner Controls (ADMIN-2)"
+                text = "Owner Controls"
                 textSize = 15.5f
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = UiKit.fontBold(context)
                 setTextColor(p.emerald)
                 setPadding(0, 0, 0, d(10))
             })
-            oCol.addView(UiKit.pillBtn(context, "Manage Admins (ADMIN-1 / ADMIN-2)", p.indigo).apply {
+            oCol.addView(UiKit.pillBtn(context, "Manage Admin Accounts", p.indigo).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1067,19 +1177,20 @@ class AdminSupportPresenter(
             })
             oCol.addView(TextView(context).apply {
                 val subCount = subCategories.values.sumOf { it.size }
-                text = "Categories: ${categories.joinToString(", ")}\nSub-Categories configured: $subCount"
+                text = "Categories: ${categories.joinToString(", ")}\nSub-Categories: $subCount"
                 textSize = 12.5f
+                typeface = UiKit.fontRegular(context)
                 setTextColor(p.muted)
                 setPadding(0, 0, 0, d(8))
             })
-            oCol.addView(UiKit.pillBtn(context, "+ Add New Category", p.cyan).apply {
+            oCol.addView(UiKit.pillBtn(context, "+ Add Category", p.cyan).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { bottomMargin = d(8) }
                 setOnClickListener { openAddCategoryDialog() }
             })
-            oCol.addView(UiKit.pillBtn(context, "Manage Sub-Categories (Unlimited)", p.emerald).apply {
+            oCol.addView(UiKit.pillBtn(context, "Manage Sub-Categories", p.emerald).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1099,15 +1210,16 @@ class AdminSupportPresenter(
         val stats = cache.getBackupStats()
         val mbText = "%.2f MB".format(stats.totalBytes / (1024.0 * 1024.0))
         sCol.addView(TextView(context).apply {
-            text = "Permissions, Sync & Local Backup"
+            text = "System & Backups"
             textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(context)
             setTextColor(p.text)
             setPadding(0, 0, 0, d(4))
         })
         sCol.addView(TextView(context).apply {
-            text = "Offline Vault: ${stats.profileCount} profiles • ${stats.docCount} docs • ${stats.previewCount} previews ($mbText)"
+            text = "Offline Vault: ${stats.profileCount} profiles · ${stats.docCount} docs · ${stats.previewCount} previews ($mbText)"
             textSize = 12f
+            typeface = UiKit.fontRegular(context)
             setTextColor(p.emerald)
             setPadding(0, 0, 0, d(10))
         })
@@ -1150,7 +1262,7 @@ class AdminSupportPresenter(
             ).apply { bottomMargin = d(8) }
             setOnClickListener { requestStorageAndCameraPerms() }
         })
-        sCol.addView(UiKit.pillBtn(context, "Check App Update (In-App v4.0.0)", p.indigo).apply {
+        sCol.addView(UiKit.pillBtn(context, "Check App Update (v${InAppUpdater.CURRENT_APP_VERSION})", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1158,6 +1270,13 @@ class AdminSupportPresenter(
             setOnClickListener {
                 InAppUpdater.checkAndPrompt(context, scope, api, p) { toast(it) }
             }
+        })
+        sCol.addView(UiKit.pillBtn(context, "About App", p.cardAlt, p.cyan).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener { UiKit.showAboutDialog(context, p, InAppUpdater.CURRENT_APP_VERSION) }
         })
         sCol.addView(UiKit.pillBtn(context, "Clear Local Offline Cache", p.rose).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1178,50 +1297,39 @@ class AdminSupportPresenter(
 
     private fun openAddCategoryDialog() {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (cTil, cEd) = UiKit.inputBox(context, p, "Category Name (e.g. PAN Card)")
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (cTil, cEd) = UiKit.inputBox(context, p, "Category Name")
         box.addView(cTil)
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Add Document Category")
-            .setView(box)
-            .setPositiveButton("Add") { _, _ ->
-                val name = cEd.text?.toString()?.trim().orEmpty()
-                if (name.isEmpty()) return@setPositiveButton
-                scope.launch {
-                    try {
-                        val updated = withContext(Dispatchers.IO) { api.adminAddCategory(name) }
-                        if (updated.isNotEmpty()) categories = updated
-                        toast("Category added!")
-                        renderTab()
-                    } catch (ex: Exception) {
-                        toast("Failed: ${ex.message}")
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Add Category",
+            body = box,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Add", p.cyan) {
+                    val name = cEd.text?.toString()?.trim().orEmpty()
+                    if (name.isEmpty()) return@FrostedAction
+                    scope.launch {
+                        try {
+                            val updated = withContext(Dispatchers.IO) { api.adminAddCategory(name) }
+                            if (updated.isNotEmpty()) categories = updated
+                            toast("Category added")
+                            renderTab()
+                        } catch (ex: Exception) {
+                            toast("Failed: ${ex.message}")
+                        }
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openManageSubCategoriesDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
         val catNames = categories.ifEmpty { listOf("ID Proof", "Education", "Finance", "General") }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(16), d(12), d(16), d(8))
-        }
-        col.addView(TextView(context).apply {
-            text = "Only ADMIN-2 can add or delete unlimited sub-categories inside any category."
-            textSize = 12f
-            setTextColor(p.muted)
-            setPadding(0, 0, 0, d(8))
-        })
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val cSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, catNames)
             layoutParams = LinearLayout.LayoutParams(
@@ -1241,7 +1349,8 @@ class AdminSupportPresenter(
             if (subs.isEmpty()) {
                 listWrap.addView(TextView(context).apply {
                     text = "No sub-categories yet under $selectedCat."
-                    textSize = 12f
+                    textSize = 12.5f
+                    typeface = UiKit.fontRegular(context)
                     setTextColor(p.muted)
                     setPadding(0, d(4), 0, d(8))
                 })
@@ -1250,15 +1359,21 @@ class AdminSupportPresenter(
                     val row = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, d(4), 0, d(4))
+                        background = UiKit.frostedSurfaceDrawable(context, p, p.cyan, 12, 0.10f)
+                        setPadding(d(10), d(7), d(10), d(7))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = d(6) }
                     }
                     row.addView(TextView(context).apply {
-                        text = "• $subName"
-                        textSize = 13f
+                        text = subName
+                        textSize = 13.5f
+                        typeface = UiKit.fontSemiBold(context)
                         setTextColor(p.text)
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     })
-                    row.addView(UiKit.pillBtn(context, "Delete", p.rose, Color.WHITE, compact = true).apply {
+                    row.addView(UiKit.iconSquareBtn(context, R.drawable.ic_delete, p.cardAlt, p.rose, 30).apply {
                         setOnClickListener {
                             scope.launch {
                                 try {
@@ -1286,7 +1401,7 @@ class AdminSupportPresenter(
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        val (sTil, sEd) = UiKit.inputBox(context, p, "Add Sub-Categories (comma-separated, unlimited)")
+        val (sTil, sEd) = UiKit.inputBox(context, p, "Add Sub-Categories (comma separated)")
         col.addView(sTil)
         col.addView(UiKit.pillBtn(context, "+ Add Sub-Categories", p.emerald).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1309,7 +1424,7 @@ class AdminSupportPresenter(
                             api.adminAddSubCategories(selectedCat, items)
                         }
                         sEd.setText("")
-                        toast("Added ${items.size} sub-categories under $selectedCat!")
+                        toast("Added ${items.size} sub-categories")
                         renderSubList()
                         renderTab()
                     } catch (ex: Exception) {
@@ -1320,21 +1435,19 @@ class AdminSupportPresenter(
         })
 
         renderSubList()
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Sub-Categories Manager (ADMIN-2)")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Done", null)
-            .show()
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Sub-Categories Manager",
+            body = col,
+            actions = listOf(UiKit.FrostedAction("Done", p.indigo) {}),
+        )
     }
 
     private fun openManageAdminsDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val targets = listOf("ADMIN-1", "ADMIN-2")
         val tSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, targets)
@@ -1345,13 +1458,13 @@ class AdminSupportPresenter(
         }
         col.addView(tSpin)
 
-        val chkU = CheckBox(context).apply { text = "Change Username"; setTextColor(p.text) }
-        val (uTil, uEd) = UiKit.inputBox(context, p, "New Admin Username")
-        val chkP1 = CheckBox(context).apply { text = "Change Password 1"; setTextColor(p.text) }
-        val (p1Til, p1Ed) = UiKit.inputBox(context, p, "New Password 1", password = true)
-        val chkP2 = CheckBox(context).apply { text = "Change Password 2 (Master Key)"; setTextColor(p.text) }
-        val (p2Til, p2Ed) = UiKit.inputBox(context, p, "New Password 2 (Master Key, min 8 chars)", password = true)
-        val chkRec = CheckBox(context).apply { text = "Rotate Recovery Code (min 10 chars)"; setTextColor(p.text) }
+        val chkU = CheckBox(context).apply { text = "Change Username"; setTextColor(p.text); typeface = UiKit.fontSemiBold(context) }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "New Username")
+        val chkP1 = CheckBox(context).apply { text = "Change Primary Password"; setTextColor(p.text); typeface = UiKit.fontSemiBold(context) }
+        val (p1Til, p1Ed) = UiKit.inputBox(context, p, "New Password", password = true)
+        val chkP2 = CheckBox(context).apply { text = "Change Secondary Key"; setTextColor(p.text); typeface = UiKit.fontSemiBold(context) }
+        val (p2Til, p2Ed) = UiKit.inputBox(context, p, "New Secondary Key (min 8 chars)", password = true)
+        val chkRec = CheckBox(context).apply { text = "Rotate Recovery Code (min 10 chars)"; setTextColor(p.text); typeface = UiKit.fontSemiBold(context) }
         val (recTil, recEd) = UiKit.inputBox(context, p, "New Recovery Code")
 
         uTil.isEnabled = false; p1Til.isEnabled = false; p2Til.isEnabled = false; recTil.isEnabled = false
@@ -1372,31 +1485,35 @@ class AdminSupportPresenter(
 
         listOf(chkU, uTil, chkP1, p1Til, chkP2, p2Til, chkRec, recTil).forEach { col.addView(it) }
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Manage ADMIN-1 / ADMIN-2")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save Changes") { _, _ ->
-                val target = targets[tSpin.selectedItemPosition]
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.adminManageAdmins(
-                                targetAdminId = target,
-                                newAdminId = if (chkU.isChecked) uEd.text?.toString() else null,
-                                newPassword = if (chkP1.isChecked) p1Ed.text?.toString() else null,
-                                newPassword2 = if (chkP2.isChecked) p2Ed.text?.toString() else null,
-                                newRecoveryCode = if (chkRec.isChecked) recEd.text?.toString() else null,
-                            )
+        UiKit.frostedDialog(
+            ctx = context,
+            p = p,
+            title = "Manage Admin Accounts",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save Changes", p.indigo) {
+                    val target = targets[tSpin.selectedItemPosition]
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.adminManageAdmins(
+                                    targetAdminId = target,
+                                    newAdminId = if (chkU.isChecked) uEd.text?.toString() else null,
+                                    newPassword = if (chkP1.isChecked) p1Ed.text?.toString() else null,
+                                    newPassword2 = if (chkP2.isChecked) p2Ed.text?.toString() else null,
+                                    newRecoveryCode = if (chkRec.isChecked) recEd.text?.toString() else null,
+                                )
+                            }
+                            toast("Updated successfully")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Update failed: ${ex.message}")
                         }
-                        toast("$target updated successfully!")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Update failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun showDatePicker(target: android.widget.EditText) {

@@ -8,7 +8,6 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -17,16 +16,15 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Base64
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -38,15 +36,16 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
-import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import eightbitlab.com.blurview.BlurTarget
 import eightbitlab.com.blurview.BlurView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,12 +53,16 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 
 /**
- * Reusable Full Customer Vault Workspace (used both for Customer Login AND ADMIN-1 Password-Gated Unlock).
- * Tabs: Vault (Folders + Locks + Docs + Viewer + Upload) | ID Card (3D Card + Profile + Security) | Studio | Billing
+ * Customer Vault Workspace (v4.1)
+ * - Sync-First High-FPS Vault (documents appear cleanly once cached & decoded locally)
+ * - Hierarchical Categories -> Sub-Categories -> Files + Direct All-Files View (Grid / Tile / List)
+ * - Custom Frosted Menus, Frosted Dialogs & Theme Color-Mix Touch Feedback everywhere
+ * - 3D Swipe-to-Flip ID Card + Full Portrait Mode + Clean Member Profile
+ * - Studio with Fast Picker, 4-Corner Perspective Straightening & Flexible Save
+ * - Encrypted Notes & To-Do Checklist inside Billing
  */
 class CustomerVaultPresenter(
     private val context: Context,
@@ -82,25 +85,35 @@ class CustomerVaultPresenter(
     private var subCategories: Map<String, List<String>> = emptyMap()
     private var ledger: JSONObject = JSONObject()
     private var recentActivity: List<JSONObject> = emptyList()
+    private var workspaceItems: List<JSONObject> = emptyList()
 
+    // Vault navigation & view state
+    private var browseAllFiles = false // false = Folders hierarchy, true = All Files direct
     private var searchQuery = ""
     private var selectedCat = "ALL"
     private var selectedSubCat = "ALL"
-    private var sortMode = 0 // 0=Newest, 1=Name, 2=Category, 3=Size
+    private var sortMode = 0 // 0=Newest, 1=Name, 2=Size
     private var viewMode: VaultDocAdapter.ViewMode = VaultDocAdapter.ViewMode.GRID
     private val unlockedFolders = mutableSetOf<String>()
 
     private var vaultAdapter: VaultDocAdapter? = null
     private var vaultRecycler: RecyclerView? = null
+    private var vaultFolderScroll: ScrollView? = null
+    private var vaultFolderGrid: LinearLayout? = null
     private var vaultEmptyCard: View? = null
     private var vaultLockedCard: View? = null
-    private var vaultCountBadge: TextView? = null
+    private var modeFoldersBtn: TextView? = null
+    private var modeAllBtn: TextView? = null
     private var viewSwitchBtns: MutableMap<VaultDocAdapter.ViewMode, ImageView> = mutableMapOf()
 
+    // Studio state
     private var studioSelectedDocUid: String? = null
     private var studioBitmap: Bitmap? = null
     private var studioCropView: UiKit.CropPreviewView? = null
-    private var syncStatusText = "Local Cache Ready"
+
+    // Billing Notes / To-Do toggle
+    private var billingWsTab = 0 // 0 = To-Do, 1 = Notes
+
     @Volatile
     private var backupJobActive = false
 
@@ -113,8 +126,10 @@ class CustomerVaultPresenter(
     private lateinit var bottomBlurBar: BlurView
     private lateinit var multiSelectBar: LinearLayout
     private lateinit var multiCountLabel: TextView
-    private lateinit var headerBadge: TextView
-    private lateinit var syncBadge: TextView
+    private lateinit var circleTotalTv: TextView
+    private lateinit var circleSyncedTv: TextView
+    private lateinit var headerNameTv: TextView
+    private lateinit var headerIdTv: TextView
     private lateinit var bodyContainer: FrameLayout
     private lateinit var bottomNav: BottomNavigationView
 
@@ -122,7 +137,7 @@ class CustomerVaultPresenter(
         palette = UiKit.paletteByName(cache.themeName)
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        chromeTopPx = d(86)
+        chromeTopPx = d(68)
         chromeBottomPx = d(68)
 
         rootLayout = FrameLayout(context).apply {
@@ -148,8 +163,8 @@ class CustomerVaultPresenter(
         blurTarget.addView(bodyContainer)
         rootLayout.addView(blurTarget)
 
-        // Top Frosted Header Bar (BlurView overlays scrollable workspace cleanly)
-        topBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 22f).apply {
+        // Sleek Minimal Frosted Top Header (Logo + Name/ID + 2 Tiny Sync Circles + Theme + 3-Dots)
+        topBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 20f).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -160,8 +175,8 @@ class CustomerVaultPresenter(
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(d(14), d(8), d(14), d(8))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(58))
+            setPadding(d(12), d(8), d(12), d(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(62))
         }
         val logoIv = ImageView(context).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
@@ -170,74 +185,73 @@ class CustomerVaultPresenter(
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = d(8)
+                rightMargin = d(6)
             }
-            addView(TextView(context).apply {
-                text = customer.optString("full_name", "Customer Vault")
+            headerNameTv = TextView(context).apply {
+                text = customer.optString("full_name", "My Vault")
                 textSize = 15.5f
                 typeface = UiKit.fontBold(context)
                 setTextColor(p.text)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            })
-            headerBadge = TextView(context).apply {
-                text = "${customer.optString("user_id", "")} · Frosted Vault"
-                textSize = 11.5f
+            }
+            headerIdTv = TextView(context).apply {
+                text = customer.optString("user_id", "")
+                textSize = 11f
                 setTextColor(p.cyan)
                 typeface = UiKit.fontMono(context)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            addView(headerBadge)
+            addView(headerNameTv)
+            addView(headerIdTv)
         }
         topBar.addView(logoIv)
         topBar.addView(titleCol)
 
+        // Two clean circular sync counters: [Total] and [Locally Ready]
+        circleTotalTv = TextView(context).apply {
+            text = "0"
+            textSize = 11f
+            typeface = UiKit.fontMono(context)
+            gravity = Gravity.CENTER
+            setTextColor(p.text)
+            background = UiKit.roundedBg(UiKit.mixColors(p.cardAlt, p.indigo, 0.22f, 200), p.border, 99, 1, context)
+            layoutParams = LinearLayout.LayoutParams(d(30), d(30)).apply { rightMargin = d(5) }
+            setOnClickListener { toast("${docs.size} total vault files") }
+        }
+        circleSyncedTv = TextView(context).apply {
+            text = "0"
+            textSize = 11f
+            typeface = UiKit.fontMono(context)
+            gravity = Gravity.CENTER
+            setTextColor(p.emerald)
+            background = UiKit.roundedBg(UiKit.mixColors(p.cardAlt, p.emerald, 0.22f, 200), p.emerald, 99, 1, context)
+            layoutParams = LinearLayout.LayoutParams(d(30), d(30)).apply { rightMargin = d(8) }
+            setOnClickListener {
+                val ready = syncedDocs().size
+                toast("$ready of ${docs.size} files ready locally")
+            }
+        }
+        topBar.addView(circleTotalTv)
+        topBar.addView(circleSyncedTv)
+
         if (onToggleTheme != null) {
-            topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, Color.argb(38, 255, 255, 255), p.amber, 36).apply {
+            topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_theme, p.cardAlt, p.amber, 36).apply {
                 (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
                 setOnClickListener { onToggleTheme.invoke() }
             })
         }
-        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_action_refresh, Color.argb(38, 255, 255, 255), p.cyan, 36).apply {
-            (layoutParams as LinearLayout.LayoutParams).rightMargin = d(6)
-            setOnClickListener { refreshAll(showToast = true) }
-        })
-        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_more_vert, Color.argb(38, 255, 255, 255), p.text, 36).apply {
+        topBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_more_vert, p.cardAlt, p.text, 36).apply {
             setOnClickListener { openTopOverflowMenu(this) }
         })
         topChrome.addView(topBar)
-
-        // Slim Frosted Sync Strip
-        val syncStrip = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(26, 56, 189, 248))
-            setPadding(d(14), d(4), d(14), d(5))
-        }
-        syncBadge = TextView(context).apply {
-            text = syncStatusText
-            textSize = 10.5f
-            typeface = UiKit.fontSemiBold(context)
-            setTextColor(p.emerald)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        syncStrip.addView(syncBadge)
-        syncStrip.addView(TextView(context).apply {
-            text = "AES-256 · v4.0"
-            textSize = 10f
-            typeface = UiKit.fontMono(context)
-            setTextColor(p.muted)
-        })
-        topChrome.addView(syncStrip)
         topChrome.addView(UiKit.hairlineDivider(context, p))
         topBlurBar.addView(topChrome)
         rootLayout.addView(topBlurBar)
 
         // Bottom Frosted Bar (switches seamlessly between BottomNav and Multi-Select Action Bar)
-        bottomBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 22f).apply {
+        bottomBlurBar = UiKit.frostedBlurBar(context, p, blurTarget, 20f).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -273,7 +287,10 @@ class CustomerVaultPresenter(
             setOnClickListener { vaultAdapter?.selectAll() }
         })
         multiSelectBar.addView(UiKit.pillBtn(context, "Move", p.indigo, Color.WHITE, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(4) }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = d(4) }
             setOnClickListener { openBatchMoveDialog() }
         })
         multiSelectBar.addView(UiKit.iconSquareBtn(context, R.drawable.ic_download, p.emerald, Color.WHITE, 36).apply {
@@ -290,7 +307,6 @@ class CustomerVaultPresenter(
         bottomCol.addView(multiSelectBar)
 
         bottomNav = UiKit.styledBottomNav(context, p).apply {
-            setBackgroundColor(Color.TRANSPARENT)
             menu.add(0, 0, 0, "Vault").setIcon(R.drawable.ic_nav_vault)
             menu.add(0, 1, 1, "ID Card").setIcon(R.drawable.ic_nav_card)
             menu.add(0, 2, 2, "Studio").setIcon(R.drawable.ic_nav_studio)
@@ -326,19 +342,33 @@ class CustomerVaultPresenter(
         return rootLayout
     }
 
-    private fun userIdKey(): String = customer.optString("user_id", "CUST").uppercase()
+    private fun userIdKey(): String = customer.optString("user_id", "USER").uppercase()
 
-    private fun updateBackupBadgeSummary() {
-        if (docs.isEmpty()) {
-            updateSyncBadge("Local Backup ✓ (0 files)", palette.emerald)
-            return
-        }
-        val cachedCount = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
-        if (cachedCount >= docs.size) {
-            updateSyncBadge("Local Backup ✓ (${docs.size}/${docs.size} files)", palette.emerald)
-        } else {
-            updateSyncBadge("Cached $cachedCount/${docs.size} • Syncing Backup...", palette.cyan)
-        }
+    private fun isDocReadyLocally(doc: JSONObject): Boolean {
+        val uid = doc.optString("doc_uid")
+        if (uid.isBlank()) return false
+        val isPdf = doc.optString("ext").equals(".pdf", ignoreCase = true)
+        return cache.hasDocCached(uid) && (!isPdf || cache.hasPreviewCached(uid, 1))
+    }
+
+    private fun syncedDocs(): List<JSONObject> = docs.filter { isDocReadyLocally(it) }
+
+    private fun updateBackupCircles() {
+        if (!::circleTotalTv.isInitialized || !::circleSyncedTv.isInitialized) return
+        val total = docs.size
+        val ready = syncedDocs().size
+        circleTotalTv.text = total.toString()
+        circleSyncedTv.text = ready.toString()
+        val done = ready >= total
+        val accent = if (done) palette.emerald else palette.amber
+        circleSyncedTv.setTextColor(accent)
+        circleSyncedTv.background = UiKit.roundedBg(
+            UiKit.mixColors(palette.cardAlt, accent, 0.22f, 200),
+            accent,
+            99,
+            1,
+            context,
+        )
     }
 
     private fun loadCachedFirst() {
@@ -354,6 +384,8 @@ class CustomerVaultPresenter(
                     }
                 }
                 customer = merged
+                if (::headerNameTv.isInitialized) headerNameTv.text = customer.optString("full_name", "My Vault")
+                if (::headerIdTv.isInitialized) headerIdTv.text = customer.optString("user_id", "")
             }
             if (cachedAct != null) {
                 recentActivity = (0 until cachedAct.length()).map { cachedAct.getJSONObject(it) }
@@ -364,8 +396,8 @@ class CustomerVaultPresenter(
         }
         cache.loadJsonObject("ledger_${userIdKey()}")?.let { ledger = it }
         cache.loadJsonArray("categories_all")?.let { arr ->
-            val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
-            if (list.isNotEmpty()) categories = list
+            val cats = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            if (cats.isNotEmpty()) categories = cats
         }
         cache.loadJsonObject("sub_categories_all")?.let { obj ->
             val map = linkedMapOf<String, List<String>>()
@@ -377,55 +409,56 @@ class CustomerVaultPresenter(
             }
             subCategories = map
         }
-        updateBackupBadgeSummary()
+        val wsArr = cache.loadWorkspaceItems(userIdKey())
+        workspaceItems = (0 until wsArr.length()).map { wsArr.getJSONObject(it) }
+
+        updateBackupCircles()
         renderCurrentTab()
     }
 
     private fun backupUncachedDocsInBackground() {
         if (backupJobActive || docs.isEmpty()) {
-            updateBackupBadgeSummary()
+            updateBackupCircles()
             return
         }
-        val targets = docs.filter { d ->
-            val uid = d.optString("doc_uid")
-            val isPdf = d.optString("ext").equals(".pdf", ignoreCase = true)
-            uid.isNotBlank() && (!cache.hasDocCached(uid) || (isPdf && !cache.hasPreviewCached(uid, 1)))
-        }
+        val targets = docs.filter { !isDocReadyLocally(it) }
         if (targets.isEmpty()) {
-            updateBackupBadgeSummary()
+            updateBackupCircles()
             return
         }
         backupJobActive = true
-        val total = docs.size
+        val sem = Semaphore(2)
         scope.launch {
-            var newSaved = 0
             try {
-                for ((idx, doc) in targets.withIndex()) {
-                    val uid = doc.optString("doc_uid")
-                    val isPdf = doc.optString("ext").equals(".pdf", ignoreCase = true)
-                    val doneNow = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
-                    updateSyncBadge("Backing up local ${doneNow}/$total...", palette.cyan)
-                    withContext(Dispatchers.IO) {
-                        if (!cache.hasDocCached(uid)) {
-                            val bytes = api.downloadDocumentBytes(uid)
-                            if (bytes.isNotEmpty()) {
-                                cache.putDoc(uid, bytes)
-                                newSaved++
+                targets.map { doc ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            val uid = doc.optString("doc_uid")
+                            val isPdf = doc.optString("ext").equals(".pdf", ignoreCase = true)
+                            var becameReady = false
+                            try {
+                                if (!cache.hasDocCached(uid)) {
+                                    val bytes = api.downloadDocumentBytes(uid)
+                                    if (bytes.isNotEmpty()) cache.putDoc(uid, bytes)
+                                }
+                                if (isPdf && !cache.hasPreviewCached(uid, 1)) {
+                                    val prev = api.downloadPreviewImageBytes(uid, 1)
+                                    if (prev.isNotEmpty()) cache.putPreview(uid, 1, prev)
+                                }
+                                becameReady = isDocReadyLocally(doc)
+                            } catch (_: Exception) {}
+                            if (becameReady) {
+                                withContext(Dispatchers.Main) {
+                                    updateBackupCircles()
+                                    if (currentTab == 0) refreshVaultList()
+                                }
                             }
                         }
-                        if (isPdf && !cache.hasPreviewCached(uid, 1)) {
-                            val prev = api.downloadPreviewImageBytes(uid, 1)
-                            if (prev.isNotEmpty()) cache.putPreview(uid, 1, prev)
-                        }
                     }
-                    if ((idx + 1) % 2 == 0) updateBackupBadgeSummary()
-                }
-                updateBackupBadgeSummary()
-                if (newSaved > 0 && currentTab == 0) renderCurrentTab()
-            } catch (_: Exception) {
-                updateBackupBadgeSummary()
+                }.awaitAll()
             } finally {
                 backupJobActive = false
+                updateBackupCircles()
             }
         }
     }
@@ -433,21 +466,20 @@ class CustomerVaultPresenter(
     fun refreshAll(showToast: Boolean = false, force: Boolean = showToast) {
         val syncKey = "cust_${userIdKey()}"
         if (!force && cache.loadJsonArray("docs_${userIdKey()}") != null && !cache.shouldAutoSync(syncKey)) {
-            updateBackupBadgeSummary()
+            updateBackupCircles()
             backupUncachedDocsInBackground()
             return
         }
-        updateSyncBadge("Syncing delta...", palette.amber)
         scope.launch {
             try {
-                val boot = withContext(Dispatchers.IO) {
-                    api.customerBootstrap()
-                }
+                val boot = withContext(Dispatchers.IO) { api.customerBootstrap() }
                 val actArr = boot.optJSONArray("recent_activity") ?: JSONArray()
                 boot.optJSONObject("customer")?.let {
                     customer = it
                     cache.updateSessionUser(it)
                     cache.saveCustomerProfile(userIdKey(), it, actArr)
+                    if (::headerNameTv.isInitialized) headerNameTv.text = it.optString("full_name", "My Vault")
+                    if (::headerIdTv.isInitialized) headerIdTv.text = it.optString("user_id", "")
                 }
                 recentActivity = (0 until actArr.length()).map { actArr.getJSONObject(it) }
 
@@ -458,9 +490,7 @@ class CustomerVaultPresenter(
                 val catArr = boot.optJSONArray("categories")
                 val cats = if (catArr != null) {
                     (0 until catArr.length()).mapNotNull { catArr.optString(it).takeIf { s -> s.isNotBlank() } }
-                } else {
-                    emptyList()
-                }
+                } else emptyList()
                 categories = cats.ifEmpty { categories }
                 cache.saveJsonArray("categories_all", JSONArray(categories))
 
@@ -477,30 +507,24 @@ class CustomerVaultPresenter(
                     cache.saveJsonObject("sub_categories_all", subObj)
                 }
 
+                val wsArr = boot.optJSONArray("workspace_items") ?: JSONArray()
+                workspaceItems = (0 until wsArr.length()).map { wsArr.getJSONObject(it) }
+                cache.saveWorkspaceItems(userIdKey(), wsArr)
+
                 val lg = boot.optJSONObject("ledger") ?: JSONObject()
                 ledger = lg
                 cache.saveJsonObject("ledger_${userIdKey()}", lg)
 
-                val digest = cache.payloadDigest(
-                    "${customer}|${docsArr}|${lg}|${categories.joinToString(",")}",
-                )
+                val digest = cache.payloadDigest("${customer}|${docsArr}|${lg}|${categories.joinToString(",")}|$wsArr")
                 val changed = cache.markSyncedIfChanged(syncKey, digest)
-                updateBackupBadgeSummary()
+                updateBackupCircles()
                 if (changed || force) renderCurrentTab()
                 backupUncachedDocsInBackground()
-                if (showToast) toast("Synced & backed up locally (${docs.size} docs)")
+                if (showToast) toast("Synced cleanly")
             } catch (ex: Exception) {
-                updateSyncBadge("Offline Local Backup", palette.amber)
+                updateBackupCircles()
                 if (showToast) toast("Offline mode: ${ex.message}")
             }
-        }
-    }
-
-    private fun updateSyncBadge(text: String, color: Int) {
-        syncStatusText = text
-        if (::syncBadge.isInitialized) {
-            syncBadge.text = text
-            syncBadge.setTextColor(color)
         }
     }
 
@@ -520,14 +544,14 @@ class CustomerVaultPresenter(
     private fun applyTabChromePadding(tabView: View?) {
         tabView ?: return
         val d = { v: Int -> UiKit.dp(context, v) }
-        val topPad = chromeTopPx + d(10)
+        val topPad = chromeTopPx + d(8)
         val botPad = chromeBottomPx + d(18)
         if (tabView is ScrollView) {
             tabView.clipToPadding = false
             val inner = tabView.getChildAt(0)
             inner?.setPadding(d(14), topPad, d(14), botPad)
         } else if (tabView.tag == "vault_root") {
-            tabView.setPadding(d(12), chromeTopPx + d(8), d(12), 0)
+            tabView.setPadding(d(12), chromeTopPx + d(6), d(12), 0)
             vaultRecycler?.apply {
                 clipToPadding = false
                 setPadding(0, d(4), 0, botPad)
@@ -548,27 +572,32 @@ class CustomerVaultPresenter(
     }
 
     private fun openTopOverflowMenu(anchor: View) {
-        val menu = PopupMenu(context, anchor)
-        menu.menu.add(0, 1, 0, "Check App Updates (v${InAppUpdater.CURRENT_APP_VERSION})")
-        menu.menu.add(0, 2, 1, "Add Category")
-        menu.menu.add(0, 3, 2, "Delete Category")
-        menu.menu.add(0, 4, 3, "Add Sub-Category")
-        menu.menu.add(0, 5, 4, "Delete Sub-Category")
-        if (onToggleTheme != null) menu.menu.add(0, 6, 5, "Switch Theme")
-        menu.menu.add(0, 7, 6, closeLabel)
-        menu.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> InAppUpdater.checkAndPrompt(context, scope, api, palette, ::toast)
-                2 -> openNewFolderDialog()
-                3 -> openDeleteCategoryDialog()
-                4 -> openAddSubCategoryDialog(selectedCat.takeIf { it != "ALL" })
-                5 -> openDeleteSubCategoryDialog(selectedCat.takeIf { it != "ALL" })
-                6 -> onToggleTheme?.invoke()
-                7 -> onLogoutOrClose()
+        val p = palette
+        val items = mutableListOf(
+            UiKit.FrostedMenuItem(1, "Refresh Vault", R.drawable.ic_action_refresh, p.cyan),
+            UiKit.FrostedMenuItem(2, "Switch Theme", R.drawable.ic_action_theme, p.amber),
+            UiKit.FrostedMenuItem(3, "Check App Updates", R.drawable.ic_download, p.emerald),
+            UiKit.FrostedMenuItem(4, "About App", R.drawable.ic_shield_lock, p.indigo),
+            UiKit.FrostedMenuItem(5, closeLabel, R.drawable.ic_action_logout, p.rose),
+        )
+        UiKit.showFrostedMenu(anchor, p, items) { id ->
+            when (id) {
+                1 -> refreshAll(showToast = true, force = true)
+                2 -> if (onToggleTheme != null) {
+                    onToggleTheme.invoke()
+                } else {
+                    UiKit.showThemePickerDialog(context, p, cache.themeName) { key ->
+                        cache.themeName = key
+                        palette = UiKit.paletteByName(key)
+                        rootLayout.background = UiKit.auroraBackground(palette)
+                        renderCurrentTab()
+                    }
+                }
+                3 -> InAppUpdater.checkAndPrompt(context, scope, api, p, ::toast)
+                4 -> UiKit.showAboutDialog(context, p, InAppUpdater.CURRENT_APP_VERSION)
+                5 -> onLogoutOrClose()
             }
-            true
         }
-        menu.show()
     }
 
     private fun allKnownFolders(): List<String> {
@@ -585,7 +614,7 @@ class CustomerVaultPresenter(
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 1: VAULT (Frosted Gallery: Grid / Tile / List + Long-Press + Sub-Cats)
+    // TAB 1: VAULT (Categories -> Sub-Categories -> Files OR All-Files View)
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildVaultTab(): View {
@@ -598,64 +627,93 @@ class CustomerVaultPresenter(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            setPadding(d(12), chromeTopPx + d(8), d(12), 0)
+            setPadding(d(12), chromeTopPx + d(6), d(12), 0)
         }
 
-        // Compact Frosted Quick Action Pill Strip (minimal text, tactile feedback)
-        val actScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
+        // Row 1: Search Box + Single Frosted '+' Action Popover Button
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(8) }
         }
-        val actRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            Triple("Upload", p.cyan) { requestFilePick { name, bytes -> openUploadConfirmDialog(name, bytes) } },
-            Triple("Camera", p.indigo) { requestCameraCapture { name, bytes -> openUploadConfirmDialog(name, bytes) } },
-            Triple("Gallery", p.emerald) { requestGalleryPick { name, bytes -> openUploadConfirmDialog(name, bytes) } },
-            Triple("+ Cat", p.amber) { openNewFolderDialog() },
-            Triple("+ Sub", p.cardAlt) { openAddSubCategoryDialog(selectedCat.takeIf { it != "ALL" }) },
-        ).forEachIndexed { idx, (label, bg, fn) ->
-            val fg = if (bg == p.cardAlt) p.text else Color.WHITE
-            actRow.addView(UiKit.pillBtn(context, label, bg, fg, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { if (idx < 4) rightMargin = d(6) }
-                setOnClickListener { fn() }
-            })
+        val (searchTil, searchEdit) = UiKit.inputBox(context, p, "Search files...", searchQuery)
+        (searchTil.layoutParams as LinearLayout.LayoutParams).apply {
+            width = 0
+            weight = 1f
+            bottomMargin = 0
+            rightMargin = d(8)
         }
-        actScroll.addView(actRow)
-        vaultCol.addView(actScroll)
-
-        // Compact Search + Segmented View Switcher (Grid | Tile | List) + Sort Bar
-        val filterCard = UiKit.card(context, p, 14).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(8) }
-        }
-        val fInner = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(d(10), d(8), d(10), d(8))
-        }
-        val (searchTil, searchEdit) = UiKit.inputBox(context, p, "Search vault documents...", searchQuery)
         searchEdit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 searchQuery = s?.toString() ?: ""
+                if (searchQuery.isNotBlank() && !browseAllFiles && selectedCat == "ALL") {
+                    browseAllFiles = true
+                    syncVaultModeUi()
+                }
                 refreshVaultList()
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-        fInner.addView(searchTil)
+        topRow.addView(searchTil)
 
+        val plusBtn = UiKit.iconSquareBtn(context, R.drawable.ic_add, p.cyan, Color.WHITE, 46).apply {
+            setOnClickListener { openAddActionsSheet() }
+        }
+        topRow.addView(plusBtn)
+        vaultCol.addView(topRow)
+
+        // Row 2: [Folders | All Files] Switch + [Grid | Tile | List] View Switcher + Sort
+        val ctrlCard = UiKit.card(context, p, 14).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+        }
         val ctrlRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, d(2), 0, 0)
+            setPadding(d(8), d(6), d(8), d(6))
         }
+
+        val foldersBtn = UiKit.pillBtn(
+            context,
+            "Folders",
+            if (!browseAllFiles) p.indigo else p.cardAlt,
+            if (!browseAllFiles) Color.WHITE else p.muted,
+            compact = true,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = d(4)
+            }
+            setOnClickListener {
+                browseAllFiles = false
+                renderCurrentTab()
+            }
+        }
+        modeFoldersBtn = foldersBtn
+        val allBtn = UiKit.pillBtn(
+            context,
+            "All Files",
+            if (browseAllFiles) p.cyan else p.cardAlt,
+            if (browseAllFiles) Color.WHITE else p.muted,
+            compact = true,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = d(8)
+            }
+            setOnClickListener {
+                browseAllFiles = true
+                renderCurrentTab()
+            }
+        }
+        modeAllBtn = allBtn
+        ctrlRow.addView(foldersBtn)
+        ctrlRow.addView(allBtn)
+
         viewSwitchBtns.clear()
         val viewGroupBox = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -664,14 +722,14 @@ class CustomerVaultPresenter(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = d(8) }
+            ).apply { rightMargin = d(6) }
         }
         listOf(
             VaultDocAdapter.ViewMode.GRID to R.drawable.ic_view_grid,
             VaultDocAdapter.ViewMode.TILE to R.drawable.ic_view_tile,
             VaultDocAdapter.ViewMode.LIST to R.drawable.ic_view_list,
         ).forEachIndexed { idx, (mode, iconRes) ->
-            val btn = UiKit.iconSquareBtn(context, iconRes, Color.TRANSPARENT, p.muted, 32).apply {
+            val btn = UiKit.iconSquareBtn(context, iconRes, Color.TRANSPARENT, p.muted, 30).apply {
                 if (idx < 2) (layoutParams as LinearLayout.LayoutParams).rightMargin = d(2)
                 setOnClickListener {
                     if (viewMode != mode) {
@@ -689,12 +747,10 @@ class CustomerVaultPresenter(
         ctrlRow.addView(viewGroupBox)
 
         val sortSpin = Spinner(context).apply {
-            val sortOpts = listOf("Newest", "A → Z", "Category", "Size")
+            val sortOpts = listOf("Newest", "A → Z", "Size")
             adapter = UiKit.spinnerAdapter(context, p, sortOpts)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = d(6)
-            }
-            setSelection(sortMode, false)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setSelection(sortMode.coerceIn(0, 2), false)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
                     if (sortMode != pos) {
@@ -706,118 +762,146 @@ class CustomerVaultPresenter(
             }
         }
         ctrlRow.addView(sortSpin)
+        ctrlCard.addView(ctrlRow)
+        vaultCol.addView(ctrlCard)
 
-        val countBadge = UiKit.badge(context, "0", p.cyan, p)
-        vaultCountBadge = countBadge
-        ctrlRow.addView(countBadge)
-
-        fInner.addView(ctrlRow)
-        filterCard.addView(fInner)
-        vaultCol.addView(filterCard)
-
-        // Category Filter Chips (with Lock Awareness)
-        val locks = cache.getCustomFolders(userIdKey())
-        val chipScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(6) }
-        }
-        val chipGroup = ChipGroup(context).apply { isSingleSelection = true }
-        val chipCats = listOf("ALL") + allKnownFolders()
-        for (cat in chipCats) {
-            val locked = (locks[cat] == true) && !unlockedFolders.contains(cat)
-            val csl = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(p.indigo, p.cardAlt),
-            )
-            val txtCsl = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.WHITE, p.text),
-            )
-            chipGroup.addView(Chip(context).apply {
-                text = if (locked) "🔒 $cat" else cat
-                typeface = UiKit.fontSemiBold(context)
-                isCheckable = true
-                isChecked = selectedCat == cat
-                setTextColor(txtCsl)
-                chipBackgroundColor = csl
-                setOnClickListener {
-                    if (locked) {
-                        promptUnlockFolder(cat)
-                    } else {
-                        selectedCat = cat
-                        selectedSubCat = "ALL"
-                        renderCurrentTab()
-                    }
-                }
-            })
-        }
-        chipScroll.addView(chipGroup)
-        vaultCol.addView(chipScroll)
-
-        // Sub-Category Chips + User Add/Delete Controls when a Category is selected
-        if (selectedCat != "ALL") {
-            val activeSubs = subCatsFor(selectedCat)
-            val subScroll = HorizontalScrollView(context).apply {
+        // Breadcrumb Navigation when drilling down in Folders Mode
+        if (!browseAllFiles && selectedCat != "ALL") {
+            val bcRow = HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = d(6) }
+                ).apply { bottomMargin = d(8) }
             }
-            val subRow = LinearLayout(context).apply {
+            val bcInner = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val subGroup = ChipGroup(context).apply { isSingleSelection = true }
-            for (sc in listOf("ALL") + activeSubs) {
-                val csl = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(p.cyan, p.cardAlt),
-                )
-                val txtCsl = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(Color.WHITE, p.text),
-                )
-                subGroup.addView(Chip(context).apply {
-                    text = if (sc == "ALL") "All Sub" else sc
-                    typeface = UiKit.fontSemiBold(context)
-                    isCheckable = true
-                    isChecked = selectedSubCat == sc
-                    setTextColor(txtCsl)
-                    chipBackgroundColor = csl
-                    setOnClickListener {
-                        selectedSubCat = sc
-                        refreshVaultList()
-                    }
-                })
-            }
-            subRow.addView(subGroup)
-            subRow.addView(UiKit.pillBtn(context, "+ Sub", p.cyan, Color.WHITE, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { leftMargin = d(6) }
-                setOnClickListener { openAddSubCategoryDialog(selectedCat) }
+            bcInner.addView(UiKit.pillBtn(context, "Folders", p.cardAlt, p.cyan, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = d(4)
+                }
+                setOnClickListener {
+                    selectedCat = "ALL"
+                    selectedSubCat = "ALL"
+                    renderCurrentTab()
+                }
             })
-            if (activeSubs.isNotEmpty()) {
-                subRow.addView(UiKit.pillBtn(context, "- Sub", p.cardAlt, p.rose, compact = true).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply { leftMargin = d(4) }
-                    setOnClickListener { openDeleteSubCategoryDialog(selectedCat) }
+            bcInner.addView(TextView(context).apply {
+                text = "›"
+                setTextColor(p.muted)
+                setPadding(d(2), 0, d(4), 0)
+            })
+            bcInner.addView(UiKit.pillBtn(
+                context,
+                selectedCat,
+                if (selectedSubCat == "ALL") p.indigo else p.cardAlt,
+                Color.WHITE,
+                compact = true,
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = d(4)
+                }
+                setOnClickListener {
+                    selectedSubCat = "ALL"
+                    renderCurrentTab()
+                }
+            })
+            if (selectedSubCat != "ALL") {
+                bcInner.addView(TextView(context).apply {
+                    text = "›"
+                    setTextColor(p.muted)
+                    setPadding(d(2), 0, d(4), 0)
                 })
+                bcInner.addView(UiKit.pillBtn(context, selectedSubCat, p.cyan, Color.WHITE, compact = true))
             }
-            subScroll.addView(subRow)
-            vaultCol.addView(subScroll)
+            bcRow.addView(bcInner)
+            vaultCol.addView(bcRow)
         }
 
-        // Locked Category Gate Card (shown only if active category is password-locked)
-        val lockCard = UiKit.card(context, p, 14).apply {
-            visibility = View.GONE
+        // Sub-Category Frosted Tiles when inside an unlocked Category (not yet drilled into a Sub-Cat)
+        val locks = cache.getCustomFolders(userIdKey())
+        val isCatLocked = !browseAllFiles && selectedCat != "ALL" && (locks[selectedCat] == true) && !unlockedFolders.contains(selectedCat)
+        if (!browseAllFiles && selectedCat != "ALL" && selectedSubCat == "ALL" && !isCatLocked) {
+            val activeSubs = subCatsFor(selectedCat)
+            if (activeSubs.isNotEmpty()) {
+                val subGrid = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(6) }
+                }
+                val synced = syncedDocs()
+                var sRow: LinearLayout? = null
+                activeSubs.forEachIndexed { idx, sc ->
+                    if (idx % 2 == 0) {
+                        sRow = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply { bottomMargin = d(6) }
+                        }
+                        subGrid.addView(sRow)
+                    }
+                    val scCount = synced.count {
+                        it.optString("category", "General").equals(selectedCat, true) &&
+                            it.optString("sub_category", "").equals(sc, true)
+                    }
+                    val tile = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(d(12), d(10), d(12), d(10))
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (idx % 2 == 0) rightMargin = d(6)
+                        }
+                    }
+                    UiKit.attachFrostedTouch(
+                        tile,
+                        p,
+                        UiKit.mixColors(p.card, p.indigo, 0.16f, if (p.dark) 185 else 225),
+                        p.border,
+                        14,
+                        1,
+                    )
+                    tile.addView(ImageView(context).apply {
+                        setImageResource(R.drawable.ic_nav_vault)
+                        setColorFilter(p.cyan)
+                        layoutParams = LinearLayout.LayoutParams(d(16), d(16)).apply { rightMargin = d(8) }
+                    })
+                    tile.addView(TextView(context).apply {
+                        text = sc
+                        textSize = 13f
+                        typeface = UiKit.fontSemiBold(context)
+                        setTextColor(p.text)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    tile.addView(TextView(context).apply {
+                        text = "$scCount"
+                        textSize = 10.5f
+                        typeface = UiKit.fontMono(context)
+                        setTextColor(p.cyan)
+                    })
+                    tile.setOnClickListener {
+                        selectedSubCat = sc
+                        renderCurrentTab()
+                    }
+                    sRow?.addView(tile)
+                }
+                if (activeSubs.size % 2 == 1) {
+                    sRow?.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+                }
+                vaultCol.addView(subGrid)
+            }
+        }
+
+        // Locked Folder Gate Card
+        val lockCard = UiKit.card(context, p, 16).apply {
+            visibility = if (isCatLocked) View.VISIBLE else View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -826,14 +910,14 @@ class CustomerVaultPresenter(
         val lockCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(d(16), d(18), d(16), d(18))
+            setPadding(d(16), d(20), d(16), d(20))
             addView(TextView(context).apply {
-                text = "Locked Category"
+                text = "Protected Folder"
                 textSize = 15f
                 typeface = UiKit.fontBold(context)
                 setTextColor(p.text)
             })
-            addView(UiKit.pillBtn(context, "Unlock Folder", p.amber, Color.WHITE, compact = true).apply {
+            addView(UiKit.pillBtn(context, "Unlock", p.amber, Color.WHITE, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -845,15 +929,33 @@ class CustomerVaultPresenter(
         vaultLockedCard = lockCard
         vaultCol.addView(lockCard)
 
+        // Category Tile Grid (Root level in Folders mode)
+        val folderScroll = ScrollView(context).apply {
+            visibility = if (!browseAllFiles && selectedCat == "ALL") View.VISIBLE else View.GONE
+            clipToPadding = false
+            setPadding(0, 0, 0, chromeBottomPx + d(18))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        vaultFolderScroll = folderScroll
+        val folderContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        vaultFolderGrid = folderContainer
+        folderScroll.addView(folderContainer)
+        vaultCol.addView(folderScroll)
+
         // Empty State Card
-        val emptyCard = UiKit.card(context, p, 14).apply {
+        val emptyCard = UiKit.card(context, p, 16).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
             addView(TextView(context).apply {
-                text = "No documents here yet.\nUse Upload, Camera, or Gallery above."
+                val msg = if (docs.isNotEmpty() && syncedDocs().isEmpty()) {
+                    "Syncing files locally for fast viewing..."
+                } else {
+                    "No files here yet.\nTap + above to upload."
+                }
+                text = msg
                 typeface = UiKit.fontRegular(context)
                 setTextColor(p.muted)
                 gravity = Gravity.CENTER
@@ -863,7 +965,7 @@ class CustomerVaultPresenter(
         vaultEmptyCard = emptyCard
         vaultCol.addView(emptyCard)
 
-        // Modular RecyclerView Gallery (Grid | Tile | List + Long-Press Multi-Select + 3-Dots)
+        // High-FPS Document Gallery RecyclerView (shown inside selected Category/Sub-Cat OR All Files mode)
         val adapter = VaultDocAdapter(
             context = context,
             cache = cache,
@@ -874,18 +976,197 @@ class CustomerVaultPresenter(
         )
         vaultAdapter = adapter
 
+        val showFilesList = browseAllFiles || selectedCat != "ALL"
         val rv = RecyclerView(context).apply {
             this.adapter = adapter
+            visibility = if (showFilesList && !isCatLocked) View.VISIBLE else View.GONE
             clipToPadding = false
-            setPadding(0, d(4), 0, chromeBottomPx + d(18))
+            setPadding(0, d(2), 0, chromeBottomPx + d(18))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         vaultRecycler = rv
         applyRecyclerLayoutManager()
         vaultCol.addView(rv)
 
-        refreshVaultList()
+        if (!browseAllFiles && selectedCat == "ALL") {
+            renderCategoryTiles()
+        } else {
+            refreshVaultList()
+        }
         return vaultCol
+    }
+
+    private fun renderCategoryTiles() {
+        val container = vaultFolderGrid ?: return
+        container.removeAllViews()
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val folders = allKnownFolders()
+        val locks = cache.getCustomFolders(userIdKey())
+        val readyDocs = syncedDocs()
+
+        var row: LinearLayout? = null
+        folders.forEachIndexed { idx, cat ->
+            if (idx % 2 == 0) {
+                row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(8) }
+                }
+                container.addView(row)
+            }
+            val isLocked = (locks[cat] == true) && !unlockedFolders.contains(cat)
+            val count = if (isLocked) 0 else readyDocs.count {
+                it.optString("category", "General").equals(cat, ignoreCase = true)
+            }
+            val subs = subCatsFor(cat)
+
+            val tile = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(d(14), d(14), d(14), d(14))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx % 2 == 0) rightMargin = d(8)
+                }
+            }
+            val glassFill = UiKit.mixColors(p.card, p.cyan, if (isLocked) 0.08f else 0.14f, if (p.dark) 185 else 225)
+            UiKit.attachFrostedTouch(tile, p, glassFill, p.border, 16, 1)
+
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topLine.addView(ImageView(context).apply {
+                setImageResource(if (isLocked) R.drawable.ic_shield_lock else R.drawable.ic_nav_vault)
+                setColorFilter(if (isLocked) p.amber else p.cyan)
+                layoutParams = LinearLayout.LayoutParams(d(22), d(22))
+            })
+            topLine.addView(View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            })
+            topLine.addView(TextView(context).apply {
+                text = if (isLocked) "LOCK" else "$count"
+                textSize = 11f
+                typeface = UiKit.fontMono(context)
+                setTextColor(if (isLocked) p.amber else p.cyan)
+                background = UiKit.roundedBg(UiKit.mixColors(p.cardAlt, p.cyan, 0.18f, 190), p.border, 99, 1, context)
+                setPadding(d(8), d(2), d(8), d(2))
+            })
+            tile.addView(topLine)
+
+            tile.addView(TextView(context).apply {
+                text = cat
+                textSize = 14.5f
+                typeface = UiKit.fontBold(context)
+                setTextColor(p.text)
+                setPadding(0, d(10), 0, d(2))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            tile.addView(TextView(context).apply {
+                text = when {
+                    isLocked -> "Protected"
+                    subs.isNotEmpty() -> "${subs.size} sub-categories"
+                    else -> "$count files"
+                }
+                textSize = 11f
+                typeface = UiKit.fontRegular(context)
+                setTextColor(p.muted)
+                maxLines = 1
+            })
+
+            tile.setOnClickListener {
+                if (isLocked) {
+                    promptUnlockFolder(cat)
+                } else {
+                    selectedCat = cat
+                    selectedSubCat = "ALL"
+                    renderCurrentTab()
+                }
+            }
+            tile.setOnLongClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                openDeleteCategoryDialog()
+                true
+            }
+            row?.addView(tile)
+        }
+        if (folders.size % 2 == 1) {
+            row?.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        }
+    }
+
+    private fun openAddActionsSheet() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dlg: android.app.Dialog
+
+        val items = listOf(
+            Triple("Upload File", R.drawable.ic_upload, p.cyan) to {
+                requestFilePick { name, bytes -> openUploadConfirmDialog(name, bytes) }
+            },
+            Triple("Scan with Camera", R.drawable.ic_camera, p.indigo) to {
+                requestCameraCapture { name, bytes -> openUploadConfirmDialog(name, bytes) }
+            },
+            Triple("Choose from Gallery", R.drawable.ic_nav_studio, p.emerald) to {
+                requestGalleryPick { name, bytes -> openUploadConfirmDialog(name, bytes) }
+            },
+            Triple("Add Category", R.drawable.ic_add, p.amber) to { openNewFolderDialog() },
+            Triple("Delete Categories", R.drawable.ic_delete, p.rose) to { openDeleteCategoryDialog() },
+            Triple("Add Sub-Category", R.drawable.ic_add, p.cyan) to {
+                openAddSubCategoryDialog(selectedCat.takeIf { it != "ALL" })
+            },
+            Triple("Delete Sub-Categories", R.drawable.ic_delete, p.rose) to {
+                openDeleteSubCategoryDialog(selectedCat.takeIf { it != "ALL" })
+            },
+        )
+
+        items.forEach { (meta, action) ->
+            val (label, iconRes, tint) = meta
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(d(14), d(12), d(14), d(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(8) }
+            }
+            UiKit.attachFrostedTouch(
+                row,
+                p,
+                UiKit.mixColors(p.cardAlt, tint, 0.20f, if (p.dark) 175 else 220),
+                UiKit.mixColors(p.border, tint, 0.50f, 155),
+                14,
+                1,
+            )
+            row.addView(ImageView(context).apply {
+                setImageResource(iconRes)
+                setColorFilter(tint)
+                layoutParams = LinearLayout.LayoutParams(d(20), d(20)).apply { rightMargin = d(12) }
+            })
+            row.addView(TextView(context).apply {
+                text = label
+                textSize = 14f
+                typeface = UiKit.fontSemiBold(context)
+                setTextColor(p.text)
+            })
+            row.setOnClickListener {
+                dlg.dismiss()
+                action()
+            }
+            col.addView(row)
+        }
+
+        dlg = UiKit.frostedDialog(
+            context,
+            p,
+            "Quick Actions",
+            col,
+            listOf(UiKit.FrostedAction("Close", p.cardAlt) {}),
+        )
     }
 
     private fun updateViewSwitcherHighlights() {
@@ -911,28 +1192,49 @@ class CustomerVaultPresenter(
         }
     }
 
+    private fun syncVaultModeUi() {
+        val p = palette
+        modeFoldersBtn?.let {
+            UiKit.stylePillBtn(it, if (!browseAllFiles) p.indigo else p.cardAlt, if (!browseAllFiles) Color.WHITE else p.muted, compact = true)
+        }
+        modeAllBtn?.let {
+            UiKit.stylePillBtn(it, if (browseAllFiles) p.cyan else p.cardAlt, if (browseAllFiles) Color.WHITE else p.muted, compact = true)
+        }
+        val showFolders = !browseAllFiles && selectedCat == "ALL"
+        vaultFolderScroll?.visibility = if (showFolders) View.VISIBLE else View.GONE
+    }
+
     private fun refreshVaultList() {
+        syncVaultModeUi()
+        if (!browseAllFiles && selectedCat == "ALL") {
+            vaultEmptyCard?.visibility = View.GONE
+            vaultRecycler?.visibility = View.GONE
+            vaultLockedCard?.visibility = View.GONE
+            renderCategoryTiles()
+            return
+        }
         val adapter = vaultAdapter ?: return
         val locks = cache.getCustomFolders(userIdKey())
-        val isCatLocked = selectedCat != "ALL" && (locks[selectedCat] == true) && !unlockedFolders.contains(selectedCat)
+        val isCatLocked = !browseAllFiles && selectedCat != "ALL" && (locks[selectedCat] == true) && !unlockedFolders.contains(selectedCat)
         if (isCatLocked) {
             vaultLockedCard?.visibility = View.VISIBLE
             vaultEmptyCard?.visibility = View.GONE
             vaultRecycler?.visibility = View.GONE
-            vaultCountBadge?.text = "Locked"
             adapter.submitList(emptyList(), viewMode)
             return
         }
         vaultLockedCard?.visibility = View.GONE
 
+        // SYNC-FIRST: Show only locally cached documents so opening/thumbnails are 100% lag-free
+        val readyDocs = syncedDocs()
         val q = searchQuery.trim().lowercase()
-        var filtered = docs.filter { doc ->
+        var filtered = readyDocs.filter { doc ->
             val cat = doc.optString("category", "General").ifBlank { "General" }
             val folderLocked = (locks[cat] == true) && !unlockedFolders.contains(cat)
             if (folderLocked) return@filter false
             val sub = doc.optString("sub_category", "")
-            val catMatch = selectedCat == "ALL" || cat.equals(selectedCat, ignoreCase = true)
-            val subMatch = selectedSubCat == "ALL" || sub.equals(selectedSubCat, ignoreCase = true)
+            val catMatch = browseAllFiles || selectedCat == "ALL" || cat.equals(selectedCat, ignoreCase = true)
+            val subMatch = browseAllFiles || selectedSubCat == "ALL" || sub.equals(selectedSubCat, ignoreCase = true)
             val qMatch = q.isEmpty() ||
                 doc.optString("title").lowercase().contains(q) ||
                 doc.optString("doc_uid").lowercase().contains(q) ||
@@ -942,28 +1244,31 @@ class CustomerVaultPresenter(
         }
         filtered = when (sortMode) {
             1 -> filtered.sortedBy { it.optString("title").lowercase() }
-            2 -> filtered.sortedBy { it.optString("category").lowercase() }
-            3 -> filtered.sortedByDescending { it.optInt("size_bytes", 0) }
+            2 -> filtered.sortedByDescending { it.optInt("size_bytes", 0) }
             else -> filtered
         }
 
-        vaultCountBadge?.text = "${filtered.size}"
         vaultEmptyCard?.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         vaultRecycler?.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
         adapter.submitList(filtered, viewMode)
     }
 
     private fun openDocOverflowMenu(anchor: View, doc: JSONObject) {
-        val menu = PopupMenu(context, anchor)
-        menu.menu.add(0, 1, 0, "View Document")
-        menu.menu.add(0, 2, 1, "Edit in Studio")
-        menu.menu.add(0, 3, 2, "Edit Details")
-        menu.menu.add(0, 4, 3, "Download Copy")
-        menu.menu.add(0, 5, 4, "Share")
-        menu.menu.add(0, 6, 5, "Select Multiple")
-        menu.menu.add(0, 7, 6, "Delete Document")
-        menu.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
+        val p = palette
+        UiKit.showFrostedMenu(
+            anchor,
+            p,
+            listOf(
+                UiKit.FrostedMenuItem(1, "View Document", R.drawable.ic_view_tile, p.cyan),
+                UiKit.FrostedMenuItem(2, "Open in Studio", R.drawable.ic_nav_studio, p.indigo),
+                UiKit.FrostedMenuItem(3, "Edit Details", R.drawable.ic_edit, p.amber),
+                UiKit.FrostedMenuItem(4, "Download Copy", R.drawable.ic_download, p.emerald),
+                UiKit.FrostedMenuItem(5, "Share", R.drawable.ic_share, p.cyan),
+                UiKit.FrostedMenuItem(6, "Select", R.drawable.ic_check, p.text),
+                UiKit.FrostedMenuItem(7, "Delete", R.drawable.ic_delete, p.rose),
+            ),
+        ) { id ->
+            when (id) {
                 1 -> openDocViewer(doc)
                 2 -> jumpToStudio(doc)
                 3 -> openEditDocDialog(doc)
@@ -972,9 +1277,7 @@ class CustomerVaultPresenter(
                 6 -> vaultAdapter?.toggleSelect(doc.optString("doc_uid"))
                 7 -> confirmDeleteDoc(doc)
             }
-            true
         }
-        menu.show()
     }
 
     private fun openAddSubCategoryDialog(presetCat: String? = null) {
@@ -985,11 +1288,7 @@ class CustomerVaultPresenter(
             toast("Create a category first")
             return
         }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val catSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, folders)
             val idx = folders.indexOfFirst { it.equals(presetCat, ignoreCase = true) }
@@ -1003,67 +1302,186 @@ class CustomerVaultPresenter(
         box.addView(catSpin)
         box.addView(subTil)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Add Sub-Category")
-            .setView(box)
-            .setPositiveButton("Add") { _, _ ->
-                val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
-                val names = subEd.text?.toString()?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-                if (names.isEmpty()) return@setPositiveButton
-                scope.launch {
-                    try {
-                        val updatedSubs = withContext(Dispatchers.IO) { api.customerAddSubCategories(cat, names) }
-                        if (updatedSubs.isNotEmpty()) {
-                            subCategories = updatedSubs
-                            val obj = JSONObject()
-                            updatedSubs.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
-                            cache.saveJsonObject("sub_categories_all", obj)
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Add Sub-Category",
+            box,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Add", p.cyan) {
+                    val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                    val names = subEd.text?.toString()?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                    if (names.isEmpty()) return@FrostedAction
+                    scope.launch {
+                        try {
+                            val updatedSubs = withContext(Dispatchers.IO) { api.customerAddSubCategories(cat, names) }
+                            if (updatedSubs.isNotEmpty()) {
+                                subCategories = updatedSubs
+                                val obj = JSONObject()
+                                updatedSubs.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
+                                cache.saveJsonObject("sub_categories_all", obj)
+                            }
+                            selectedCat = cat
+                            renderCurrentTab()
+                            toast("Sub-category added")
+                        } catch (ex: Exception) {
+                            toast("Failed: ${ex.message}")
                         }
-                        selectedCat = cat
-                        renderCurrentTab()
-                        toast("Sub-category added to '$cat'")
-                    } catch (ex: Exception) {
-                        toast("Sub-category error: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openDeleteSubCategoryDialog(presetCat: String? = null) {
         val cat = presetCat?.takeIf { it != "ALL" } ?: allKnownFolders().firstOrNull { subCatsFor(it).isNotEmpty() }
         if (cat == null) {
-            toast("No sub-categories found")
+            toast("No sub-categories available")
             return
         }
         val subs = subCatsFor(cat)
-        if (subs.isEmpty()) {
-            toast("No sub-categories inside '$cat'")
-            return
+        UiKit.showMultiSelectTilesDialog(
+            ctx = context,
+            p = palette,
+            title = "Delete Sub-Categories ($cat)",
+            items = subs,
+            emptyText = "No sub-categories inside $cat.",
+            confirmLabel = "Delete",
+            confirmColor = palette.rose,
+        ) { chosenList ->
+            scope.launch {
+                try {
+                    var updated = subCategories
+                    withContext(Dispatchers.IO) {
+                        for (target in chosenList) {
+                            updated = api.customerDeleteSubCategory(cat, target)
+                        }
+                    }
+                    subCategories = updated
+                    val obj = JSONObject()
+                    updated.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
+                    cache.saveJsonObject("sub_categories_all", obj)
+                    if (chosenList.any { it.equals(selectedSubCat, ignoreCase = true) }) selectedSubCat = "ALL"
+                    toast("Deleted ${chosenList.size} sub-categories")
+                    refreshAll(showToast = false, force = true)
+                } catch (ex: Exception) {
+                    toast("Delete failed: ${ex.message}")
+                }
+            }
         }
-        val arr = subs.toTypedArray()
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Delete Sub-Category ($cat)")
-            .setItems(arr) { _, idx ->
-                val target = arr[idx]
+    }
+
+    private fun openNewFolderDialog() {
+        val p = palette
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (nameTil, nameEd) = UiKit.inputBox(context, p, "Category Name")
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Folder Lock Password (optional)", password = true)
+        box.addView(nameTil)
+        box.addView(pwTil)
+
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Add Category",
+            box,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Create", p.cyan) {
+                    val fn = nameEd.text?.toString()?.trim().orEmpty()
+                    if (fn.isEmpty()) return@FrostedAction
+                    val pw = pwEd.text?.toString()
+                    scope.launch {
+                        try {
+                            val (cats, subs) = withContext(Dispatchers.IO) { api.addCustomerCategory(fn) }
+                            if (cats.isNotEmpty()) categories = cats
+                            if (subs.isNotEmpty()) subCategories = subs
+                            cache.saveJsonArray("categories_all", JSONArray(categories))
+                            if (!pw.isNullOrBlank()) cache.addCustomFolder(userIdKey(), fn, pw)
+                            unlockedFolders.add(fn)
+                            selectedCat = fn
+                            renderCurrentTab()
+                            toast("Category created")
+                        } catch (ex: Exception) {
+                            toast("Failed: ${ex.message}")
+                        }
+                    }
+                },
+            ),
+        )
+    }
+
+    private fun openDeleteCategoryDialog() {
+        val deletable = categories.filter { !it.equals("General", ignoreCase = true) }
+        UiKit.showMultiSelectTilesDialog(
+            ctx = context,
+            p = palette,
+            title = "Delete Categories",
+            items = deletable,
+            emptyText = "Only custom categories can be deleted.",
+            confirmLabel = "Delete",
+            confirmColor = palette.rose,
+        ) { chosenList ->
+            UiKit.showFrostedConfirm(
+                ctx = context,
+                p = palette,
+                title = "Confirm Delete",
+                message = "Delete ${chosenList.size} selected categories? Any files inside them will move safely to General.",
+                confirmLabel = "Delete All",
+                confirmColor = palette.rose,
+            ) {
                 scope.launch {
                     try {
-                        val updatedSubs = withContext(Dispatchers.IO) { api.customerDeleteSubCategory(cat, target) }
-                        subCategories = updatedSubs
-                        val obj = JSONObject()
-                        updatedSubs.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
-                        cache.saveJsonObject("sub_categories_all", obj)
-                        if (selectedSubCat.equals(target, ignoreCase = true)) selectedSubCat = "ALL"
-                        toast("Removed sub-category '$target'")
+                        var latestCats = categories
+                        var latestSubs = subCategories
+                        withContext(Dispatchers.IO) {
+                            for (target in chosenList) {
+                                val (c, s) = api.deleteCustomerCategory(target)
+                                latestCats = c
+                                latestSubs = s
+                            }
+                        }
+                        if (latestCats.isNotEmpty()) categories = latestCats
+                        subCategories = latestSubs
+                        if (chosenList.any { it.equals(selectedCat, ignoreCase = true) }) {
+                            selectedCat = "ALL"
+                            selectedSubCat = "ALL"
+                        }
+                        cache.saveJsonArray("categories_all", JSONArray(categories))
+                        toast("Deleted ${chosenList.size} categories")
                         refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Delete failed: ${ex.message}")
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
+    }
+
+    private fun promptUnlockFolder(folder: String) {
+        val p = palette
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Password for $folder", password = true)
+        box.addView(pwTil)
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Unlock Folder",
+            box,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Unlock", p.amber) {
+                    if (cache.verifyFolderPassword(userIdKey(), folder, pwEd.text?.toString().orEmpty())) {
+                        unlockedFolders.add(folder)
+                        selectedCat = folder
+                        selectedSubCat = "ALL"
+                        renderCurrentTab()
+                    } else {
+                        toast("Incorrect password")
+                    }
+                },
+            ),
+        )
     }
 
     private fun openBatchMoveDialog() {
@@ -1072,11 +1490,7 @@ class CustomerVaultPresenter(
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
         val folders = allKnownFolders()
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val catSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, folders)
             layoutParams = LinearLayout.LayoutParams(
@@ -1085,11 +1499,10 @@ class CustomerVaultPresenter(
             ).apply { bottomMargin = d(10) }
         }
         val subSpin = Spinner(context)
-        var subOpts = listOf("— None —")
+        var subOpts = listOf("None")
         fun syncSubs() {
             val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
-            val subs = subCatsFor(cat)
-            subOpts = listOf("— None —") + subs
+            subOpts = listOf("None") + subCatsFor(cat)
             subSpin.adapter = UiKit.spinnerAdapter(context, p, subOpts)
         }
         catSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1100,36 +1513,40 @@ class CustomerVaultPresenter(
         box.addView(catSpin)
         box.addView(subSpin)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Move ${selected.size} Documents")
-            .setView(box)
-            .setPositiveButton("Move") { _, _ ->
-                val destCat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
-                val destSub = subOpts.getOrElse(subSpin.selectedItemPosition) { "" }.let { if (it.startsWith("—")) "" else it }
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            for (doc in selected) {
-                                api.updateDocumentMeta(
-                                    docUid = doc.getString("doc_uid"),
-                                    title = doc.optString("title"),
-                                    category = destCat,
-                                    subCategory = destSub,
-                                    issueDate = doc.optString("issue_date"),
-                                    expiryDate = doc.optString("expiry_date"),
-                                )
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Move ${selected.size} Files",
+            box,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Move", p.indigo) {
+                    val destCat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                    val destSub = if (subSpin.selectedItemPosition > 0) subOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                for (doc in selected) {
+                                    api.updateDocumentMeta(
+                                        docUid = doc.getString("doc_uid"),
+                                        title = doc.optString("title"),
+                                        category = destCat,
+                                        subCategory = destSub,
+                                        issueDate = doc.optString("issue_date"),
+                                        expiryDate = doc.optString("expiry_date"),
+                                    )
+                                }
                             }
+                            vaultAdapter?.clearSelection()
+                            toast("Moved ${selected.size} files")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Move error: ${ex.message}")
                         }
-                        vaultAdapter?.clearSelection()
-                        toast("Moved ${selected.size} docs to $destCat")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Move error: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun batchDownloadSelected() {
@@ -1142,12 +1559,12 @@ class CustomerVaultPresenter(
                     for (doc in selected) {
                         val uid = doc.getString("doc_uid")
                         val bytes = cache.getDocOrFetch(uid, api)
-                        saveBytesToDownloads(doc.optString("original_filename", "$uid.bin"), bytes)
+                        saveBytesToDownloads(doc.optString("original_name", "$uid.bin"), bytes)
                         count++
                     }
                 }
                 vaultAdapter?.clearSelection()
-                toast("Saved $count documents")
+                toast("Saved $count files to Downloads")
             } catch (ex: Exception) {
                 toast("Download error: ${ex.message}")
             }
@@ -1157,148 +1574,42 @@ class CustomerVaultPresenter(
     private fun confirmBatchDeleteSelected() {
         val selected = vaultAdapter?.selectedDocs().orEmpty()
         if (selected.isEmpty()) return
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Delete ${selected.size} Documents?")
-            .setMessage("This permanently removes all ${selected.size} selected documents from your vault.")
-            .setPositiveButton("Delete All") { _, _ ->
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            for (doc in selected) api.deleteDocument(doc.getString("doc_uid"))
-                        }
-                        vaultAdapter?.clearSelection()
-                        toast("Deleted ${selected.size} documents")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Delete failed: ${ex.message}")
+        UiKit.showFrostedConfirm(
+            ctx = context,
+            p = palette,
+            title = "Delete Files",
+            message = "Permanently delete ${selected.size} selected files?",
+            confirmLabel = "Delete All",
+            confirmColor = palette.rose,
+        ) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        for (doc in selected) api.deleteDocument(doc.getString("doc_uid"))
                     }
+                    vaultAdapter?.clearSelection()
+                    toast("Deleted ${selected.size} files")
+                    refreshAll(showToast = false, force = true)
+                } catch (ex: Exception) {
+                    toast("Delete failed: ${ex.message}")
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openNewFolderDialog() {
-        val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
         }
-        val (nameTil, nameEd) = UiKit.inputBox(context, p, "Category Name (e.g. Property, Tax)")
-        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Optional Local Folder Lock Password", password = true)
-        box.addView(nameTil)
-        box.addView(pwTil)
-
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Add Category")
-            .setView(box)
-            .setPositiveButton("Create") { _, _ ->
-                val fn = nameEd.text?.toString()?.trim().orEmpty()
-                if (fn.isEmpty()) return@setPositiveButton
-                val pw = pwEd.text?.toString()
-                scope.launch {
-                    try {
-                        val (cats, subs) = withContext(Dispatchers.IO) { api.addCustomerCategory(fn) }
-                        if (cats.isNotEmpty()) categories = cats
-                        if (subs.isNotEmpty()) subCategories = subs
-                        cache.saveJsonArray("categories_all", JSONArray(categories))
-                        if (!pw.isNullOrBlank()) cache.addCustomFolder(userIdKey(), fn, pw)
-                        unlockedFolders.add(fn)
-                        selectedCat = fn
-                        renderCurrentTab()
-                        toast("Category '$fn' added")
-                    } catch (ex: Exception) {
-                        toast("Category error: ${ex.message}")
-                    }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openDeleteCategoryDialog() {
-        val deletable = categories.filter { !it.equals("General", ignoreCase = true) }
-        if (deletable.isEmpty()) {
-            toast("Only custom categories can be deleted ('General' is protected).")
-            return
-        }
-        val arr = deletable.toTypedArray()
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Delete Category (Docs move to General)")
-            .setItems(arr) { _, idx ->
-                val target = arr[idx]
-                MaterialAlertDialogBuilder(context)
-                    .setTitle("Delete '$target'?")
-                    .setMessage("Any documents inside '$target' will move safely to 'General'.")
-                    .setPositiveButton("Delete") { _, _ ->
-                        scope.launch {
-                            try {
-                                val (cats, subs) = withContext(Dispatchers.IO) { api.deleteCustomerCategory(target) }
-                                if (cats.isNotEmpty()) categories = cats
-                                subCategories = subs
-                                if (selectedCat.equals(target, ignoreCase = true)) {
-                                    selectedCat = "ALL"
-                                    selectedSubCat = "ALL"
-                                }
-                                cache.saveJsonArray("categories_all", JSONArray(categories))
-                                toast("Deleted category '$target'")
-                                refreshAll(showToast = false, force = true)
-                            } catch (ex: Exception) {
-                                toast("Delete failed: ${ex.message}")
-                            }
-                        }
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun promptUnlockFolder(folder: String) {
-        val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Folder Password for $folder", password = true)
-        box.addView(pwTil)
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Unlock Category")
-            .setView(box)
-            .setPositiveButton("Unlock") { _, _ ->
-                if (cache.verifyFolderPassword(userIdKey(), folder, pwEd.text?.toString().orEmpty())) {
-                    unlockedFolders.add(folder)
-                    selectedCat = folder
-                    selectedSubCat = "ALL"
-                    renderCurrentTab()
-                } else {
-                    toast("Incorrect folder password")
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun openUploadConfirmDialog(filename: String, bytes: ByteArray) {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val defaultTitle = filename.substringBeforeLast(".").ifBlank { "Document" }
-        val (tTil, tEd) = UiKit.inputBox(context, p, "Document Title", defaultTitle)
+        val (tTil, tEd) = UiKit.inputBox(context, p, "Document Name", defaultTitle)
         col.addView(tTil)
 
         val folders = allKnownFolders()
         val catSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, folders)
+            val preIdx = folders.indexOfFirst { it.equals(selectedCat, ignoreCase = true) }
+            if (preIdx >= 0) setSelection(preIdx)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1312,11 +1623,11 @@ class CustomerVaultPresenter(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(10) }
         }
-        var activeSubOpts = listOf("— Sub-Category (optional) —")
+        var activeSubOpts = listOf("Optional Sub-Category")
         fun syncUploadSubSpin() {
             val chosen = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
             val subs = subCatsFor(chosen)
-            activeSubOpts = listOf(if (subs.isEmpty()) "— No Sub-Categories —" else "— Sub-Category (optional) —") + subs
+            activeSubOpts = listOf(if (subs.isEmpty()) "No Sub-Categories" else "Optional Sub-Category") + subs
             subSpin.adapter = UiKit.spinnerAdapter(context, p, activeSubOpts)
         }
         catSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1326,63 +1637,65 @@ class CustomerVaultPresenter(
         syncUploadSubSpin()
         col.addView(subSpin)
 
-        val (iTil, iEd) = UiKit.inputBox(context, p, "Issue Date (YYYY-MM-DD)")
-        val (eTil, eEd) = UiKit.inputBox(context, p, "Expiry Date (YYYY-MM-DD)")
+        val (iTil, iEd) = UiKit.inputBox(context, p, "Issue Date (optional)")
+        val (eTil, eEd) = UiKit.inputBox(context, p, "Expiry Date (optional)")
         iEd.setOnClickListener { showDatePicker(iEd) }
         eEd.setOnClickListener { showDatePicker(eEd) }
         col.addView(iTil)
         col.addView(eTil)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Encrypt & Upload (${(bytes.size / 1024).coerceAtLeast(1)} KB)")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Upload") { _, _ ->
-                val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
-                val subCat = if (subSpin.selectedItemPosition > 0) activeSubOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
-                val docTitle = tEd.text?.toString()?.trim().orEmpty().ifBlank { defaultTitle }
-                toast("Encrypting & uploading...")
-                scope.launch {
-                    try {
-                        val doc = withContext(Dispatchers.IO) {
-                            val dObj = api.uploadDocument(
-                                filename = filename,
-                                title = docTitle,
-                                category = cat,
-                                bytes = bytes,
-                                subCategory = subCat,
-                                issueDate = iEd.text?.toString()?.trim().orEmpty(),
-                                expiryDate = eEd.text?.toString()?.trim().orEmpty(),
-                            )
-                            cache.putDoc(dObj.getString("doc_uid"), bytes)
-                            dObj
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Upload File",
+            col,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Upload", p.cyan) {
+                    val docTitle = tEd.text?.toString()?.trim().orEmpty().ifBlank { defaultTitle }
+                    val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                    val subCat = if (subSpin.selectedItemPosition > 0) activeSubOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
+                    toast("Uploading...")
+                    scope.launch {
+                        try {
+                            val doc = withContext(Dispatchers.IO) {
+                                val dObj = api.uploadDocument(
+                                    filename = filename,
+                                    title = docTitle,
+                                    category = cat,
+                                    bytes = bytes,
+                                    subCategory = subCat,
+                                    issueDate = iEd.text?.toString()?.trim().orEmpty(),
+                                    expiryDate = eEd.text?.toString()?.trim().orEmpty(),
+                                )
+                                cache.putDoc(dObj.getString("doc_uid"), bytes)
+                                dObj
+                            }
+                            selectedCat = cat
+                            toast("Uploaded ${doc.optString("title")}")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Upload failed: ${ex.message}")
                         }
-                        selectedCat = cat
-                        toast("Uploaded: ${doc.optString("title")}")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Upload failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openEditDocDialog(doc: JSONObject) {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (tTil, tEd) = UiKit.inputBox(context, p, "Document Title", doc.optString("title"))
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (tTil, tEd) = UiKit.inputBox(context, p, "Document Name", doc.optString("title"))
         col.addView(tTil)
+
         val folders = allKnownFolders()
+        val curCat = doc.optString("category", "General")
+        val catIdx = folders.indexOfFirst { it.equals(curCat, ignoreCase = true) }.coerceAtLeast(0)
         val catSpin = Spinner(context).apply {
             adapter = UiKit.spinnerAdapter(context, p, folders)
-            val idx = folders.indexOfFirst { it.equals(doc.optString("category"), ignoreCase = true) }
-            if (idx >= 0) setSelection(idx)
+            setSelection(catIdx)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1397,14 +1710,14 @@ class CustomerVaultPresenter(
             ).apply { bottomMargin = d(10) }
         }
         val curSub = doc.optString("sub_category")
-        var subOpts = listOf("— Optional —")
+        var subOpts = listOf("None")
         fun syncEditSubs(initial: Boolean = false) {
             val chosen = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
             val list = subCatsFor(chosen).toMutableList()
             if (initial && curSub.isNotBlank() && list.none { it.equals(curSub, ignoreCase = true) }) {
                 list.add(curSub)
             }
-            subOpts = listOf("— Optional —") + list
+            subOpts = listOf("None") + list
             subSpin.adapter = UiKit.spinnerAdapter(context, p, subOpts)
             if (initial && curSub.isNotBlank()) {
                 val si = subOpts.indexOfFirst { it.equals(curSub, ignoreCase = true) }
@@ -1425,33 +1738,37 @@ class CustomerVaultPresenter(
         col.addView(iTil)
         col.addView(eTil)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Edit Metadata")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save") { _, _ ->
-                val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
-                val subCat = if (subSpin.selectedItemPosition > 0) subOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            api.updateDocumentMeta(
-                                doc.getString("doc_uid"),
-                                title = tEd.text?.toString()?.trim().orEmpty(),
-                                category = cat,
-                                subCategory = subCat,
-                                issueDate = iEd.text?.toString()?.trim().orEmpty(),
-                                expiryDate = eEd.text?.toString()?.trim().orEmpty(),
-                            )
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Edit File Details",
+            col,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save", p.cyan) {
+                    val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                    val subCat = if (subSpin.selectedItemPosition > 0) subOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                api.updateDocumentMeta(
+                                    doc.getString("doc_uid"),
+                                    title = tEd.text?.toString()?.trim().orEmpty(),
+                                    category = cat,
+                                    subCategory = subCat,
+                                    issueDate = iEd.text?.toString()?.trim().orEmpty(),
+                                    expiryDate = eEd.text?.toString()?.trim().orEmpty(),
+                                )
+                            }
+                            toast("Saved")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Update failed: ${ex.message}")
                         }
-                        toast("Document updated")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Update failed: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     private fun openDocViewer(doc: JSONObject) {
@@ -1463,30 +1780,29 @@ class CustomerVaultPresenter(
         val isTxt = ext == ".txt"
         var page = 1
 
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.bg)
-            setPadding(d(10), d(10), d(10), d(10))
-        }
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val statusLbl = TextView(context).apply {
-            text = "Loading preview..."
+            text = "Loading..."
             setTextColor(p.cyan)
+            textSize = 12f
+            typeface = UiKit.fontSemiBold(context)
             gravity = Gravity.CENTER
-            setPadding(0, d(6), 0, d(6))
+            setPadding(0, d(4), 0, d(6))
         }
         box.addView(statusLbl)
 
         val zoomView = UiKit.PinchZoomImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(420))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(400))
         }
         val txtView = TextView(context).apply {
             setTextColor(p.text)
             textSize = 13f
+            typeface = UiKit.fontRegular(context)
             visibility = View.GONE
-            setPadding(d(12), d(12), d(12), d(12))
+            setPadding(d(8), d(8), d(8), d(8))
         }
         box.addView(zoomView)
-        box.addView(ScrollView(context).apply { addView(txtView) })
+        box.addView(txtView)
 
         val pageBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1494,20 +1810,20 @@ class CustomerVaultPresenter(
             visibility = if (isPdf) View.VISIBLE else View.GONE
             setPadding(0, d(8), 0, 0)
         }
-        val prevBtn = UiKit.pillBtn(context, "◀ Prev", p.cardAlt, p.text, compact = true)
+        val prevBtn = UiKit.pillBtn(context, "Prev", p.cardAlt, p.text, compact = true)
         val pageLbl = TextView(context).apply {
             text = "  Page 1  "
             setTextColor(p.text)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontSemiBold(context)
         }
-        val nextBtn = UiKit.pillBtn(context, "Next ▶", p.cardAlt, p.text, compact = true)
+        val nextBtn = UiKit.pillBtn(context, "Next", p.cardAlt, p.text, compact = true)
         pageBar.addView(prevBtn)
         pageBar.addView(pageLbl)
         pageBar.addView(nextBtn)
         box.addView(pageBar)
 
         fun loadPage(pg: Int) {
-            statusLbl.text = if (isPdf) "Rendering PDF Page $pg..." else "Loading from Vault..."
+            statusLbl.text = if (isPdf) "Page $pg" else "Loading..."
             scope.launch {
                 try {
                     if (isTxt) {
@@ -1515,7 +1831,7 @@ class CustomerVaultPresenter(
                         zoomView.visibility = View.GONE
                         txtView.visibility = View.VISIBLE
                         txtView.text = raw.toString(Charsets.UTF_8)
-                        statusLbl.text = "${doc.optString("title")} (TXT)"
+                        statusLbl.text = doc.optString("title")
                     } else {
                         val imgBytes = withContext(Dispatchers.IO) {
                             if (isPdf) cache.getPreviewOrFetch(uid, pg, api)
@@ -1532,13 +1848,13 @@ class CustomerVaultPresenter(
                         } ?: run {
                             val prevBytes = withContext(Dispatchers.IO) { cache.getPreviewOrFetch(uid, pg, api) }
                             withContext(Dispatchers.Default) { decodeSampledBitmap(prevBytes, 1400) }
-                        } ?: throw IllegalStateException("Could not decode image preview")
+                        } ?: throw IllegalStateException("Could not decode preview")
                         zoomView.setBitmap(bmp)
-                        statusLbl.text = "Pinch to Zoom • Double-tap to Reset"
+                        statusLbl.text = "Pinch to zoom · Double-tap to fit"
                         pageLbl.text = "  Page $pg  "
                     }
                 } catch (ex: Exception) {
-                    statusLbl.text = "Preview error: ${ex.message}"
+                    statusLbl.text = "Error: ${ex.message}"
                 }
             }
         }
@@ -1551,13 +1867,17 @@ class CustomerVaultPresenter(
         }
         loadPage(1)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle(doc.optString("title", uid))
-            .setView(box)
-            .setNeutralButton("Open External / Share") { _, _ -> shareDocExternal(doc) }
-            .setPositiveButton("Open in Studio") { _, _ -> jumpToStudio(doc) }
-            .setNegativeButton("Close", null)
-            .show()
+        UiKit.frostedDialog(
+            context,
+            p,
+            doc.optString("title", uid),
+            box,
+            listOf(
+                UiKit.FrostedAction("Share", p.cardAlt) { shareDocExternal(doc) },
+                UiKit.FrostedAction("Studio", p.indigo) { jumpToStudio(doc) },
+                UiKit.FrostedAction("Close", p.cyan) {},
+            ),
+        )
     }
 
     private fun shareDocExternal(doc: JSONObject) {
@@ -1617,26 +1937,28 @@ class CustomerVaultPresenter(
     }
 
     private fun confirmDeleteDoc(doc: JSONObject) {
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Delete Document?")
-            .setMessage("Permanently remove '${doc.optString("title")}' from Vault?")
-            .setPositiveButton("Delete") { _, _ ->
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { api.deleteDocument(doc.getString("doc_uid")) }
-                        toast("Document deleted")
-                        refreshAll(showToast = false, force = true)
-                    } catch (ex: Exception) {
-                        toast("Delete failed: ${ex.message}")
-                    }
+        UiKit.showFrostedConfirm(
+            ctx = context,
+            p = palette,
+            title = "Delete File",
+            message = "Permanently delete '${doc.optString("title")}'?",
+            confirmLabel = "Delete",
+            confirmColor = palette.rose,
+        ) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { api.deleteDocument(doc.getString("doc_uid")) }
+                    toast("Deleted")
+                    refreshAll(showToast = false, force = true)
+                } catch (ex: Exception) {
+                    toast("Delete failed: ${ex.message}")
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 2: 3D ID CARD, PROFILE PHOTO & SECURITY
+    // TAB 2: 3D FROSTED ID CARD (Swipe-to-Flip + Portrait Mode) & CLEAN PROFILE
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildCardTab(): View {
@@ -1645,114 +1967,122 @@ class CustomerVaultPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
 
-        val cardView = UiKit.Cr80IdCardView(context).apply {
+        val cardView = UiKit.Cr80IdCardView(context, compactMode = true).apply {
+            palette = p
             customer = this@CustomerVaultPresenter.customer
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(10) }
+            ).apply { bottomMargin = d(14) }
         }
+        cardView.onChangePhotoClick = { openIdPhotoChooser(cardView) }
+        cardView.onCardTap = { openPortraitIdShowcase(cardView) }
         col.addView(cardView)
 
-        // Card Actions
-        val cActs = LinearLayout(context).apply {
+        // Member Profile Frosted Section (Shows ONLY filled details, zero lock/admin hints)
+        val profCard = UiKit.card(context, p, 18).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(12) }
+        }
+        val pCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(16), d(16), d(16))
+        }
+        pCol.addView(TextView(context).apply {
+            text = "Profile"
+            textSize = 16f
+            typeface = UiKit.fontBold(context)
+            setTextColor(p.text)
+            setPadding(0, 0, 0, d(10))
+        })
+
+        val fields = mutableListOf<Pair<String, String>>()
+        listOf(
+            "User ID" to customer.optString("user_id").trim(),
+            "Full Name" to customer.optString("full_name").trim(),
+            "Mobile" to customer.optString("phone").trim(),
+            "Date of Birth" to customer.optString("dob").trim(),
+            "Email" to customer.optString("email").trim(),
+            "Address" to customer.optString("address").trim(),
+            "Blood Group" to customer.optString("blood_group").trim(),
+        ).forEach { (lbl, valStr) ->
+            if (valStr.isNotBlank() && valStr != "null") {
+                fields.add(lbl to valStr)
+            }
+        }
+        val cfArr = customer.optJSONArray("custom_fields") ?: JSONArray()
+        for (i in 0 until cfArr.length()) {
+            val cf = cfArr.optJSONObject(i) ?: continue
+            val k = cf.optString("key").trim()
+            val v = cf.optString("value").trim()
+            if (k.isNotBlank() && v.isNotBlank()) fields.add(k to v)
+        }
+
+        fields.forEach { (lbl, valStr) ->
+            val tile = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.frostedSurfaceDrawable(context, p, p.cyan, 12, 0.08f)
+                setPadding(d(12), d(9), d(12), d(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(7) }
+            }
+            tile.addView(TextView(context).apply {
+                text = lbl.uppercase()
+                textSize = 10f
+                letterSpacing = 0.08f
+                typeface = UiKit.fontBold(context)
+                setTextColor(p.cyan)
+            })
+            tile.addView(TextView(context).apply {
+                text = valStr
+                textSize = 14f
+                typeface = UiKit.fontSemiBold(context)
+                setTextColor(p.text)
+                setPadding(0, d(2), 0, 0)
+            })
+            pCol.addView(tile)
+        }
+
+        val btnRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(14) }
+            ).apply { topMargin = d(6) }
         }
-        cActs.addView(UiKit.pillBtn(context, "🔄 Flip Card", p.indigo, Color.WHITE, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
-            setOnClickListener { cardView.flip() }
-        })
-        cActs.addView(UiKit.pillBtn(context, "📷 Photo", p.cyan, Color.WHITE, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
-            setOnClickListener {
-                requestGalleryPick { _, bytes ->
-                    uploadIdCardPhoto(bytes, cardView)
-                }
-            }
-        })
-        cActs.addView(UiKit.pillBtn(context, "⬇ Save PNG", p.emerald, Color.WHITE, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                val bmp = cardView.exportHighResPng()
-                val bos = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
-                val msg = saveBytesToDownloads("${customer.optString("user_id", "ID")}_Card.png", bos.toByteArray())
-                toast(msg)
-            }
-        })
-        col.addView(cActs)
-
-        // Profile Details Card
-        val profCard = UiKit.card(context, p, 16).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(14) }
-        }
-        val pCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(d(16), d(14), d(16), d(14))
-        }
-        pCol.addView(TextView(context).apply {
-            text = "Member Profile"
-            textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(p.text)
-            setPadding(0, 0, 0, d(8))
-        })
-        val details = mutableListOf(
-            "Username (Locked • ADMIN-2 Only)" to customer.optString("user_id", "—"),
-            "Full Name (Constant)" to customer.optString("full_name", "—"),
-            "Mobile (Constant)" to customer.optString("phone", "—").ifBlank { "—" },
-            "DOB (Constant)" to customer.optString("dob", "—").ifBlank { "—" },
-            "Address (Constant)" to customer.optString("address", "—").ifBlank { "—" },
-            "Email" to customer.optString("email", "—").ifBlank { "—" },
-            "Blood Group" to customer.optString("blood_group", "—").ifBlank { "—" },
-        )
-        val cfArr = customer.optJSONArray("custom_fields") ?: JSONArray()
-        for (i in 0 until cfArr.length()) {
-            val cf = cfArr.optJSONObject(i) ?: continue
-            val k = cf.optString("key")
-            if (k.isNotBlank()) details.add(k to cf.optString("value", "—").ifBlank { "—" })
-        }
-        for ((k, v) in details) {
-            pCol.addView(TextView(context).apply {
-                text = "$k:  $v"
-                textSize = 13.5f
-                setTextColor(p.muted)
-                setPadding(0, d(3), 0, d(3))
-            })
-        }
-        pCol.addView(UiKit.pillBtn(context, "Edit Profile & Custom Fields", p.indigo, Color.WHITE, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = d(10) }
+        btnRow.addView(UiKit.pillBtn(context, "Edit Profile", p.indigo, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
             setOnClickListener { openEditProfileDialog() }
         })
-        pCol.addView(UiKit.pillBtn(context, "Change Account Password", p.cardAlt, p.cyan, compact = true).apply {
+        btnRow.addView(UiKit.pillBtn(context, "Password", p.cardAlt, p.cyan, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { openChangePasswordDialog() }
+        })
+        pCol.addView(btnRow)
+        profCard.addView(pCol)
+        col.addView(profCard)
+
+        // Expand-on-Tap Recent Activity Button & Local Backup Export
+        val utilCard = UiKit.card(context, p, 18)
+        val uCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(14), d(14), d(14))
+        }
+        uCol.addView(UiKit.pillBtn(context, "Recent Activity", p.cardAlt, p.text).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = d(8) }
-            setOnClickListener { openChangePasswordDialog() }
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener { openRecentActivityDialog() }
         })
-        val st = cache.getBackupStats()
-        val cachedMine = docs.count { cache.hasDocCached(it.optString("doc_uid")) }
-        pCol.addView(TextView(context).apply {
-            text = "Local Backup: $cachedMine/${docs.size} files offline (${"%.2f".format(st.totalBytes / (1024.0 * 1024.0))} MB total cached)"
-            textSize = 12f
-            setTextColor(p.emerald)
-            setPadding(0, d(10), 0, d(4))
-        })
-        pCol.addView(UiKit.pillBtn(context, "Save Offline Local Backup (.zip)", p.emerald, Color.WHITE, compact = true).apply {
+        uCol.addView(UiKit.pillBtn(context, "Export Local Backup (.zip)", p.emerald, Color.WHITE).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1768,39 +2098,184 @@ class CustomerVaultPresenter(
                 }
             }
         })
-        profCard.addView(pCol)
-        col.addView(profCard)
-
-        // Activity Log Card
-        val actCard = UiKit.card(context, p, 16)
-        val aCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(d(16), d(14), d(16), d(14))
-        }
-        aCol.addView(TextView(context).apply {
-            text = "Recent Vault Activity"
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(p.text)
-            setPadding(0, 0, 0, d(6))
-        })
-        if (recentActivity.isEmpty()) {
-            aCol.addView(TextView(context).apply { text = "No recent activity logged."; setTextColor(p.muted) })
-        } else {
-            for (log in recentActivity.take(8)) {
-                aCol.addView(TextView(context).apply {
-                    text = "• ${log.optString("action")} — ${log.optString("detail")} (${log.optString("created_at").take(16)})"
-                    textSize = 12f
-                    setTextColor(p.muted)
-                    setPadding(0, d(3), 0, d(3))
-                })
-            }
-        }
-        actCard.addView(aCol)
-        col.addView(actCard)
+        utilCard.addView(uCol)
+        col.addView(utilCard)
 
         scroll.addView(col)
         return scroll
+    }
+
+    private fun openPortraitIdShowcase(sourceCard: UiKit.Cr80IdCardView? = null) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(d(4), d(6), d(4), d(6))
+        }
+        val bigCard = UiKit.Cr80IdCardView(context, compactMode = false, portraitMode = true).apply {
+            palette = p
+            customer = this@CustomerVaultPresenter.customer
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(10) }
+        }
+        bigCard.onChangePhotoClick = {
+            openIdPhotoChooser(bigCard) {
+                sourceCard?.customer = this@CustomerVaultPresenter.customer
+            }
+        }
+        wrap.addView(bigCard)
+        wrap.addView(TextView(context).apply {
+            text = "Swipe card left or right to flip"
+            textSize = 12f
+            typeface = UiKit.fontRegular(context)
+            setTextColor(p.muted)
+        })
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Digital ID Card",
+            wrap,
+            listOf(UiKit.FrostedAction("Done", p.indigo) {}),
+        )
+    }
+
+    private fun openIdPhotoChooser(cardView: UiKit.Cr80IdCardView, onUpdated: (() -> Unit)? = null) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dlg: android.app.Dialog
+
+        val optUpload = UiKit.pillBtn(context, "Upload New Photo", p.cyan).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener {
+                dlg.dismiss()
+                requestGalleryPick { _, bytes -> uploadIdCardPhoto(bytes, cardView, onUpdated) }
+            }
+        }
+        val optCamera = UiKit.pillBtn(context, "Take Photo with Camera", p.indigo).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+            setOnClickListener {
+                dlg.dismiss()
+                requestCameraCapture { _, bytes -> uploadIdCardPhoto(bytes, cardView, onUpdated) }
+            }
+        }
+        val optVault = UiKit.pillBtn(context, "Choose from Vault Photos", p.emerald).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                dlg.dismiss()
+                openPickPhotoFromVaultDialog(cardView, onUpdated)
+            }
+        }
+        col.addView(optUpload)
+        col.addView(optCamera)
+        col.addView(optVault)
+
+        dlg = UiKit.frostedDialog(
+            context,
+            p,
+            "Change Profile Photo",
+            col,
+            listOf(UiKit.FrostedAction("Cancel", p.cardAlt) {}),
+        )
+    }
+
+    private fun openPickPhotoFromVaultDialog(cardView: UiKit.Cr80IdCardView, onUpdated: (() -> Unit)? = null) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val imgDocs = syncedDocs().filter {
+            val e = it.optString("ext").lowercase()
+            e in setOf(".png", ".jpg", ".jpeg", ".webp")
+        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        if (imgDocs.isEmpty()) {
+            col.addView(TextView(context).apply {
+                text = "No image files available in your Vault yet."
+                setTextColor(p.muted)
+                textSize = 13.5f
+                setPadding(d(4), d(8), d(4), d(8))
+            })
+            UiKit.frostedDialog(context, p, "Vault Photos", col, listOf(UiKit.FrostedAction("Close", p.cardAlt) {}))
+            return
+        }
+        lateinit var dlg: android.app.Dialog
+        for (doc in imgDocs) {
+            val row = UiKit.pillBtn(context, doc.optString("title", doc.optString("doc_uid")), p.cardAlt, p.text, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(8) }
+                setOnClickListener {
+                    dlg.dismiss()
+                    val uid = doc.optString("doc_uid")
+                    val bytes = cache.getDocOrNull(uid)
+                    if (bytes != null) {
+                        uploadIdCardPhoto(bytes, cardView, onUpdated)
+                    } else {
+                        scope.launch {
+                            try {
+                                val fetched = withContext(Dispatchers.IO) { cache.getDocOrFetch(uid, api) }
+                                uploadIdCardPhoto(fetched, cardView, onUpdated)
+                            } catch (ex: Exception) {
+                                toast("Failed: ${ex.message}")
+                            }
+                        }
+                    }
+                }
+            }
+            col.addView(row)
+        }
+        dlg = UiKit.frostedDialog(context, p, "Select Photo", col, listOf(UiKit.FrostedAction("Cancel", p.cardAlt) {}))
+    }
+
+    private fun openRecentActivityDialog() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        if (recentActivity.isEmpty()) {
+            col.addView(TextView(context).apply {
+                text = "No recent activity logged."
+                setTextColor(p.muted)
+                setPadding(d(4), d(8), d(4), d(8))
+            })
+        } else {
+            for (log in recentActivity.take(15)) {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = UiKit.frostedSurfaceDrawable(context, p, p.cyan, 12, 0.08f)
+                    setPadding(d(10), d(8), d(10), d(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(6) }
+                }
+                card.addView(TextView(context).apply {
+                    text = log.optString("action")
+                    textSize = 12.5f
+                    typeface = UiKit.fontBold(context)
+                    setTextColor(p.cyan)
+                })
+                card.addView(TextView(context).apply {
+                    text = "${log.optString("detail")} · ${log.optString("created_at").take(16)}"
+                    textSize = 11.5f
+                    typeface = UiKit.fontRegular(context)
+                    setTextColor(p.muted)
+                })
+                col.addView(card)
+            }
+        }
+        UiKit.frostedDialog(context, p, "Recent Activity", col, listOf(UiKit.FrostedAction("Close", p.indigo) {}))
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 1280): Bitmap? {
@@ -1815,7 +2290,7 @@ class CustomerVaultPresenter(
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
-    private fun uploadIdCardPhoto(bytes: ByteArray, cardView: UiKit.Cr80IdCardView) {
+    private fun uploadIdCardPhoto(bytes: ByteArray, cardView: UiKit.Cr80IdCardView, onUpdated: (() -> Unit)? = null) {
         scope.launch {
             try {
                 val dataUrl = withContext(Dispatchers.Default) {
@@ -1830,7 +2305,9 @@ class CustomerVaultPresenter(
                 cache.updateSessionUser(customer)
                 cache.saveCustomerProfile(userIdKey(), customer)
                 cardView.customer = customer
-                toast("ID Card photo updated!")
+                onUpdated?.invoke()
+                toast("Profile photo updated")
+                if (currentTab == 1) renderCurrentTab()
             } catch (ex: Exception) {
                 toast("Photo upload failed: ${ex.message}")
             }
@@ -1840,26 +2317,22 @@ class CustomerVaultPresenter(
     private fun openEditProfileDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(8))
-        }
-        val (uTil, uEd) = UiKit.inputBox(context, p, "Username (Locked • ADMIN-2 Only)", customer.optString("user_id"))
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID", customer.optString("user_id"))
         uEd.isEnabled = false
-        val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name * (Constant)", customer.optString("full_name"))
-        val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number (Constant)", customer.optString("phone"))
-        val (dbTil, dbEd) = UiKit.inputBox(context, p, "DOB YYYY-MM-DD (Constant)", customer.optString("dob"))
+        val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name *", customer.optString("full_name"))
+        val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number", customer.optString("phone"))
+        val (dbTil, dbEd) = UiKit.inputBox(context, p, "Date of Birth (YYYY-MM-DD)", customer.optString("dob"))
         dbEd.setOnClickListener { showDatePicker(dbEd) }
-        val (adTil, adEd) = UiKit.inputBox(context, p, "Address (Constant)", customer.optString("address"))
+        val (adTil, adEd) = UiKit.inputBox(context, p, "Address", customer.optString("address"))
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email", customer.optString("email"))
         val (bgTil, bgEd) = UiKit.inputBox(context, p, "Blood Group", customer.optString("blood_group"))
         listOf(uTil, nTil, phTil, dbTil, adTil, emTil, bgTil).forEach { col.addView(it) }
 
         col.addView(TextView(context).apply {
-            text = "Custom Profile Fields (Name, DOB, Address, Mobile & Photo cannot be deleted)"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
+            text = "Custom Fields"
+            textSize = 13f
+            typeface = UiKit.fontBold(context)
             setTextColor(p.cyan)
             setPadding(0, d(6), 0, d(6))
         })
@@ -1870,16 +2343,16 @@ class CustomerVaultPresenter(
         fun addCustomFieldRow(kVal: String = "", vVal: String = "") {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = UiKit.roundedBg(p.cardAlt, p.border, 12, 1, context)
+                background = UiKit.frostedSurfaceDrawable(context, p, p.cyan, 12, 0.08f)
                 setPadding(d(10), d(8), d(10), d(8))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { bottomMargin = d(8) }
             }
-            val (kTil, kEd) = UiKit.inputBox(context, p, "Field Name (e.g. Father Name)", kVal)
+            val (kTil, kEd) = UiKit.inputBox(context, p, "Label", kVal)
             val (vTil, vEd) = UiKit.inputBox(context, p, "Value", vVal)
-            val delBtn = UiKit.pillBtn(context, "Delete Field", p.rose, Color.WHITE, compact = true)
+            val delBtn = UiKit.pillBtn(context, "Remove", p.rose, Color.WHITE, compact = true)
             row.addView(kTil); row.addView(vTil); row.addView(delBtn)
             val triple = Triple(row as View, kEd as android.widget.EditText, vEd as android.widget.EditText)
             delBtn.setOnClickListener {
@@ -1898,84 +2371,87 @@ class CustomerVaultPresenter(
             }
         }
         col.addView(cfListLayout)
-        col.addView(UiKit.pillBtn(context, "+ Add Custom Field", p.emerald, Color.WHITE, compact = true).apply {
+        col.addView(UiKit.pillBtn(context, "+ Add Field", p.emerald, Color.WHITE, compact = true).apply {
             setOnClickListener { addCustomFieldRow() }
         })
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Edit Profile & Custom Fields")
-            .setView(ScrollView(context).apply { addView(col) })
-            .setPositiveButton("Save Profile") { _, _ ->
-                val cfArr = JSONArray()
-                for ((_, kEd, vEd) in cfEntries) {
-                    val k = kEd.text?.toString()?.trim().orEmpty()
-                    if (k.isNotEmpty()) {
-                        cfArr.put(JSONObject().put("key", k).put("value", vEd.text?.toString()?.trim().orEmpty()))
-                    }
-                }
-                scope.launch {
-                    try {
-                        val updated = withContext(Dispatchers.IO) {
-                            api.updateMyProfile(
-                                fullName = nEd.text?.toString().orEmpty(),
-                                phone = phEd.text?.toString().orEmpty(),
-                                email = emEd.text?.toString().orEmpty(),
-                                address = adEd.text?.toString().orEmpty(),
-                                dob = dbEd.text?.toString().orEmpty(),
-                                bloodGroup = bgEd.text?.toString().orEmpty(),
-                                customFields = cfArr,
-                            )
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Edit Profile",
+            col,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save", p.indigo) {
+                    val cfArr = JSONArray()
+                    for ((_, kEd, vEd) in cfEntries) {
+                        val k = kEd.text?.toString()?.trim().orEmpty()
+                        if (k.isNotEmpty()) {
+                            cfArr.put(JSONObject().put("key", k).put("value", vEd.text?.toString()?.trim().orEmpty()))
                         }
-                        customer = updated
-                        cache.updateSessionUser(updated)
-                        cache.saveCustomerProfile(userIdKey(), updated)
-                        toast("Profile saved & encrypted!")
-                        renderCurrentTab()
-                    } catch (ex: Exception) {
-                        toast("Profile error: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                    scope.launch {
+                        try {
+                            val updated = withContext(Dispatchers.IO) {
+                                api.updateMyProfile(
+                                    fullName = nEd.text?.toString().orEmpty(),
+                                    phone = phEd.text?.toString().orEmpty(),
+                                    email = emEd.text?.toString().orEmpty(),
+                                    address = adEd.text?.toString().orEmpty(),
+                                    dob = dbEd.text?.toString().orEmpty(),
+                                    bloodGroup = bgEd.text?.toString().orEmpty(),
+                                    customFields = cfArr,
+                                )
+                            }
+                            customer = updated
+                            cache.updateSessionUser(updated)
+                            cache.saveCustomerProfile(userIdKey(), updated)
+                            toast("Profile saved")
+                            renderCurrentTab()
+                        } catch (ex: Exception) {
+                            toast("Profile error: ${ex.message}")
+                        }
+                    }
+                },
+            ),
+        )
     }
 
     private fun openChangePasswordDialog() {
         val p = palette
-        val d = { v: Int -> UiKit.dp(context, v) }
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val (cTil, cEd) = UiKit.inputBox(context, p, "Current Password", password = true)
         val (nTil, nEd) = UiKit.inputBox(context, p, "New Password (min 8 chars)", password = true)
         col.addView(cTil)
         col.addView(nTil)
-        MaterialAlertDialogBuilder(context)
-            .setTitle("Security — Change Password")
-            .setView(col)
-            .setPositiveButton("Update") { _, _ ->
-                scope.launch {
-                    try {
-                        val newTok = withContext(Dispatchers.IO) {
-                            api.changePassword(cEd.text?.toString().orEmpty(), nEd.text?.toString().orEmpty())
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Change Password",
+            col,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Update", p.cyan) {
+                    scope.launch {
+                        try {
+                            val newTok = withContext(Dispatchers.IO) {
+                                api.changePassword(cEd.text?.toString().orEmpty(), nEd.text?.toString().orEmpty())
+                            }
+                            if (!newTok.isNullOrBlank()) {
+                                cache.updateSessionToken(newTok)
+                            }
+                            toast("Password updated")
+                        } catch (ex: Exception) {
+                            toast("Error: ${ex.message}")
                         }
-                        if (!newTok.isNullOrBlank()) {
-                            cache.updateSessionToken(newTok)
-                        }
-                        toast("Password changed & old sessions signed out!")
-                    } catch (ex: Exception) {
-                        toast("Error: ${ex.message}")
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 3: DOCUMENT STUDIO (Live Preview, Crop Touch Box, Rotate, Filters, KB)
+    // TAB 3: DOCUMENT STUDIO (Fast Picker, 4-Corner Perspective Align, Save)
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun jumpToStudio(doc: JSONObject) {
@@ -2004,7 +2480,7 @@ class CustomerVaultPresenter(
                 }
                 studioCropView?.setBitmap(studioBitmap)
             } catch (ex: Exception) {
-                toast("Studio load error: ${ex.message}")
+                toast("Load error: ${ex.message}")
             }
         }
     }
@@ -2015,14 +2491,15 @@ class CustomerVaultPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
 
-        val editableDocs = docs.filter { !it.optString("ext").equals(".txt", ignoreCase = true) }
+        val editableDocs = syncedDocs().filter { !it.optString("ext").equals(".txt", ignoreCase = true) }
         if (editableDocs.isEmpty()) {
             col.addView(UiKit.card(context, p, 16).apply {
                 addView(TextView(context).apply {
-                    text = "Upload an Image or PDF in Vault first to edit, crop, enhance, convert, or resize it in Document Studio."
+                    text = "Add or sync an image/PDF file first to edit in Studio."
+                    typeface = UiKit.fontRegular(context)
                     setTextColor(p.muted)
                     gravity = Gravity.CENTER
                     setPadding(d(20), d(28), d(20), d(28))
@@ -2035,35 +2512,48 @@ class CustomerVaultPresenter(
         if (studioSelectedDocUid == null || editableDocs.none { it.optString("doc_uid") == studioSelectedDocUid }) {
             studioSelectedDocUid = editableDocs.first().optString("doc_uid")
         }
+        val activeDoc = editableDocs.first { it.optString("doc_uid") == studioSelectedDocUid }
 
-        // Document Selector
-        val docNames = editableDocs.map { "${it.optString("title")} (v${it.optInt("version_num", 1)})" }
-        val selIdx = editableDocs.indexOfFirst { it.optString("doc_uid") == studioSelectedDocUid }.coerceAtLeast(0)
-        val docSpin = Spinner(context).apply {
-            adapter = UiKit.spinnerAdapter(context, p, docNames)
-            setSelection(selIdx, false)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
-                    val uid = editableDocs[pos].optString("doc_uid")
-                    if (studioSelectedDocUid != uid) {
-                        studioSelectedDocUid = uid
-                        loadStudioPreviewBitmap(uid)
-                    }
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
-        }
-        col.addView(UiKit.card(context, p, 12).apply {
+        // Fast Frosted File Selector Bar (Category -> Sub-Category -> File + Direct Search)
+        val pickBar = UiKit.card(context, p, 16).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(10) }
-            addView(docSpin)
+        }
+        val pickRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(12), d(10), d(12), d(10))
+        }
+        val pickTxt = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
+            addView(TextView(context).apply {
+                text = activeDoc.optString("title")
+                textSize = 14f
+                typeface = UiKit.fontBold(context)
+                setTextColor(p.text)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(TextView(context).apply {
+                text = listOfNotNull(activeDoc.optString("category"), activeDoc.optString("sub_category").takeIf { it.isNotBlank() }).joinToString(" › ")
+                textSize = 11f
+                typeface = UiKit.fontMono(context)
+                setTextColor(p.cyan)
+            })
+        }
+        pickRow.addView(pickTxt)
+        pickRow.addView(UiKit.pillBtn(context, "Select File", p.cyan, Color.WHITE, compact = true).apply {
+            setOnClickListener { openStudioDocPicker(editableDocs) }
         })
+        pickBar.addView(pickRow)
+        col.addView(pickBar)
 
-        // Interactive Crop + Live Filter Preview Canvas
+        // Interactive Canvas: Crop Box + 4-Corner Perspective Align
         val cropView = UiKit.CropPreviewView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(260))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(268))
         }
         studioCropView = cropView
         val canvasCard = UiKit.card(context, p, 16).apply {
@@ -2076,23 +2566,69 @@ class CustomerVaultPresenter(
         col.addView(canvasCard)
         studioSelectedDocUid?.let { loadStudioPreviewBitmap(it) }
 
-        // Crop Quick Buttons
-        val cropBtns = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Mode Switcher & Straighten Controls
+        var pendingQuadPct: List<Pair<Float, Float>>? = null
+        val toolRow = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(10) }
         }
-        cropBtns.addView(UiKit.pillBtn(context, "Reset Crop", p.cardAlt, p.text, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
-            setOnClickListener { cropView.resetCrop() }
-        })
-        cropBtns.addView(UiKit.pillBtn(context, "ID Ratio (CR80)", p.cardAlt, p.cyan, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { cropView.applyIdAspectCrop() }
-        })
-        col.addView(cropBtns)
+        val tInner = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnBox = UiKit.pillBtn(context, "Box Crop", p.indigo, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+        }
+        val btnQuad = UiKit.pillBtn(context, "Corner Align", p.cardAlt, p.cyan, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+        }
+        val btnStraight = UiKit.pillBtn(context, "Straighten", p.emerald, Color.WHITE, compact = true).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+        }
+        val btnIdRatio = UiKit.pillBtn(context, "ID Ratio", p.cardAlt, p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+        }
+        val btnReset = UiKit.pillBtn(context, "Reset", p.cardAlt, p.rose, compact = true)
+
+        fun syncStudioCropModeUi() {
+            val isQuad = cropView.editMode == UiKit.CropPreviewView.EditMode.PERSPECTIVE_QUAD
+            UiKit.stylePillBtn(btnBox, if (!isQuad) p.indigo else p.cardAlt, if (!isQuad) Color.WHITE else p.text, compact = true)
+            UiKit.stylePillBtn(btnQuad, if (isQuad) p.cyan else p.cardAlt, if (isQuad) Color.WHITE else p.cyan, compact = true)
+            btnStraight.visibility = if (isQuad) View.VISIBLE else View.GONE
+        }
+
+        btnBox.setOnClickListener {
+            cropView.editMode = UiKit.CropPreviewView.EditMode.CROP_RECT
+            syncStudioCropModeUi()
+        }
+        btnQuad.setOnClickListener {
+            cropView.editMode = UiKit.CropPreviewView.EditMode.PERSPECTIVE_QUAD
+            syncStudioCropModeUi()
+            toast("Drag all 4 corners and tap Straighten")
+        }
+        btnStraight.setOnClickListener {
+            val captured = cropView.getQuadPct()
+            if (cropView.applyPerspectivePreview()) {
+                pendingQuadPct = captured
+                syncStudioCropModeUi()
+                toast("Aligned preview")
+            }
+        }
+        btnIdRatio.setOnClickListener {
+            cropView.applyIdAspectCrop()
+            syncStudioCropModeUi()
+        }
+        btnReset.setOnClickListener {
+            pendingQuadPct = null
+            cropView.resetCrop()
+            cropView.editMode = UiKit.CropPreviewView.EditMode.CROP_RECT
+            syncStudioCropModeUi()
+            loadStudioPreviewBitmap(activeDoc.optString("doc_uid"))
+        }
+        listOf(btnBox, btnQuad, btnStraight, btnIdRatio, btnReset).forEach { tInner.addView(it) }
+        toolRow.addView(tInner)
+        col.addView(toolRow)
 
         // Controls Card
         val ctrlCard = UiKit.card(context, p, 16)
@@ -2101,41 +2637,49 @@ class CustomerVaultPresenter(
             setPadding(d(14), d(14), d(14), d(14))
         }
 
-        // Output Format Chips
         var chosenFmt = "jpg"
         cCol.addView(TextView(context).apply {
             text = "Output Format"
             setTextColor(p.muted)
             textSize = 12f
+            typeface = UiKit.fontSemiBold(context)
+            setPadding(0, 0, 0, d(6))
         })
-        val fmtGroup = ChipGroup(context).apply { isSingleSelection = true }
-        for (fmt in listOf("jpg", "png", "pdf")) {
-            val csl = android.content.res.ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(p.cyan, p.cardAlt),
-            )
-            val txtCsl = android.content.res.ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.WHITE, p.text),
-            )
-            val ch = Chip(context).apply {
-                text = fmt.uppercase()
-                isCheckable = true
-                isChecked = fmt == chosenFmt
-                setTextColor(txtCsl)
-                chipBackgroundColor = csl
-                setOnClickListener { chosenFmt = fmt }
-            }
-            fmtGroup.addView(ch)
+        val fmtRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(4) }
         }
-        cCol.addView(fmtGroup)
+        val fmtBtns = linkedMapOf<String, TextView>()
+        fun syncFmtUi() {
+            fmtBtns.forEach { (fmt, b) ->
+                val active = fmt == chosenFmt
+                UiKit.stylePillBtn(b, if (active) p.cyan else p.cardAlt, if (active) Color.WHITE else p.text, compact = true)
+            }
+        }
+        listOf("jpg", "png", "pdf").forEachIndexed { idx, fmt ->
+            val b = UiKit.pillBtn(context, fmt.uppercase(), if (fmt == chosenFmt) p.cyan else p.cardAlt, Color.WHITE, compact = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 2) rightMargin = d(6)
+                }
+                setOnClickListener {
+                    chosenFmt = fmt
+                    syncFmtUi()
+                }
+            }
+            fmtBtns[fmt] = b
+            fmtRow.addView(b)
+        }
+        syncFmtUi()
+        cCol.addView(fmtRow)
 
-        // Rotation Quick + Fine Slider
         var rotDeg = 0
         val rotLabel = TextView(context).apply {
             text = "Rotate: 0°"
             setTextColor(p.text)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(context)
             setPadding(0, d(8), 0, d(4))
         }
         val rotSeek = SeekBar(context).apply {
@@ -2144,7 +2688,7 @@ class CustomerVaultPresenter(
         }
         fun applyRot(deg: Int) {
             rotDeg = deg.coerceIn(-180, 180)
-            rotLabel.text = "Rotate: ${rotDeg}°"
+            rotLabel.text = "Rotate: $rotDeg°"
             cropView.rotateDeg = rotDeg.toFloat()
             cropView.invalidate()
         }
@@ -2171,13 +2715,13 @@ class CustomerVaultPresenter(
         }
         cCol.addView(rotQuick)
 
-        // Enhancement SeekBars
         var br = 1.0; var ct = 1.0; var sat = 1.0; var sh = 1.0; var sm = 0.0
         fun addSlider(name: String, maxVal: Int, initVal: Int, fmtVal: (Int) -> String, onChange: (Int) -> Unit) {
             val tv = TextView(context).apply {
                 text = "$name: ${fmtVal(initVal)}"
                 setTextColor(p.text)
                 textSize = 12.5f
+                typeface = UiKit.fontSemiBold(context)
                 setPadding(0, d(8), 0, d(2))
             }
             val sb = SeekBar(context).apply {
@@ -2202,16 +2746,16 @@ class CustomerVaultPresenter(
             ct = (it + 50) / 100.0
             cropView.contrast = ct.toFloat(); cropView.invalidate()
         }
-        addSlider("Saturation", 200, 100, { "${it}%" }) {
+        addSlider("Saturation", 200, 100, { "$it%" }) {
             sat = it / 100.0
             cropView.saturation = sat.toFloat(); cropView.invalidate()
         }
-        addSlider("Sharpness", 200, 100, { "${it}%" }) { sh = it / 100.0 }
-        addSlider("Smooth / Denoise", 30, 0, { "%.1f".format(it / 10.0) }) { sm = it / 10.0 }
+        addSlider("Sharpness", 200, 100, { "$it%" }) { sh = it / 100.0 }
+        addSlider("Smooth", 30, 0, { "%.1f".format(it / 10.0) }) { sm = it / 10.0 }
 
         var bw = false
         val bwSwitch = SwitchMaterial(context).apply {
-            text = "Black & White Scan Mode"
+            text = "Black & White Scan"
             setTextColor(p.text)
             setPadding(0, d(8), 0, d(8))
             setOnCheckedChangeListener { _, checked ->
@@ -2233,48 +2777,30 @@ class CustomerVaultPresenter(
         }
         cCol.addView(kbChips)
 
-        val procProgress = ProgressBar(context).apply { visibility = View.GONE }
-        val saveVerBtn = UiKit.pillBtn(context, "✨ Process & Save New Version (v2+)", p.emerald).apply {
+        val saveBtn = UiKit.pillBtn(context, "Save Document", p.emerald).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = d(12) }
-        }
-        saveVerBtn.setOnClickListener {
-            val uid = studioSelectedDocUid ?: return@setOnClickListener
-            val targetKb = kbEd.text?.toString()?.trim()?.toIntOrNull()
-            saveVerBtn.isEnabled = false
-            procProgress.visibility = View.VISIBLE
-            scope.launch {
-                try {
-                    val newDoc = withContext(Dispatchers.IO) {
-                        api.processStudioDocument(
-                            docUid = uid,
-                            format = chosenFmt,
-                            rotateDeg = ((rotDeg % 360) + 360) % 360,
-                            targetKb = targetKb,
-                            cropPct = cropView.getCropPct(),
-                            brightness = br,
-                            contrast = ct,
-                            saturation = sat,
-                            sharpness = sh,
-                            smooth = sm,
-                            grayscale = bw,
-                        )
-                    }
-                    studioSelectedDocUid = newDoc.optString("doc_uid")
-                    toast("Saved ${newDoc.optString("title")}!")
-                    refreshAll(showToast = false, force = true)
-                } catch (ex: Exception) {
-                    toast("Studio error: ${ex.message}")
-                } finally {
-                    saveVerBtn.isEnabled = true
-                    procProgress.visibility = View.GONE
-                }
+            setOnClickListener {
+                val activeQuad = pendingQuadPct ?: cropView.getQuadPct()
+                openStudioSaveDialog(
+                    doc = activeDoc,
+                    fmt = chosenFmt,
+                    rotDeg = ((rotDeg % 360) + 360) % 360,
+                    targetKb = kbEd.text?.toString()?.trim()?.toIntOrNull(),
+                    cropPct = cropView.getCropPct(),
+                    quadPct = activeQuad,
+                    br = br,
+                    ct = ct,
+                    sat = sat,
+                    sh = sh,
+                    sm = sm,
+                    bw = bw,
+                )
             }
         }
-        cCol.addView(procProgress)
-        cCol.addView(saveVerBtn)
+        cCol.addView(saveBtn)
 
         ctrlCard.addView(cCol)
         col.addView(ctrlCard)
@@ -2282,8 +2808,288 @@ class CustomerVaultPresenter(
         return scroll
     }
 
+    private fun openStudioDocPicker(editableDocs: List<JSONObject>) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        var filterCat = "ALL"
+        var filterSub = "ALL"
+        var q = ""
+
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (sTil, sEd) = UiKit.inputBox(context, p, "Search by document name...")
+        box.addView(sTil)
+
+        val catRowScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(6)
+            }
+        }
+        val catRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        catRowScroll.addView(catRow)
+        box.addView(catRowScroll)
+
+        val subRowScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(8)
+            }
+        }
+        val subRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        subRowScroll.addView(subRow)
+        box.addView(subRowScroll)
+
+        val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(listCol)
+
+        lateinit var dlg: android.app.Dialog
+
+        fun rebuildList() {
+            catRow.removeAllViews()
+            subRow.removeAllViews()
+            listCol.removeAllViews()
+
+            val cats = listOf("ALL") + editableDocs.mapNotNull { it.optString("category").takeIf { c -> c.isNotBlank() } }.distinct()
+            cats.forEach { cat ->
+                catRow.addView(UiKit.pillBtn(context, cat, if (filterCat == cat) p.indigo else p.cardAlt, Color.WHITE, compact = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+                    setOnClickListener {
+                        filterCat = cat
+                        filterSub = "ALL"
+                        rebuildList()
+                    }
+                })
+            }
+
+            if (filterCat != "ALL") {
+                val subs = editableDocs
+                    .filter { it.optString("category").equals(filterCat, true) }
+                    .mapNotNull { it.optString("sub_category").takeIf { s -> s.isNotBlank() } }
+                    .distinct()
+                if (subs.isNotEmpty()) {
+                    subRowScroll.visibility = View.VISIBLE
+                    (listOf("ALL") + subs).forEach { sc ->
+                        subRow.addView(UiKit.pillBtn(context, sc, if (filterSub == sc) p.cyan else p.cardAlt, Color.WHITE, compact = true).apply {
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = d(6) }
+                            setOnClickListener {
+                                filterSub = sc
+                                rebuildList()
+                            }
+                        })
+                    }
+                } else {
+                    subRowScroll.visibility = View.GONE
+                }
+            } else {
+                subRowScroll.visibility = View.GONE
+            }
+
+            val ql = q.trim().lowercase()
+            val matches = editableDocs.filter { doc ->
+                val cOk = ql.isNotEmpty() || filterCat == "ALL" || doc.optString("category").equals(filterCat, true)
+                val sOk = ql.isNotEmpty() || filterSub == "ALL" || doc.optString("sub_category").equals(filterSub, true)
+                val qOk = ql.isEmpty() || doc.optString("title").lowercase().contains(ql) || doc.optString("category").lowercase().contains(ql)
+                cOk && sOk && qOk
+            }
+            matches.forEach { doc ->
+                val label = doc.optString("title", doc.optString("doc_uid"))
+                listCol.addView(UiKit.pillBtn(context, label, p.cardAlt, p.text, compact = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = d(6)
+                    }
+                    setOnClickListener {
+                        studioSelectedDocUid = doc.optString("doc_uid")
+                        dlg.dismiss()
+                        renderCurrentTab()
+                    }
+                })
+            }
+        }
+
+        sEd.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                q = s?.toString() ?: ""
+                rebuildList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        rebuildList()
+
+        dlg = UiKit.frostedDialog(
+            context,
+            p,
+            "Choose Document",
+            box,
+            listOf(UiKit.FrostedAction("Cancel", p.cardAlt) {}),
+        )
+    }
+
+    private fun openStudioSaveDialog(
+        doc: JSONObject,
+        fmt: String,
+        rotDeg: Int,
+        targetKb: Int?,
+        cropPct: FloatArray?,
+        quadPct: List<Pair<Float, Float>>?,
+        br: Double,
+        ct: Double,
+        sat: Double,
+        sh: Double,
+        sm: Double,
+        bw: Boolean,
+    ) {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val uid = doc.getString("doc_uid")
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+        var saveMode = "replace" // replace | new_version | new_file
+        val modeRow1 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(8)
+            }
+        }
+        val newOptsBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        lateinit var btnReplace: TextView
+        lateinit var btnSaveNew: TextView
+        lateinit var btnAsVer: TextView
+        lateinit var btnAsFile: TextView
+
+        fun syncModeUi() {
+            val isNew = saveMode != "replace"
+            newOptsBox.visibility = if (isNew) View.VISIBLE else View.GONE
+            UiKit.stylePillBtn(btnReplace, if (!isNew) p.cyan else p.cardAlt, if (!isNew) Color.WHITE else p.text, compact = true)
+            UiKit.stylePillBtn(btnSaveNew, if (isNew) p.indigo else p.cardAlt, if (isNew) Color.WHITE else p.text, compact = true)
+            UiKit.stylePillBtn(btnAsVer, if (saveMode == "new_version") p.emerald else p.cardAlt, if (saveMode == "new_version") Color.WHITE else p.text, compact = true)
+            UiKit.stylePillBtn(btnAsFile, if (saveMode == "new_file") p.emerald else p.cardAlt, if (saveMode == "new_file") Color.WHITE else p.text, compact = true)
+        }
+
+        btnReplace = UiKit.pillBtn(context, "Replace Original", p.cyan, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { saveMode = "replace"; syncModeUi() }
+        }
+        btnSaveNew = UiKit.pillBtn(context, "Save with Name", p.cardAlt, p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { if (saveMode == "replace") saveMode = "new_version"; syncModeUi() }
+        }
+        modeRow1.addView(btnReplace)
+        modeRow1.addView(btnSaveNew)
+        col.addView(modeRow1)
+
+        val subModeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(10)
+            }
+        }
+        btnAsVer = UiKit.pillBtn(context, "As New Version", p.emerald, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { saveMode = "new_version"; syncModeUi() }
+        }
+        btnAsFile = UiKit.pillBtn(context, "As New File", p.cardAlt, p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { saveMode = "new_file"; syncModeUi() }
+        }
+        subModeRow.addView(btnAsVer)
+        subModeRow.addView(btnAsFile)
+
+        val (titleTil, titleEd) = UiKit.inputBox(context, p, "Document Name", doc.optString("title"))
+        val folders = allKnownFolders()
+        val curCatIdx = folders.indexOfFirst { it.equals(doc.optString("category"), true) }.coerceAtLeast(0)
+        val catSpin = Spinner(context).apply {
+            adapter = UiKit.spinnerAdapter(context, p, folders)
+            setSelection(curCatIdx)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(8)
+            }
+        }
+        val subSpin = Spinner(context)
+        var subOpts = listOf("None")
+        fun syncSubs(init: Boolean = false) {
+            val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+            subOpts = listOf("None") + subCatsFor(cat)
+            subSpin.adapter = UiKit.spinnerAdapter(context, p, subOpts)
+            if (init) {
+                val curS = doc.optString("sub_category")
+                val si = subOpts.indexOfFirst { it.equals(curS, true) }
+                if (si > 0) subSpin.setSelection(si)
+            }
+        }
+        catSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = syncSubs(false)
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        syncSubs(true)
+
+        newOptsBox.addView(subModeRow)
+        newOptsBox.addView(titleTil)
+        col.addView(newOptsBox)
+        col.addView(catSpin)
+        col.addView(subSpin)
+        syncModeUi()
+
+        UiKit.frostedDialog(
+            context,
+            p,
+            "Save Edited Document",
+            col,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save", p.emerald) {
+                    val destCat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                    val destSub = if (subSpin.selectedItemPosition > 0) subOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
+                    val newTitle = titleEd.text?.toString()?.trim().orEmpty()
+                    toast("Processing & saving...")
+                    scope.launch {
+                        try {
+                            val resultDoc = withContext(Dispatchers.IO) {
+                                val resDoc = api.processStudioDocument(
+                                    docUid = uid,
+                                    format = fmt,
+                                    rotateDeg = rotDeg,
+                                    targetKb = targetKb,
+                                    cropPct = cropPct,
+                                    quadPct = quadPct,
+                                    saveMode = saveMode,
+                                    newTitle = newTitle,
+                                    category = destCat,
+                                    subCategory = destSub,
+                                    brightness = br,
+                                    contrast = ct,
+                                    saturation = sat,
+                                    sharpness = sh,
+                                    smooth = sm,
+                                    grayscale = bw,
+                                )
+                                val rUid = resDoc.getString("doc_uid")
+                                val bytes = api.downloadDocumentBytes(rUid)
+                                if (bytes.isNotEmpty()) cache.putDoc(rUid, bytes)
+                                if (resDoc.optString("ext").equals(".pdf", true)) {
+                                    val prev = api.downloadPreviewImageBytes(rUid, 1)
+                                    if (prev.isNotEmpty()) cache.putPreview(rUid, 1, prev)
+                                }
+                                resDoc
+                            }
+                            studioSelectedDocUid = resultDoc.optString("doc_uid")
+                            vaultAdapter?.invalidateThumb(resultDoc.optString("doc_uid"))
+                            toast("Saved ${resultDoc.optString("title")}")
+                            refreshAll(showToast = false, force = true)
+                        } catch (ex: Exception) {
+                            toast("Save failed: ${ex.message}")
+                        }
+                    }
+                },
+            ),
+        )
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
-    // TAB 4: BILLING LEDGER (Billed / Discount / Paid / Due + Tasks & Payments)
+    // TAB 4: BILLING, ENCRYPTED NOTES & PERSONAL TO-DO CHECKLIST
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun buildBillingTab(): View {
@@ -2292,12 +3098,12 @@ class CustomerVaultPresenter(
         val scroll = ScrollView(context)
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(14), d(12), d(14), d(24))
+            setPadding(d(14), chromeTopPx + d(10), d(14), chromeBottomPx + d(18))
         }
 
         val r1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         r1.addView(UiKit.kpiTile(context, p, "Total Billed", "₹%.2f".format(ledger.optDouble("total_billed", 0.0)), p.cyan))
-        r1.addView(UiKit.kpiTile(context, p, "Discount Given", "₹%.2f".format(ledger.optDouble("total_discount", 0.0)), p.indigo))
+        r1.addView(UiKit.kpiTile(context, p, "Discount", "₹%.2f".format(ledger.optDouble("total_discount", 0.0)), p.indigo))
         col.addView(r1)
 
         val r2 = LinearLayout(context).apply {
@@ -2308,7 +3114,111 @@ class CustomerVaultPresenter(
         r2.addView(UiKit.kpiTile(context, p, "Balance Due", "₹%.2f".format(ledger.optDouble("total_due", 0.0)), p.rose))
         col.addView(r2)
 
-        // Tasks Section
+        // Personal Encrypted Notes & To-Do Checklist Card
+        val wsCard = UiKit.card(context, p, 18).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(12) }
+        }
+        val wsCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+        }
+        val wsHdr = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = d(10)
+            }
+        }
+        wsHdr.addView(UiKit.pillBtn(context, "To-Do List", if (billingWsTab == 0) p.cyan else p.cardAlt, if (billingWsTab == 0) Color.WHITE else p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { billingWsTab = 0; renderCurrentTab() }
+        })
+        wsHdr.addView(UiKit.pillBtn(context, "Secure Notes", if (billingWsTab == 1) p.indigo else p.cardAlt, if (billingWsTab == 1) Color.WHITE else p.text, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
+            setOnClickListener { billingWsTab = 1; renderCurrentTab() }
+        })
+        wsHdr.addView(UiKit.iconSquareBtn(context, R.drawable.ic_add, p.emerald, Color.WHITE, 36).apply {
+            setOnClickListener { openWorkspaceItemDialog(kind = if (billingWsTab == 0) "todo" else "note") }
+        })
+        wsCol.addView(wsHdr)
+
+        val targetKind = if (billingWsTab == 0) "todo" else "note"
+        val filteredWs = workspaceItems.filter { it.optString("kind", "note") == targetKind }
+        if (filteredWs.isEmpty()) {
+            wsCol.addView(TextView(context).apply {
+                text = if (billingWsTab == 0) "No personal tasks yet. Tap + to add." else "No encrypted notes yet. Tap + to write."
+                textSize = 13f
+                typeface = UiKit.fontRegular(context)
+                setTextColor(p.muted)
+                setPadding(d(4), d(8), d(4), d(8))
+            })
+        } else {
+            for (item in filteredWs) {
+                val iUid = item.optString("item_uid")
+                val done = item.optBoolean("is_done", false)
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = UiKit.frostedSurfaceDrawable(context, p, if (done) p.emerald else p.cyan, 12, 0.10f)
+                    setPadding(d(10), d(9), d(10), d(9))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(7) }
+                }
+                if (targetKind == "todo") {
+                    row.addView(UiKit.iconSquareBtn(
+                        context,
+                        if (done) R.drawable.ic_check else R.drawable.ic_add,
+                        if (done) p.emerald else p.cardAlt,
+                        if (done) Color.BLACK else p.muted,
+                        30,
+                    ).apply {
+                        (layoutParams as LinearLayout.LayoutParams).rightMargin = d(10)
+                        setOnClickListener {
+                            toggleWorkspaceDone(item)
+                        }
+                    })
+                }
+                val info = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
+                    addView(TextView(context).apply {
+                        text = item.optString("title")
+                        textSize = 13.5f
+                        typeface = UiKit.fontBold(context)
+                        setTextColor(if (done) p.muted else p.text)
+                    })
+                    val sub = listOfNotNull(
+                        item.optString("body").takeIf { it.isNotBlank() },
+                        item.optString("due_date").takeIf { it.isNotBlank() }?.let { "Due: $it" },
+                    ).joinToString(" · ")
+                    if (sub.isNotBlank()) {
+                        addView(TextView(context).apply {
+                            text = sub
+                            textSize = 12f
+                            typeface = UiKit.fontRegular(context)
+                            setTextColor(p.muted)
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                    }
+                }
+                info.setOnClickListener { openWorkspaceItemDialog(kind = targetKind, existing = item) }
+                row.addView(info)
+                row.addView(UiKit.iconSquareBtn(context, R.drawable.ic_delete, p.cardAlt, p.rose, 30).apply {
+                    setOnClickListener { deleteWorkspaceItem(iUid) }
+                })
+                wsCol.addView(row)
+            }
+        }
+        wsCard.addView(wsCol)
+        col.addView(wsCard)
+
+        // Assigned Tasks Section
         val tCard = UiKit.card(context, p, 16).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2320,15 +3230,15 @@ class CustomerVaultPresenter(
             setPadding(d(16), d(14), d(16), d(14))
         }
         tCol.addView(TextView(context).apply {
-            text = "My Assigned Tasks"
+            text = "Assigned Tasks"
             textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(context)
             setTextColor(p.text)
             setPadding(0, 0, 0, d(8))
         })
         val tasksArr = ledger.optJSONArray("tasks") ?: JSONArray()
         if (tasksArr.length() == 0) {
-            tCol.addView(TextView(context).apply { text = "No tasks assigned yet."; setTextColor(p.muted) })
+            tCol.addView(TextView(context).apply { text = "No assigned tasks."; setTextColor(p.muted) })
         } else {
             for (i in 0 until tasksArr.length()) {
                 val t = tasksArr.getJSONObject(i)
@@ -2344,11 +3254,11 @@ class CustomerVaultPresenter(
                     addView(TextView(context).apply {
                         text = t.optString("title")
                         setTextColor(p.text)
-                        typeface = Typeface.DEFAULT_BOLD
+                        typeface = UiKit.fontBold(context)
                     })
                     addView(TextView(context).apply {
                         val amt = t.optDouble("total_payable", t.optDouble("amount", 0.0))
-                        text = "Due: ${t.optString("due_date", "—").ifBlank { "—" }}  •  ₹%.2f".format(amt)
+                        text = "Due: ${t.optString("due_date", "—").ifBlank { "—" }} · ₹%.2f".format(amt)
                         textSize = 12f
                         setTextColor(p.muted)
                     })
@@ -2361,7 +3271,7 @@ class CustomerVaultPresenter(
         tCard.addView(tCol)
         col.addView(tCard)
 
-        // Payments Section
+        // Payments History Card
         val payCard = UiKit.card(context, p, 16)
         val payCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -2370,7 +3280,7 @@ class CustomerVaultPresenter(
         payCol.addView(TextView(context).apply {
             text = "Payment History"
             textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(context)
             setTextColor(p.text)
             setPadding(0, 0, 0, d(8))
         })
@@ -2382,8 +3292,9 @@ class CustomerVaultPresenter(
                 val py = paysArr.getJSONObject(i)
                 payCol.addView(TextView(context).apply {
                     val dt = py.optString("paid_date").ifBlank { py.optString("created_at").take(10) }
-                    text = "₹%.2f  •  %s  (%s)".format(py.optDouble("amount", 0.0), py.optString("note", "Payment").ifBlank { "Payment" }, dt)
+                    text = "₹%.2f · %s (%s)".format(py.optDouble("amount", 0.0), py.optString("note", "Payment").ifBlank { "Payment" }, dt)
                     textSize = 13f
+                    typeface = UiKit.fontRegular(context)
                     setTextColor(p.text)
                     setPadding(0, d(5), 0, d(5))
                 })
@@ -2394,6 +3305,91 @@ class CustomerVaultPresenter(
 
         scroll.addView(col)
         return scroll
+    }
+
+    private fun openWorkspaceItemDialog(kind: String, existing: JSONObject? = null) {
+        val p = palette
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val (tTil, tEd) = UiKit.inputBox(context, p, if (kind == "todo") "Task Title" else "Note Title", existing?.optString("title").orEmpty())
+        val (bTil, bEd) = UiKit.inputBox(context, p, if (kind == "todo") "Details (optional)" else "Write encrypted note...", existing?.optString("body").orEmpty())
+        bEd.minLines = if (kind == "note") 3 else 1
+        box.addView(tTil)
+        box.addView(bTil)
+        var dueEd: android.widget.EditText? = null
+        if (kind == "todo") {
+            val (dTil, dEd) = UiKit.inputBox(context, p, "Due Date (optional)", existing?.optString("due_date").orEmpty())
+            dEd.setOnClickListener { showDatePicker(dEd) }
+            dueEd = dEd
+            box.addView(dTil)
+        }
+
+        UiKit.frostedDialog(
+            context,
+            p,
+            if (existing == null) (if (kind == "todo") "Add To-Do Task" else "Add Encrypted Note") else "Edit Item",
+            box,
+            listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Save", p.cyan) {
+                    val title = tEd.text?.toString()?.trim().orEmpty()
+                    if (title.isEmpty()) return@FrostedAction
+                    scope.launch {
+                        try {
+                            val arr = withContext(Dispatchers.IO) {
+                                api.upsertWorkspaceItem(
+                                    itemUid = existing?.optString("item_uid").orEmpty(),
+                                    kind = kind,
+                                    title = title,
+                                    body = bEd.text?.toString().orEmpty(),
+                                    isDone = existing?.optBoolean("is_done", false) ?: false,
+                                    dueDate = dueEd?.text?.toString().orEmpty(),
+                                )
+                            }
+                            cache.saveWorkspaceItems(userIdKey(), arr)
+                            workspaceItems = (0 until arr.length()).map { arr.getJSONObject(it) }
+                            renderCurrentTab()
+                        } catch (ex: Exception) {
+                            toast("Save failed: ${ex.message}")
+                        }
+                    }
+                },
+            ),
+        )
+    }
+
+    private fun toggleWorkspaceDone(item: JSONObject) {
+        scope.launch {
+            try {
+                val arr = withContext(Dispatchers.IO) {
+                    api.upsertWorkspaceItem(
+                        itemUid = item.optString("item_uid"),
+                        kind = "todo",
+                        title = item.optString("title"),
+                        body = item.optString("body"),
+                        isDone = !item.optBoolean("is_done", false),
+                        dueDate = item.optString("due_date"),
+                    )
+                }
+                cache.saveWorkspaceItems(userIdKey(), arr)
+                workspaceItems = (0 until arr.length()).map { arr.getJSONObject(it) }
+                renderCurrentTab()
+            } catch (ex: Exception) {
+                toast("Update failed: ${ex.message}")
+            }
+        }
+    }
+
+    private fun deleteWorkspaceItem(itemUid: String) {
+        scope.launch {
+            try {
+                val arr = withContext(Dispatchers.IO) { api.deleteWorkspaceItem(itemUid) }
+                cache.saveWorkspaceItems(userIdKey(), arr)
+                workspaceItems = (0 until arr.length()).map { arr.getJSONObject(it) }
+                renderCurrentTab()
+            } catch (ex: Exception) {
+                toast("Delete failed: ${ex.message}")
+            }
+        }
     }
 
     private fun showDatePicker(target: android.widget.EditText) {
@@ -2412,6 +3408,4 @@ class CustomerVaultPresenter(
     }
 
     private fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

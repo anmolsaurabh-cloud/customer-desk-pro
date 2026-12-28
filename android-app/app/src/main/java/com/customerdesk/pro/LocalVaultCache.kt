@@ -324,4 +324,14 @@ class LocalVaultCache(context: Context) {
         }
         return stored == sha256("${userId.uppercase()}|$folderName|$password")
     }
+
+    // ── AES-256-GCM Encrypted Personal Notes & To-Dos ───────────────────────
+
+    fun saveWorkspaceItems(userId: String, items: JSONArray) {
+        val uid = userId.trim().uppercase().ifBlank { "USER" }
+        saveJsonArray("workspace_$uid", items)
+    }
+
+    fun loadWorkspaceItems(userId: String): JSONArray =
+        loadJsonArray("workspace_${userId.trim().uppercase().ifBlank { "USER" }}") ?: JSONArray()
 }

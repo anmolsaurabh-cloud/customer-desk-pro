@@ -223,6 +223,20 @@ class PortalDatabase:
                     k TEXT PRIMARY KEY,
                     v TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS customer_workspace_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    item_uid TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL DEFAULT 'note',
+                    title_enc TEXT NOT NULL,
+                    body_enc TEXT DEFAULT '',
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    due_date TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+                );
                 """
             )
             for col_sql in (
@@ -531,6 +545,7 @@ class PortalDatabase:
             "ledger": ledger,
             "categories": [str(r["name"]) for r in cat_rows],
             "sub_categories": self.list_customer_sub_categories_map(cid),
+            "workspace_items": self.list_workspace_items(cid),
         }
         return self._cache_set(ckey, res)
 
@@ -1168,6 +1183,133 @@ class PortalDatabase:
                 (tg_primary_file_id or "", tg_backup_file_id or "", doc_uid),
             )
         self._cache_invalidate("docs:", "cust_boot:")
+
+    def replace_document_content(
+        self,
+        customer_id: int,
+        doc_uid: str,
+        *,
+        ext: str,
+        original_name: str,
+        size_bytes: int,
+        title: str | None = None,
+        category: str | None = None,
+        sub_category: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Overwrite stored file metadata in-place and bump version cleanly."""
+        cid = int(customer_id)
+        doc = self.get_document_for_customer(cid, doc_uid)
+        if not doc:
+            return None
+        safe_orig = sanitize_filename(original_name or doc["original_name"])
+        stored_name = f"{doc['doc_uid']}{ext}"
+        new_title = sanitize_plain_text(title, max_len=120) if (title and title.strip()) else doc["title"]
+        new_cat = sanitize_plain_text(category, max_len=40) if (category and category.strip()) else doc["category"]
+        new_sub = sanitize_plain_text(sub_category, max_len=40) if sub_category is not None else doc.get("sub_category", "")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE documents
+                SET title = ?, category = ?, sub_category = ?, original_name = ?, stored_name = ?, ext = ?,
+                    size_bytes = ?, version_num = COALESCE(version_num, 1) + 1
+                WHERE customer_id = ? AND doc_uid = ?
+                """,
+                (new_title, new_cat, new_sub, safe_orig, stored_name, ext, int(size_bytes), cid, doc["doc_uid"]),
+            )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{cid}", f"docs:{cid}")
+        return self.get_document_for_customer(cid, doc["doc_uid"])
+
+    # ── Encrypted Personal Notes & To-Do Tasks ─────────────────────────────
+
+    def list_workspace_items(self, customer_id: int) -> list[dict[str, Any]]:
+        cid = int(customer_id)
+        ctx = f"ws:{cid}"
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM customer_workspace_items WHERE customer_id = ? ORDER BY updated_at DESC, id DESC",
+                (cid,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "item_uid": str(r["item_uid"]),
+                    "kind": str(r["kind"]),
+                    "title": self._dec_pii(str(r["title_enc"] or ""), ctx),
+                    "body": self._dec_pii(str(r["body_enc"] or ""), ctx),
+                    "is_done": bool(r["is_done"]),
+                    "due_date": str(r["due_date"] or ""),
+                    "updated_at": str(r["updated_at"]),
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return out
+
+    def upsert_workspace_item(
+        self,
+        customer_id: int,
+        *,
+        item_uid: str = "",
+        kind: str = "note",
+        title: str = "",
+        body: str = "",
+        is_done: bool = False,
+        due_date: str = "",
+    ) -> dict[str, Any]:
+        cid = int(customer_id)
+        clean_kind = "todo" if str(kind).strip().lower() == "todo" else "note"
+        clean_title = sanitize_plain_text(title, max_len=160)
+        if not clean_title:
+            raise ValueError("Title cannot be empty.")
+        clean_body = sanitize_plain_text(body, max_len=4000)
+        clean_due = sanitize_plain_text(due_date, max_len=24)
+        now = utc_now_iso()
+        ctx = f"ws:{cid}"
+        uid = sanitize_plain_text(item_uid, max_len=40).upper() or f"WS-{secrets.token_hex(5).upper()}"
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM customer_workspace_items WHERE customer_id = ? AND item_uid = ?",
+                (cid, uid),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE customer_workspace_items
+                    SET kind = ?, title_enc = ?, body_enc = ?, is_done = ?, due_date = ?, updated_at = ?
+                    WHERE customer_id = ? AND item_uid = ?
+                    """,
+                    (clean_kind, self._enc_pii(clean_title, ctx), self._enc_pii(clean_body, ctx), 1 if is_done else 0, clean_due, now, cid, uid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO customer_workspace_items
+                    (customer_id, item_uid, kind, title_enc, body_enc, is_done, due_date, updated_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, uid, clean_kind, self._enc_pii(clean_title, ctx), self._enc_pii(clean_body, ctx), 1 if is_done else 0, clean_due, now, now),
+                )
+        self._cache_invalidate(f"cust_boot:{cid}")
+        return {
+            "item_uid": uid,
+            "kind": clean_kind,
+            "title": clean_title,
+            "body": clean_body,
+            "is_done": bool(is_done),
+            "due_date": clean_due,
+            "updated_at": now,
+        }
+
+    def delete_workspace_item(self, customer_id: int, item_uid: str) -> bool:
+        cid = int(customer_id)
+        uid = sanitize_plain_text(item_uid, max_len=40).upper()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM customer_workspace_items WHERE customer_id = ? AND item_uid = ?",
+                (cid, uid),
+            )
+        self._cache_invalidate(f"cust_boot:{cid}")
+        return cur.rowcount > 0
 
     def update_customer_by_admin(
         self,

@@ -254,7 +254,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Admin authentication required."})
             return None
         if not adm.get("is_owner"):
-            self._send_json(403, {"ok": False, "error": "Only Owner (ADMIN-2) has permission for this action."})
+            self._send_json(403, {"ok": False, "error": "Owner permission is required for this action."})
             return None
         return adm
 
@@ -285,7 +285,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "customer-desk-portal",
-                    "version": "4.0.0",
+                    "version": "4.1.0",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -297,7 +297,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "public_register_enabled": ALLOW_PUBLIC_REGISTER,
-                    "version": "4.0.0",
+                    "version": "4.1.0",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -308,7 +308,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "version": "4.0.0",
+                    "version": "4.1.0",
                     "themes": [
                         {"id": "frost-obsidian", "name": "Frost Obsidian", "dark": True},
                         {"id": "crystal-mist", "name": "Crystal Mist", "dark": False},
@@ -360,9 +360,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Customer not found"})
                 return
             boot["ok"] = True
-            boot["version"] = "4.0.0"
+            boot["version"] = "4.1.0"
             boot["encryption"] = encryption_backend_info()
             self._send_json(200, boot)
+            return
+
+        if path == "/api/me/workspace-items":
+            cust = self._require_customer()
+            if not cust:
+                return
+            self._send_json(200, {"ok": True, "items": PORTAL_DB.list_workspace_items(cust["id"])})
             return
 
         if path == "/api/me":
@@ -603,7 +610,7 @@ class PortalHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/register":
             if not ALLOW_PUBLIC_REGISTER:
-                self._send_json(403, {"ok": False, "error": "Self-registration is disabled for security. Contact Admin (ADMIN-2) to assign your User ID and Password."})
+                self._send_json(403, {"ok": False, "error": "Self-registration is currently disabled. Please contact support for account creation."})
                 return
             ip = self._client_ip()
             if not RECOVERY_LIMITER.is_allowed(f"reg:{ip}"):
@@ -659,7 +666,46 @@ class PortalHandler(BaseHTTPRequestHandler):
                 detail=f"Phone: {phone or 'N/A'}",
                 ip_addr=ip,
             )
-            self._send_json(200, {"ok": True, "message": "Reset request logged for Admin. Contact ADMIN-2 to reset your password."})
+            self._send_json(200, {"ok": True, "message": "Password reset request submitted. Support will assist you shortly."})
+            return
+
+        if path == "/api/auth/unified-recover":
+            ip = self._client_ip()
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                acc_id = sanitize_plain_text(body.get("account_id", ""), max_len=40)
+                proof = str(body.get("proof", "")).strip()
+                new_pw = str(body.get("new_password", "") or "")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            ip_key = f"rec_ip:{ip}"
+            acct_key = f"rec_u:{acc_id.upper()}" if acc_id else ""
+            if not RECOVERY_LIMITER.is_allowed(ip_key, acct_key):
+                self._send_json(429, {"ok": False, "error": "Too many recovery attempts. Please wait a few minutes."})
+                return
+            if not acc_id:
+                self._send_json(400, {"ok": False, "error": "Account ID is required."})
+                return
+            if new_pw and proof:
+                try:
+                    validate_password_strength(new_pw)
+                    if PORTAL_DB.recover_admin_password(acc_id, proof, new_pw):
+                        RECOVERY_LIMITER.reset(ip_key, acct_key)
+                        self._send_json(200, {"ok": True, "reset": True, "message": "Password updated successfully. You may now sign in."})
+                        return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+            RECOVERY_LIMITER.record_failure(ip_key, acct_key)
+            PORTAL_DB.log_audit(
+                customer_id=None,
+                user_id=acc_id,
+                action="password_reset_request",
+                detail=f"Contact/Proof provided ({len(proof)} chars)",
+                ip_addr=ip,
+            )
+            self._send_json(200, {"ok": True, "reset": False, "message": "Recovery request received. If your backup key was valid or after verification, access will be restored."})
             return
 
         if path == "/api/auth/login":
@@ -852,6 +898,27 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/me/workspace-items":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=32_768)
+                item = PORTAL_DB.upsert_workspace_item(
+                    cust["id"],
+                    item_uid=str(body.get("item_uid", "")),
+                    kind=str(body.get("kind", "note")),
+                    title=str(body.get("title", "")),
+                    body=str(body.get("body", "")),
+                    is_done=bool(body.get("is_done", False)),
+                    due_date=str(body.get("due_date", "")),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "item": item, "items": PORTAL_DB.list_workspace_items(cust["id"])})
+            return
+
         if path == "/api/me/photo":
             cust = self._require_customer()
             if not cust:
@@ -902,6 +969,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                 crop_pct = None
                 if isinstance(crop_raw, list) and len(crop_raw) == 4:
                     crop_pct = (float(crop_raw[0]), float(crop_raw[1]), float(crop_raw[2]), float(crop_raw[3]))
+                quad_raw = body.get("quad_pct")
+                quad_pct = None
+                if isinstance(quad_raw, list) and len(quad_raw) == 4:
+                    quad_pct = [(float(pt[0]), float(pt[1])) for pt in quad_raw]
+                save_mode = str(body.get("save_mode", "new_version")).strip().lower()
+                if save_mode not in ("replace", "new_version", "new_file"):
+                    save_mode = "new_version"
+                custom_title = str(body.get("new_title", "") or "").strip()
+                dest_cat = str(body.get("category", doc["category"]) or doc["category"]).strip() or doc["category"]
+                dest_sub = str(body.get("sub_category", doc.get("sub_category", "")) or "").strip()
                 src_bytes = HYBRID_STORAGE.retrieve(
                     customer_id=cust["id"],
                     stored_name=doc["stored_name"],
@@ -918,6 +995,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     rotate_deg=rotate_deg,
                     target_kb=target_kb,
                     crop_pct=crop_pct,
+                    quad_pct=quad_pct,
                     brightness=brightness,
                     contrast=contrast,
                     saturation=saturation,
@@ -928,21 +1006,38 @@ class PortalHandler(BaseHTTPRequestHandler):
                 base_stem = Path(doc["original_name"]).stem
                 new_ver_num = int(doc.get("version_num", 1)) + 1
                 new_filename = f"{base_stem}_v{new_ver_num}{new_ext}"
-                new_doc = PORTAL_DB.add_document(
-                    customer_id=cust["id"],
-                    title=f"{doc['title']} (v{new_ver_num})",
-                    category=doc["category"],
-                    original_name=new_filename,
-                    ext=new_ext,
-                    data=out_bytes,
-                    uploaded_by="customer_studio",
-                )
-                new_doc = PORTAL_DB.update_document_meta(
-                    new_doc["doc_uid"],
-                    sub_category=doc.get("sub_category", ""),
-                    issue_date=doc.get("issue_date", ""),
-                    expiry_date=doc.get("expiry_date", ""),
-                ) or new_doc
+                if save_mode == "replace":
+                    old_path = PORTAL_DB.get_document_path(cust["id"], doc)
+                    target_title = custom_title or doc["title"]
+                    new_doc = PORTAL_DB.replace_document_content(
+                        cust["id"],
+                        doc_uid,
+                        ext=new_ext,
+                        original_name=new_filename,
+                        size_bytes=len(out_bytes),
+                        title=target_title,
+                        category=dest_cat,
+                        sub_category=dest_sub,
+                    ) or doc
+                    if old_path and old_path.name != new_doc["stored_name"]:
+                        try:
+                            old_path.unlink()
+                        except OSError:
+                            pass
+                else:
+                    target_title = custom_title or (doc["title"] if save_mode == "new_version" else f"{doc['title']} Copy")
+                    new_doc = PORTAL_DB.add_document(
+                        customer_id=cust["id"],
+                        title=target_title,
+                        category=dest_cat,
+                        original_name=new_filename,
+                        ext=new_ext,
+                        data=out_bytes,
+                        uploaded_by="customer_studio",
+                        sub_category=dest_sub,
+                        issue_date=doc.get("issue_date", ""),
+                        expiry_date=doc.get("expiry_date", ""),
+                    )
 
                 def _on_proc_tg(f1: str, f2: str, duid: str = new_doc["doc_uid"]) -> None:
                     PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
@@ -966,10 +1061,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                 customer_id=cust["id"],
                 user_id=cust["user_id"],
                 action="studio_process",
-                detail=f"{doc_uid} -> {new_doc['doc_uid']} ({out_fmt}, rot={rotate_deg}, kb={target_kb})",
+                detail=f"{doc_uid} -> {new_doc['doc_uid']} ({save_mode}, {out_fmt})",
                 ip_addr=self._client_ip(),
             )
-            self._send_json(201, {"ok": True, "document": new_doc})
+            self._send_json(200 if save_mode == "replace" else 201, {"ok": True, "document": new_doc})
             return
 
         if path == "/api/documents/upload":
@@ -1500,10 +1595,10 @@ class PortalHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body(max_bytes=32_768)
                 if "user_id" in body and str(body.get("user_id", "")).strip().upper() != cust["user_id"].upper():
-                    self._send_json(403, {"ok": False, "error": "Username cannot be changed by customer. Only ADMIN-2 can assign or change User ID."})
+                    self._send_json(403, {"ok": False, "error": "User ID cannot be changed from profile settings. Contact support for assistance."})
                     return
                 if "username" in body and str(body.get("username", "")).strip().upper() != cust["user_id"].upper():
-                    self._send_json(403, {"ok": False, "error": "Username cannot be changed by customer. Only ADMIN-2 can assign or change User ID."})
+                    self._send_json(403, {"ok": False, "error": "User ID cannot be changed from profile settings. Contact support for assistance."})
                     return
                 updated = PORTAL_DB.update_customer_profile_self(
                     cust["id"],
@@ -1601,6 +1696,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path.startswith("/api/me/workspace-items/"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            item_uid = urllib.parse.unquote(path[len("/api/me/workspace-items/") :]).strip("/")
+            ok = PORTAL_DB.delete_workspace_item(cust["id"], item_uid)
+            if not ok:
+                self._send_json(404, {"ok": False, "error": "Item not found"})
+                return
+            self._send_json(200, {"ok": True, "items": PORTAL_DB.list_workspace_items(cust["id"])})
+            return
 
         if path.startswith("/api/me/categories/"):
             cust = self._require_customer()

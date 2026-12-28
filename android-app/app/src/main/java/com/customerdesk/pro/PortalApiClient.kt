@@ -21,7 +21,7 @@ class PortalApiClient(
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/4.0"
+        private const val USER_AGENT = "CustomerDeskPro-Android/4.1"
     }
 
     data class ApkReleaseInfo(
@@ -191,6 +191,15 @@ class PortalApiClient(
         return AuthResult("customer", tok, res.getJSONObject("customer"))
     }
 
+    fun unifiedRecover(accountId: String, proof: String, newPassword: String = ""): Pair<Boolean, String> {
+        val body = JSONObject()
+            .put("account_id", accountId.trim())
+            .put("proof", proof.trim())
+            .put("new_password", newPassword)
+        val res = request("POST", "/api/auth/unified-recover", body, auth = false)
+        return res.optBoolean("reset", false) to res.optString("message", "Recovery request submitted.")
+    }
+
     fun forgotPassword(userId: String, phone: String): String {
         val res = request(
             "POST",
@@ -223,7 +232,7 @@ class PortalApiClient(
     }
 
     fun checkLatestApkReleaseDetailed(
-        currentVersion: String = "4.0.0",
+        currentVersion: String = "4.1.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): ApkReleaseInfo? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
@@ -274,7 +283,7 @@ class PortalApiClient(
     }
 
     fun checkLatestApkRelease(
-        currentVersion: String = "4.0.0",
+        currentVersion: String = "4.1.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): Pair<String, String>? {
         val rel = checkLatestApkReleaseDetailed(currentVersion, repo) ?: return null
@@ -424,12 +433,40 @@ class PortalApiClient(
         return res.getJSONObject("document")
     }
 
+    fun getWorkspaceItems(): JSONArray = request("GET", "/api/me/workspace-items", auth = true).getJSONArray("items")
+
+    fun upsertWorkspaceItem(
+        itemUid: String = "",
+        kind: String,
+        title: String,
+        body: String = "",
+        isDone: Boolean = false,
+        dueDate: String = "",
+    ): JSONArray {
+        val payload = JSONObject()
+            .put("item_uid", itemUid)
+            .put("kind", kind)
+            .put("title", title.trim())
+            .put("body", body.trim())
+            .put("is_done", isDone)
+            .put("due_date", dueDate.trim())
+        return request("POST", "/api/me/workspace-items", payload, auth = true).getJSONArray("items")
+    }
+
+    fun deleteWorkspaceItem(itemUid: String): JSONArray =
+        request("DELETE", "/api/me/workspace-items/$itemUid", auth = true).getJSONArray("items")
+
     fun processStudioDocument(
         docUid: String,
         format: String,
         rotateDeg: Int,
         targetKb: Int?,
         cropPct: FloatArray?,
+        quadPct: List<Pair<Float, Float>>? = null,
+        saveMode: String = "new_version",
+        newTitle: String = "",
+        category: String = "",
+        subCategory: String = "",
         brightness: Double,
         contrast: Double,
         saturation: Double,
@@ -440,6 +477,10 @@ class PortalApiClient(
         val body = JSONObject()
             .put("format", format)
             .put("rotate_deg", rotateDeg)
+            .put("save_mode", saveMode)
+            .put("new_title", newTitle.trim())
+            .put("category", category.trim())
+            .put("sub_category", subCategory.trim())
             .put("brightness", brightness)
             .put("contrast", contrast)
             .put("saturation", saturation)
@@ -452,6 +493,11 @@ class PortalApiClient(
                 "crop_pct",
                 JSONArray().put(cropPct[0].toDouble()).put(cropPct[1].toDouble()).put(cropPct[2].toDouble()).put(cropPct[3].toDouble()),
             )
+        }
+        if (quadPct != null && quadPct.size == 4) {
+            val qArr = JSONArray()
+            quadPct.forEach { (qx, qy) -> qArr.put(JSONArray().put(qx.toDouble()).put(qy.toDouble())) }
+            body.put("quad_pct", qArr)
         }
         return request("POST", "/api/documents/$docUid/process", body, auth = true, timeoutMs = 60_000)
             .getJSONObject("document")

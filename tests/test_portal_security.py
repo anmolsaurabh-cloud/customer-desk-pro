@@ -544,7 +544,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         # Runtime config, patch manifest & static JS modules (without traversal)
         code, cfg, _ = self.http.request("GET", "/api/auth/config")
         self.assertEqual(code, 200)
-        self.assertEqual(cfg.get("version"), "4.0.0")
+        self.assertEqual(cfg.get("version"), "4.1.0")
 
         code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
         self.assertEqual(code, 200)
@@ -620,6 +620,111 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
             json_body={"category": "ID Proof", "name": "ForbiddenGlobal"},
         )
         self.assertEqual(code, 403)
+
+    def test_05_v41_perspective_replace_notes_todos_and_unified_recover(self) -> None:
+        from portal import doc_processor
+
+        # Pure-Pillow 4-corner perspective warp test
+        src_png = _tiny_png_bytes()
+        warped, ext = doc_processor.process_image_document(
+            src_png,
+            output_format="png",
+            quad_pct=[(10.0, 10.0), (90.0, 15.0), (88.0, 90.0), (8.0, 85.0)],
+        )
+        self.assertEqual(ext, ".png")
+        self.assertGreater(len(warped), 20)
+
+        # Login CUST-V4A for Studio save modes & Encrypted Notes / To-Do tests
+        code, login_a, _ = self.http.request("POST", "/api/auth/login", json_body={"user_id": "CUST-V4A", "password": "PassUser400"})
+        self.assertEqual(code, 200)
+        tok = login_a["token"]
+
+        png_b64 = base64.b64encode(src_png).decode("ascii")
+        code, up_doc, _ = self.http.request(
+            "POST",
+            "/api/documents/upload",
+            token=tok,
+            json_body={"title": "Skewed Bill", "category": "Finance", "filename": "bill.png", "content_base64": png_b64},
+        )
+        self.assertEqual(code, 201)
+        doc_uid = up_doc["document"]["doc_uid"]
+
+        # Studio replace mode with quad_pct keeps doc_uid and bumps version
+        code, rep_res, _ = self.http.request(
+            "POST",
+            f"/api/documents/{doc_uid}/process",
+            token=tok,
+            json_body={
+                "format": "jpg",
+                "save_mode": "replace",
+                "new_title": "Aligned Receipt",
+                "category": "Finance",
+                "quad_pct": [[5, 5], [95, 10], [90, 95], [8, 90]],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(rep_res["document"]["doc_uid"], doc_uid)
+        self.assertEqual(rep_res["document"]["title"], "Aligned Receipt")
+        self.assertEqual(rep_res["document"]["version_num"], 2)
+
+        # Studio new_file mode saves separate document cleanly
+        code, nf_res, _ = self.http.request(
+            "POST",
+            f"/api/documents/{doc_uid}/process",
+            token=tok,
+            json_body={"format": "png", "save_mode": "new_file", "new_title": "Archive Copy", "category": "General"},
+        )
+        self.assertEqual(code, 201)
+        self.assertNotEqual(nf_res["document"]["doc_uid"], doc_uid)
+        self.assertEqual(nf_res["document"]["title"], "Archive Copy")
+
+        # Encrypted Notes & To-Do items stored encrypted in SQLite
+        code, ws_add, _ = self.http.request(
+            "POST",
+            "/api/me/workspace-items",
+            token=tok,
+            json_body={"kind": "note", "title": "Secret Vault PIN Note", "body": "Lock pin reminder xyz987"},
+        )
+        self.assertEqual(code, 200)
+        note_uid = ws_add["item"]["item_uid"]
+        code, todo_add, _ = self.http.request(
+            "POST",
+            "/api/me/workspace-items",
+            token=tok,
+            json_body={"kind": "todo", "title": "Renew Insurance", "is_done": False, "due_date": "2027-01-15"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(len(todo_add["items"]), 2)
+
+        with contextlib.closing(sqlite3.connect(self.data_dir / "portal.db")) as conn:
+            row = conn.execute("SELECT title_enc, body_enc FROM customer_workspace_items WHERE item_uid = ?", (note_uid,)).fetchone()
+            self.assertTrue(str(row[0]).startswith("enc:CDP2:"))
+            self.assertNotIn("xyz987", str(row[1]))
+
+        code, boot, _ = self.http.request("GET", "/api/customer/bootstrap", token=tok)
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(boot.get("workspace_items", [])), 2)
+
+        code, del_ws, _ = self.http.request("DELETE", f"/api/me/workspace-items/{note_uid}", token=tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(del_ws["items"]), 1)
+
+        # Unified recovery resets rotated ADMIN-1 silently without exposing role hints
+        code, rec_ok, _ = self.http.request(
+            "POST",
+            "/api/auth/unified-recover",
+            json_body={"account_id": "ADMIN-1", "proof": "A1-PRIVATE-REC-9911", "new_password": "Admin1Recovered!9"},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(rec_ok.get("reset"))
+        code, rec_cust, _ = self.http.request(
+            "POST",
+            "/api/auth/unified-recover",
+            json_body={"account_id": "CUST-V4A", "proof": "+919999999999"},
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(rec_cust.get("reset"))
+        self.assertNotIn("ADMIN", rec_cust.get("message", ""))
 
 
 class _InstantStubHandler(BaseHTTPRequestHandler):

@@ -22,7 +22,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,12 +32,8 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Customer Desk Pro — Unified Android App (v2.6.0).
- * Full access for ALL 3 roles:
- * - Customer Vault (Documents, Folders w/ Locks, 3D ID Card, Full Mobile Studio, Billing)
- * - ADMIN-1 Support (+New Customer, Upload Doc, Trash 30 Days, Password Unlock Vault, Tasks, Payments)
- * - ADMIN-2 Master Owner (2nd Master Password 2FA, Direct Open Vault, Edit/Reset PW, Manage Admins, Categories, 5 Themes)
- * Automatically requests runtime Storage/Media & Camera permissions cleanly.
+ * Customer Desk Pro — Unified Android App (v4.1.0).
+ * Automatically adapts workspace capabilities based on authenticated credentials.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -189,7 +184,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // AUTH SCREEN (Unified Login for Customer, ADMIN-1 & ADMIN-2 + Registration)
+    // AUTH SCREEN (Unified Sign In / Sign Up & Recovery)
     // ══════════════════════════════════════════════════════════════════════════
 
     private fun showLoginScreen() {
@@ -202,36 +197,72 @@ class MainActivity : AppCompatActivity() {
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(d(22), d(24), d(22), d(32))
+            setPadding(d(22), d(16), d(22), d(32))
         }
+
+        // Minimal top-right Theme & Menu controls (no clutter)
+        val topUtilRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+        }
+        topUtilRow.addView(UiKit.iconSquareBtn(this, R.drawable.ic_action_theme, p.cardAlt, p.amber, 38).apply {
+            (layoutParams as LinearLayout.LayoutParams).rightMargin = d(8)
+            setOnClickListener {
+                UiKit.showThemePickerDialog(this@MainActivity, p, cache.themeName) { key ->
+                    cache.themeName = key
+                    showLoginScreen()
+                }
+            }
+        })
+        topUtilRow.addView(UiKit.iconSquareBtn(this, R.drawable.ic_more_vert, p.cardAlt, p.text, 38).apply {
+            setOnClickListener { anchor ->
+                val menuItems = mutableListOf(
+                    UiKit.FrostedMenuItem(1, "About App", R.drawable.ic_shield_lock, p.cyan),
+                    UiKit.FrostedMenuItem(2, "Check Updates", R.drawable.ic_download, p.emerald),
+                    UiKit.FrostedMenuItem(3, "Connection Settings", R.drawable.ic_nav_settings, p.indigo),
+                )
+                if (!hasAllPermissions()) {
+                    menuItems.add(UiKit.FrostedMenuItem(4, "Grant Permissions", R.drawable.ic_check, p.amber))
+                }
+                UiKit.showFrostedMenu(anchor, p, menuItems) { id ->
+                    when (id) {
+                        1 -> UiKit.showAboutDialog(this@MainActivity, p, InAppUpdater.CURRENT_APP_VERSION)
+                        2 -> InAppUpdater.checkAndPrompt(this@MainActivity, uiScope, api, p) {
+                            Toast.makeText(this@MainActivity, it, Toast.LENGTH_SHORT).show()
+                        }
+                        3 -> openServerUrlDialog()
+                        4 -> requestMissingRuntimePermissions()
+                    }
+                }
+            }
+        })
+        outer.addView(topUtilRow)
 
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher_cdp)
             layoutParams = LinearLayout.LayoutParams(d(76), d(76)).apply { bottomMargin = d(10) }
         }
         outer.addView(logo)
-        outer.addView(UiKit.badge(this, "AES-256-GCM • v4.0", p.cyan, p).apply {
+        outer.addView(UiKit.badge(this, "v${InAppUpdater.CURRENT_APP_VERSION}", p.cyan, p).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(8) }
+            ).apply { bottomMargin = d(10) }
         })
         outer.addView(TextView(this).apply {
             text = "Customer Desk Pro"
-            textSize = 24f
+            textSize = 23f
             typeface = UiKit.fontBold(this@MainActivity)
             setTextColor(p.text)
-        })
-        outer.addView(TextView(this).apply {
-            text = "Frosted Digital Vault & Identity Studio"
-            textSize = 13f
-            typeface = UiKit.fontRegular(this@MainActivity)
-            setTextColor(p.muted)
-            setPadding(0, d(3), 0, d(18))
+            setPadding(0, 0, 0, d(18))
         })
 
-        // Auth Card
-        val card = UiKit.card(this, p, 20).apply {
+        // Auth Frosted Card (Side-by-side Sign In | Sign Up)
+        val card = UiKit.card(this, p, 22).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -239,25 +270,62 @@ class MainActivity : AppCompatActivity() {
         }
         val cCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(18), d(20), d(18), d(20))
+            setPadding(d(18), d(18), d(18), d(20))
         }
-        cCol.addView(TextView(this).apply {
-            text = "Sign In"
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(p.text)
-            setPadding(0, 0, 0, d(12))
-        })
 
-        val (uTil, uEd) = UiKit.inputBox(this, p, "User ID (Customer, ADMIN-1 or ADMIN-2)")
+        var isSignUpMode = false
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(14) }
+        }
+        lateinit var tabSignInBtn: TextView
+        lateinit var tabSignUpBtn: TextView
+        val signInForm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val signUpForm = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        fun syncAuthMode() {
+            signInForm.visibility = if (!isSignUpMode) View.VISIBLE else View.GONE
+            signUpForm.visibility = if (isSignUpMode) View.VISIBLE else View.GONE
+            UiKit.stylePillBtn(tabSignInBtn, if (!isSignUpMode) p.cyan else p.cardAlt, if (!isSignUpMode) Color.WHITE else p.muted, compact = true)
+            UiKit.stylePillBtn(tabSignUpBtn, if (isSignUpMode) p.indigo else p.cardAlt, if (isSignUpMode) Color.WHITE else p.muted, compact = true)
+        }
+
+        tabSignInBtn = UiKit.pillBtn(this, "Sign In", p.cyan, Color.WHITE, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
+            setOnClickListener {
+                isSignUpMode = false
+                syncAuthMode()
+            }
+        }
+        tabSignUpBtn = UiKit.pillBtn(this, "Sign Up", p.cardAlt, p.muted, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                isSignUpMode = true
+                syncAuthMode()
+            }
+        }
+        tabRow.addView(tabSignInBtn)
+        tabRow.addView(tabSignUpBtn)
+        cCol.addView(tabRow)
+        syncAuthMode()
+
+        // ── Sign In Tab Content ──
+        val (uTil, uEd) = UiKit.inputBox(this, p, "User ID")
         val (pTil, pEd) = UiKit.inputBox(this, p, "Password", password = true)
-        cCol.addView(uTil)
-        cCol.addView(pTil)
+        signInForm.addView(uTil)
+        signInForm.addView(pTil)
 
         val errBanner = TextView(this).apply {
             visibility = View.GONE
             setTextColor(p.rose)
             textSize = 13f
+            typeface = UiKit.fontRegular(this@MainActivity)
             background = UiKit.roundedBg(Color.argb(30, 251, 113, 133), p.rose, 10, 1, this@MainActivity)
             setPadding(d(12), d(10), d(12), d(10))
             layoutParams = LinearLayout.LayoutParams(
@@ -265,7 +333,6 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(10) }
         }
-        cCol.addView(errBanner)
 
         val progress = ProgressBar(this).apply {
             visibility = View.GONE
@@ -277,7 +344,6 @@ class MainActivity : AppCompatActivity() {
                 bottomMargin = d(8)
             }
         }
-        cCol.addView(progress)
 
         val loginBtn = UiKit.pillBtn(this, "Sign In Securely", p.cyan).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -289,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             val uid = uEd.text?.toString()?.trim().orEmpty()
             val pw = pEd.text?.toString().orEmpty()
             if (uid.isEmpty() || pw.isEmpty()) {
-                errBanner.text = "Enter User ID and Password."
+                errBanner.text = "Please enter your User ID and Password."
                 errBanner.visibility = View.VISIBLE
                 return@setOnClickListener
             }
@@ -321,66 +387,79 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        cCol.addView(loginBtn)
+        signInForm.addView(loginBtn)
 
-        // Registration (hidden unless server enables public signup) + Forgot PW Row
-        val subRow1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val forgotLink = TextView(this).apply {
+            text = "Forgot Password?"
+            textSize = 13f
+            typeface = UiKit.fontSemiBold(this@MainActivity)
+            setTextColor(p.cyan)
+            gravity = Gravity.CENTER
+            setPadding(d(8), d(6), d(8), d(4))
+            setOnClickListener { openForgotDialog() }
+        }
+        signInForm.addView(forgotLink)
+        cCol.addView(signInForm)
+
+        // ── Sign Up Tab Content ──
+        val (suUidTil, suUidEd) = UiKit.inputBox(this, p, "User ID")
+        val (suNameTil, suNameEd) = UiKit.inputBox(this, p, "Full Name")
+        val (suPhTil, suPhEd) = UiKit.inputBox(this, p, "Mobile Number")
+        val (suEmTil, suEmEd) = UiKit.inputBox(this, p, "Email (optional)")
+        val (suPwTil, suPwEd) = UiKit.inputBox(this, p, "Password (min 8 chars, upper, lower & digit)", password = true)
+        listOf(suUidTil, suNameTil, suPhTil, suEmTil, suPwTil).forEach { signUpForm.addView(it) }
+
+        val signUpBtn = UiKit.pillBtn(this, "Sign Up Securely", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(8) }
+            ).apply { topMargin = d(4) }
         }
-        val regBtn = UiKit.pillBtn(this, "Create Account", p.indigo, Color.WHITE, compact = true).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
-            setOnClickListener { openRegisterDialog() }
-        }
-        subRow1.addView(regBtn)
-        subRow1.addView(UiKit.pillBtn(this, "Forgot PW", p.cardAlt, p.text, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
-            setOnClickListener { openForgotDialog() }
-        })
-        subRow1.addView(UiKit.pillBtn(this, "Server URL", p.cardAlt, p.cyan, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { openServerUrlDialog() }
-        })
-        cCol.addView(subRow1)
-
-        uiScope.launch {
-            try {
-                val cfg = withContext(Dispatchers.IO) { api.fetchAuthConfig() }
-                if (cfg.optBoolean("public_register_enabled", false)) {
-                    regBtn.visibility = View.VISIBLE
-                }
-            } catch (_: Exception) {}
-        }
-
-        val subRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        subRow2.addView(UiKit.pillBtn(this, "Recover Admin PW", p.cardAlt, p.amber, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (!hasAllPermissions()) rightMargin = d(8)
+        signUpBtn.setOnClickListener {
+            val uid = suUidEd.text?.toString()?.trim().orEmpty()
+            val fname = suNameEd.text?.toString()?.trim().orEmpty()
+            val pw = suPwEd.text?.toString().orEmpty()
+            if (uid.isEmpty() || fname.isEmpty() || pw.length < 8) {
+                errBanner.text = "Enter User ID, Full Name, and a password of at least 8 characters."
+                errBanner.visibility = View.VISIBLE
+                return@setOnClickListener
             }
-            setOnClickListener { openAdminRecoverDialog() }
-        })
-        if (!hasAllPermissions()) {
-            subRow2.addView(UiKit.pillBtn(this, "Allow Files/Cam", p.emerald, Color.WHITE, compact = true).apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { requestMissingRuntimePermissions() }
-            })
+            errBanner.visibility = View.GONE
+            signUpBtn.isEnabled = false
+            progress.visibility = View.VISIBLE
+            uiScope.launch {
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        api.registerCustomer(
+                            uid,
+                            fname,
+                            suPhEd.text?.toString().orEmpty(),
+                            suEmEd.text?.toString().orEmpty(),
+                            "",
+                            "",
+                            "",
+                            pw,
+                        )
+                    }
+                    cache.saveSession("customer", res.token, res.userJson)
+                    cache.saveCustomerProfile(res.userJson.optString("user_id"), res.userJson)
+                    showCustomerWorkspace(res.userJson)
+                } catch (ex: Exception) {
+                    errBanner.text = ex.message ?: "Sign up failed"
+                    errBanner.visibility = View.VISIBLE
+                } finally {
+                    signUpBtn.isEnabled = true
+                    progress.visibility = View.GONE
+                }
+            }
         }
-        cCol.addView(subRow2)
+        signUpForm.addView(signUpBtn)
+        cCol.addView(signUpForm)
 
+        cCol.addView(errBanner)
+        cCol.addView(progress)
         card.addView(cCol)
         outer.addView(card)
-
-        outer.addView(TextView(this).apply {
-            text = "AES-256-GCM + AndroidKeyStore • Usernames assigned by ADMIN-2"
-            textSize = 11.5f
-            setTextColor(p.muted)
-            gravity = Gravity.CENTER
-            setPadding(0, d(16), 0, 0)
-        })
 
         scroll.addView(outer)
         hostContainer.addView(scroll)
@@ -388,183 +467,111 @@ class MainActivity : AppCompatActivity() {
 
     private fun openServerUrlDialog() {
         val p = UiKit.paletteByName(cache.themeName)
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (uTil, uEd) = UiKit.inputBox(this, p, "Portal URL (HTTPS or Local)", cache.portalBaseUrl)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val (uTil, uEd) = UiKit.inputBox(this, p, "Server URL (HTTPS or Local)", cache.portalBaseUrl)
         col.addView(uTil)
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Portal Server URL")
-            .setView(col)
-            .setPositiveButton("Save") { _, _ ->
-                val v = uEd.text?.toString()?.trim().orEmpty()
-                if (v.startsWith("http://") || v.startsWith("https://")) {
-                    cache.portalBaseUrl = v
+        UiKit.frostedDialog(
+            ctx = this,
+            p = p,
+            title = "Connection Settings",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Reset", p.cardAlt) {
+                    cache.portalBaseUrl = PortalApiClient.DEFAULT_PORTAL_URL
                     api.baseUrl = cache.portalBaseUrl
-                    Toast.makeText(this, "Server updated", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNeutralButton("Reset Default") { _, _ ->
-                cache.portalBaseUrl = PortalApiClient.DEFAULT_PORTAL_URL
-                api.baseUrl = cache.portalBaseUrl
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                    Toast.makeText(this, "Default server restored", Toast.LENGTH_SHORT).show()
+                },
+                UiKit.FrostedAction("Save", p.cyan) {
+                    val v = uEd.text?.toString()?.trim().orEmpty()
+                    if (v.startsWith("http://") || v.startsWith("https://")) {
+                        cache.portalBaseUrl = v
+                        api.baseUrl = cache.portalBaseUrl
+                        Toast.makeText(this, "Server updated", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            ),
+        )
     }
 
     private fun promptAdminPassword2(preauthToken: String, errBanner: TextView) {
         val p = UiKit.paletteByName(cache.themeName)
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (p2Til, p2Ed) = UiKit.inputBox(this, p, "Enter 2nd Master Password (Password 2)", password = true)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val (p2Til, p2Ed) = UiKit.inputBox(this, p, "Security Verification Key", password = true)
         box.addView(p2Til)
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle("ADMIN-2 — 2nd Master Password")
-            .setView(box)
-            .setCancelable(false)
-            .setPositiveButton("Verify & Unlock") { _, _ ->
-                val pw2 = p2Ed.text?.toString().orEmpty()
-                uiScope.launch {
-                    try {
-                        val verified = withContext(Dispatchers.IO) { api.verifyAdminP2(preauthToken, pw2) }
-                        cache.saveSession("admin", verified.token, verified.userJson)
-                        showAdminWorkspace(verified.userJson)
-                    } catch (ex: Exception) {
-                        errBanner.text = ex.message ?: "Invalid 2nd Master Password"
-                        errBanner.visibility = View.VISIBLE
-                    }
-                }
-            }
-            .setNegativeButton("Cancel") { _, _ ->
-                errBanner.text = "2nd Master Password verification cancelled."
-                errBanner.visibility = View.VISIBLE
-            }
-            .show()
-    }
-
-    private fun openRegisterDialog() {
-        val p = UiKit.paletteByName(cache.themeName)
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (uTil, uEd) = UiKit.inputBox(this, p, "Choose User ID (e.g. CUST-2001)")
-        val (nTil, nEd) = UiKit.inputBox(this, p, "Full Name")
-        val (phTil, phEd) = UiKit.inputBox(this, p, "Phone Number")
-        val (emTil, emEd) = UiKit.inputBox(this, p, "Email (optional)")
-        val (adTil, adEd) = UiKit.inputBox(this, p, "Address (optional)")
-        val (dbTil, dbEd) = UiKit.inputBox(this, p, "DOB YYYY-MM-DD (optional)")
-        val (bgTil, bgEd) = UiKit.inputBox(this, p, "Blood Group (optional)")
-        val (pwTil, pwEd) = UiKit.inputBox(this, p, "Password (min 6 chars)", password = true)
-        listOf(uTil, nTil, phTil, emTil, adTil, dbTil, bgTil, pwTil).forEach { col.addView(it) }
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Create Customer Account")
-            .setView(ScrollView(this).apply { addView(col) })
-            .setPositiveButton("Create & Sign In") { _, _ ->
-                uiScope.launch {
-                    try {
-                        val res = withContext(Dispatchers.IO) {
-                            api.registerCustomer(
-                                uEd.text?.toString().orEmpty(),
-                                nEd.text?.toString().orEmpty(),
-                                phEd.text?.toString().orEmpty(),
-                                emEd.text?.toString().orEmpty(),
-                                adEd.text?.toString().orEmpty(),
-                                dbEd.text?.toString().orEmpty(),
-                                bgEd.text?.toString().orEmpty(),
-                                pwEd.text?.toString().orEmpty(),
-                            )
+        UiKit.frostedDialog(
+            ctx = this,
+            p = p,
+            title = "Secondary Verification",
+            body = box,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {
+                    errBanner.text = "Verification cancelled."
+                    errBanner.visibility = View.VISIBLE
+                },
+                UiKit.FrostedAction("Unlock", p.indigo) {
+                    val pw2 = p2Ed.text?.toString().orEmpty()
+                    uiScope.launch {
+                        try {
+                            val verified = withContext(Dispatchers.IO) { api.verifyAdminP2(preauthToken, pw2) }
+                            cache.saveSession("admin", verified.token, verified.userJson)
+                            showAdminWorkspace(verified.userJson)
+                        } catch (ex: Exception) {
+                            errBanner.text = ex.message ?: "Verification failed"
+                            errBanner.visibility = View.VISIBLE
                         }
-                        cache.saveSession("customer", res.token, res.userJson)
-                        cache.saveCustomerProfile(res.userJson.optString("user_id"), res.userJson)
-                        showCustomerWorkspace(res.userJson)
-                    } catch (ex: Exception) {
-                        Toast.makeText(this@MainActivity, "Registration failed: ${ex.message}", Toast.LENGTH_LONG).show()
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+            cancelable = false,
+        )
     }
 
     private fun openForgotDialog() {
         val p = UiKit.paletteByName(cache.themeName)
         val d = { v: Int -> UiKit.dp(this, v) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (uTil, uEd) = UiKit.inputBox(this, p, "User ID")
-        val (phTil, phEd) = UiKit.inputBox(this, p, "Registered Phone Number")
-        col.addView(uTil); col.addView(phTil)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(TextView(this).apply {
+            text = "Enter your User ID and registered Mobile Number or Backup Recovery Key to restore access."
+            textSize = 12.5f
+            typeface = UiKit.fontRegular(this@MainActivity)
+            setTextColor(p.muted)
+            setPadding(0, 0, 0, d(10))
+        })
+        val (uTil, uEd) = UiKit.inputBox(this, p, "Account ID")
+        val (phTil, phEd) = UiKit.inputBox(this, p, "Registered Phone or Recovery Key")
+        val (npTil, npEd) = UiKit.inputBox(this, p, "New Password (optional with Recovery Key)", password = true)
+        col.addView(uTil)
+        col.addView(phTil)
+        col.addView(npTil)
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Request Password Reset")
-            .setView(col)
-            .setPositiveButton("Send Request") { _, _ ->
-                uiScope.launch {
-                    try {
-                        val msg = withContext(Dispatchers.IO) {
-                            api.forgotPassword(uEd.text?.toString().orEmpty(), phEd.text?.toString().orEmpty())
+        UiKit.frostedDialog(
+            ctx = this,
+            p = p,
+            title = "Account Recovery",
+            body = col,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", p.cardAlt) {},
+                UiKit.FrostedAction("Continue", p.cyan) {
+                    uiScope.launch {
+                        try {
+                            val (_, msg) = withContext(Dispatchers.IO) {
+                                api.unifiedRecover(
+                                    uEd.text?.toString().orEmpty(),
+                                    phEd.text?.toString().orEmpty(),
+                                    npEd.text?.toString().orEmpty(),
+                                )
+                            }
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        } catch (ex: Exception) {
+                            Toast.makeText(this@MainActivity, "Recovery failed: ${ex.message}", Toast.LENGTH_LONG).show()
                         }
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                    } catch (ex: Exception) {
-                        Toast.makeText(this@MainActivity, "Failed: ${ex.message}", Toast.LENGTH_SHORT).show()
                     }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openAdminRecoverDialog() {
-        val p = UiKit.paletteByName(cache.themeName)
-        val d = { v: Int -> UiKit.dp(this, v) }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(p.card)
-            setPadding(d(18), d(12), d(18), d(4))
-        }
-        val (aTil, aEd) = UiKit.inputBox(this, p, "Admin ID (ADMIN-1 or ADMIN-2)", "ADMIN-1")
-        val (rTil, rEd) = UiKit.inputBox(this, p, "Recovery Code")
-        val (pTil, pEd) = UiKit.inputBox(this, p, "New Admin Password (min 8 chars)", password = true)
-        listOf(aTil, rTil, pTil).forEach { col.addView(it) }
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Recover Admin Password")
-            .setView(ScrollView(this).apply { addView(col) })
-            .setPositiveButton("Reset Password") { _, _ ->
-                uiScope.launch {
-                    try {
-                        val msg = withContext(Dispatchers.IO) {
-                            api.recoverAdminPassword(
-                                aEd.text?.toString().orEmpty(),
-                                rEd.text?.toString().orEmpty(),
-                                pEd.text?.toString().orEmpty(),
-                            )
-                        }
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                    } catch (ex: Exception) {
-                        Toast.makeText(this@MainActivity, "Recovery failed: ${ex.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                },
+            ),
+        )
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -585,10 +592,11 @@ class MainActivity : AppCompatActivity() {
             requestGalleryPick = { cb -> pickGallery(cb) },
             requestCameraCapture = { cb -> captureCamera(cb) },
             onToggleTheme = {
-                val themes = listOf("frost-obsidian", "crystal-mist", "aurora-velvet", "emerald-glass")
-                val next = themes[(themes.indexOf(cache.themeName).coerceAtLeast(0) + 1) % themes.size]
-                cache.themeName = next
-                showCustomerWorkspace(customer)
+                val pNow = UiKit.paletteByName(cache.themeName)
+                UiKit.showThemePickerDialog(this, pNow, cache.themeName) { key ->
+                    cache.themeName = key
+                    showCustomerWorkspace(customer)
+                }
             },
             onLogoutOrClose = {
                 uiScope.launch {

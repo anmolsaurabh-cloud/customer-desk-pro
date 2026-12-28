@@ -12,11 +12,63 @@ Supports (using Pillow, zero extra dependencies):
 from __future__ import annotations
 
 import io
+import math
 import subprocess
 import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+
+def _solve_perspective_coeffs(
+    src_pts: list[tuple[float, float]],
+    dst_pts: list[tuple[float, float]],
+) -> tuple[float, ...]:
+    """Compute 8 Pillow Image.Transform.PERSPECTIVE coefficients mapping dst -> src."""
+    matrix: list[list[float]] = []
+    rhs: list[float] = []
+    for (sx, sy), (dx, dy) in zip(src_pts, dst_pts):
+        matrix.append([dx, dy, 1.0, 0.0, 0.0, 0.0, -sx * dx, -sx * dy])
+        rhs.append(sx)
+        matrix.append([0.0, 0.0, 0.0, dx, dy, 1.0, -sy * dx, -sy * dy])
+        rhs.append(sy)
+
+    n = 8
+    aug = [matrix[i] + [rhs[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        div = aug[col][col]
+        if abs(div) < 1e-10:
+            raise ValueError("Selected perspective corners are collinear.")
+        for j in range(col, n + 1):
+            aug[col][j] /= div
+        for r in range(n):
+            if r != col and aug[r][col] != 0.0:
+                factor = aug[r][col]
+                for j in range(col, n + 1):
+                    aug[r][j] -= factor * aug[col][j]
+    return tuple(float(aug[i][n]) for i in range(n))
+
+
+def _apply_quad_perspective(img: Image.Image, quad_pct: list[tuple[float, float]]) -> Image.Image:
+    if len(quad_pct) != 4:
+        raise ValueError("Perspective align requires 4 corner points.")
+    w, h = img.size
+    pts = [
+        (max(0.0, min(float(w), (float(x) / 100.0) * w)), max(0.0, min(float(h), (float(y) / 100.0) * h)))
+        for x, y in quad_pct
+    ]
+    tl, tr, br, bl = pts
+    w_top = math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+    w_bot = math.hypot(br[0] - bl[0], br[1] - bl[1])
+    h_left = math.hypot(bl[0] - tl[0], bl[1] - tl[1])
+    h_right = math.hypot(br[0] - tr[0], br[1] - tr[1])
+    out_w = max(32, min(4200, int(round(max(w_top, w_bot)))))
+    out_h = max(32, min(4200, int(round(max(h_left, h_right)))))
+    dst = [(0.0, 0.0), (float(out_w), 0.0), (float(out_w), float(out_h)), (0.0, float(out_h))]
+    coeffs = _solve_perspective_coeffs(pts, dst)
+    return img.transform((out_w, out_h), Image.Transform.PERSPECTIVE, coeffs, Image.Resampling.BICUBIC)
 
 
 def render_pdf_page_png(pdf_bytes: bytes, page: int = 1, dpi: int = 140) -> bytes:
@@ -45,6 +97,7 @@ def process_image_document(
     rotate_deg: int = 0,
     target_kb: int | None = None,
     crop_pct: tuple[float, float, float, float] | None = None,
+    quad_pct: list[tuple[float, float]] | None = None,
     brightness: float = 1.0,
     contrast: float = 1.0,
     saturation: float = 1.0,
@@ -64,6 +117,9 @@ def process_image_document(
         img = img.convert("RGB")
     elif img.mode == "P":
         img = img.convert("RGB")
+
+    if quad_pct is not None:
+        img = _apply_quad_perspective(img, quad_pct)
 
     if rotate_deg and int(rotate_deg) % 360 != 0:
         fill = (255, 255, 255) if img.mode == "RGB" else (255, 255, 255, 255) if img.mode == "RGBA" else None

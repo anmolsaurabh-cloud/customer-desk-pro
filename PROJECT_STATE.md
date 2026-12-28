@@ -1,13 +1,13 @@
-# Project State: Customer Desk Pro (v4.0.0 Modular Frosted Studio Edition)
+# Project State: Customer Desk Pro (v4.1.0 Modular Frosted Studio Edition)
 
-Last updated: 2026-12-28
+Last updated: 2026-12-28 (v4.1.0 Release)
 Workspace: `/home/yuvarudransh/Projects/customer-desk`
-GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`)
+GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`)
 Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service ID: `srv-dcogglec6qcc73853k6g`)
 
 ---
 
-## 1. Completed Milestones (v4.0.0)
+## 1. Completed Milestones (v4.0.0 & v4.1.0)
 
 ### A. Security & Cryptographic Hardening (Backend + Desktop + Android)
 - **AES-256-GCM (`CDP2`) Vault & DB PII Encryption** across `portal/crypto_vault.py`, `portal/database.py`, `app/net_client.py` (`CDPC2`), and `android-app/.../CryptoVaultAndroid.kt` (backed by AndroidKeyStore).
@@ -42,33 +42,23 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
   - `~/.local/bin/customer-desk-pro` launcher & `~/.local/share/applications/customer-desk-pro.desktop` (`v4.0`) + icon at `~/.local/share/icons/hicolor/scalable/apps/customer-desk-pro.svg`.
 
 ### E. Android Application (`android-app/`)
-- Upgraded to `versionCode = 10`, `versionName = "4.0.0"`.
+- Upgraded to `versionCode = 11`, `versionName = "4.1.0"`.
 - Added JitPack + `BlurView:version-4.0.0`, `recyclerview:1.3.2`, `zxing:core:3.5.3`.
-- Created `InAppUpdater.kt` (in-app streaming APK progress bar + `FileProvider` install + `REQUEST_INSTALL_PACKAGES`) and `VaultDocAdapter.kt` (Grid / Tile / List + Long-Press Multi-Select + 3-dots menu).
-- Upgraded `UiKit.kt` (`BlurTarget` + `BlurView`, `Plus Jakarta Sans`/`JetBrains Mono` in `res/font/`, 18 Lucide vector XML drawables in `res/drawable/`, tactile spring animations, real ZXing QR on `Cr80IdCardView` back), `CustomerVaultPresenter.kt`, `AdminSupportPresenter.kt`, `PortalApiClient.kt`, `MainActivity.kt`, and `LocalVaultCache.kt`.
-- Workflows `.github/workflows/build-android.yml` & `release-all.yml` support persistent keystore decoding via `ANDROID_KEYSTORE_B64`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
+- Created `InAppUpdater.kt` (in-app streaming APK progress bar + `FileProvider` install + `REQUEST_INSTALL_PACKAGES`) and `VaultDocAdapter.kt` (Grid / Tile / List + async LRU thumbnail cache + Long-Press Multi-Select + 3-dots menu).
+- Upgraded `UiKit.kt` (`BlurTarget` + `BlurView`, custom frosted dialogs & popup menus with zero stock gray chrome, theme color-mix press feedback on all buttons, interactive 3D swipe-to-flip ID card + full portrait mode with adaptive back address + ZXing QR, 4-corner perspective straightening `CropPreviewView`), `CustomerVaultPresenter.kt` (sync-first folder/file display, 2 tiny sync circles, Category -> Sub-Category -> Files + All-Files view, `+` quick action sheet, Studio fast picker & flexible save modes, encrypted Notes & To-Do inside Billing), `AdminSupportPresenter.kt` (full frosted glass conversion + zero role hints), `PortalApiClient.kt`, `MainActivity.kt` (clean Sign In | Sign Up + unified Forgot Password), and `LocalVaultCache.kt`.
+- Workflows `.github/workflows/build-android.yml` & `release-all.yml` support persistent keystore decoding via `ANDROID_KEYSTORE_B64`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (all 4 secrets configured on GitHub).
 
 ---
 
 ## 2. Verification Status
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
-- `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v`: 21/21 PASS.
-- `node --check portal/static/admin.js` & ES module check on `app.js` + `portal/static/modules/*.js`: PASS.
-- Static Kotlin symbol, brace balance, XML drawable/font & BlurView 4.0 bytecode checks: PASS (`TOTAL_SYMBOL_ERRORS: 0`).
-- GitHub Actions on commit `4301471`: Windows EXE CI PASS (`52340858725`); Android CI (`52340858554`) failed before the Kotlin compile fixes in the follow-up commit (`MainActivity.kt` `scroll` declaration, `UiKit.kt` `matrix.get(x, y)`, `LocalVaultCache.kt` `getPreviewOrNull`, `VaultDocAdapter.kt` null precedence, `CustomerVaultPresenter.kt` `getDocOrFetch`).
+- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 22/22 PASS (including `test_05_v41_perspective_replace_notes_todos_and_unified_recover`).
+- Static Kotlin audit across all 9 `.kt` files (`ANDROID_STATIC_AUDIT_CLEAN`): 0 missing drawables/fonts/symbols, 0 gray `MaterialAlertDialogBuilder` calls, balanced braces.
+- `v4.0.0` GitHub Actions (`5234547...`) verified green across Linux, Windows, and persistently signed Android APK; `v4.1.0` commit/push/release pending final CI verification.
 
 ---
 
-## 3. Exact Next Steps to Resume From Any Session/Account
-1. **Verify Android CI Green**: After pushing the Kotlin compile fix commit to `main`, confirm both `Build Android APK` and `Build Windows EXE` finish with `conclusion: success` on GitHub Actions.
-2. **Upload Persistent Android Keystore Secrets to GitHub (Mandatory BEFORE `v4.0.0` Tag)**:
-   - Run `gh auth login` (or open GitHub Repo Settings -> Secrets and variables -> Actions) and set the 4 repository secrets from `~/.local/share/customer-desk/signing/keystore.b64` and `keystore_meta.txt`:
-     - `ANDROID_KEYSTORE_B64` (contents of `keystore.b64`)
-     - `ANDROID_STORE_PASSWORD`
-     - `ANDROID_KEY_ALIAS`
-     - `ANDROID_KEY_PASSWORD`
-3. **Publish `v4.0.0` Release & Verify Live Render**:
-   - Tag and push `v4.0.0`: `git tag -a v4.0.0 -m "Customer Desk Pro v4.0.0" && git push origin v4.0.0`
-   - Confirm `.github/workflows/release-all.yml` publishes `CustomerDeskPro.apk` (persistently signed!), `CustomerDeskPro.exe`, `CustomerDeskPro-Windows-x64.zip`, and `CustomerDeskPro-Linux-x64.tar.gz`.
-   - Confirm `https://customer-desk-pro.onrender.com/api/auth/config` reports `version: "4.0.0"`.
-4. **Optional Hot-Patch Signing Helper**: Use `~/.local/share/customer-desk/signing/hotpatch_ed25519.key` to sign modular zip patches served via `PORTAL_PATCH_MANIFEST` for zero-reinstall desktop module updates.
+## 3. Exact Next Steps / Notes
+1. **Verify `v4.1.0` CI & Release**: Commit, push to `main`, tag `v4.1.0`, and verify GitHub Actions `Build Android APK`, `Build Windows EXE`, and `Release Customer Desk Pro` complete with `conclusion: success`.
+2. **Verify Live Render Deployment**: Confirm `https://customer-desk-pro.onrender.com/api/auth/config` updates to `version: "4.1.0"` once Render auto-deploys `main`. Note: `PORTAL_ALLOW_PUBLIC_REGISTER` on Render is currently `0` (`public_register_enabled: false`); flip to `1` on Render dashboard/API if public self-signup from the Android Sign Up tab should be open live.
+3. **Optional Hot-Patch Signing Helper**: Use `~/.local/share/customer-desk/signing/hotpatch_ed25519.key` to sign modular zip patches served via `PORTAL_PATCH_MANIFEST` for zero-reinstall desktop module updates.

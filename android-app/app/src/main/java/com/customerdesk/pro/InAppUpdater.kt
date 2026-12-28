@@ -9,7 +9,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.content.FileProvider
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -20,12 +19,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Direct In-App APK Downloader & Installer (FileProvider + ProgressBar).
- * Never pushes user out to browser; works seamlessly with consistent keystore signing.
+ * Direct In-App APK Downloader & Installer (Frosted Dialog + ProgressBar).
  */
 object InAppUpdater {
 
-    const val CURRENT_APP_VERSION = "4.0.0"
+    const val CURRENT_APP_VERSION = "4.1.0"
 
     fun checkAndPrompt(
         context: Context,
@@ -34,12 +32,12 @@ object InAppUpdater {
         palette: UiKit.Palette,
         toast: (String) -> Unit,
     ) {
-        toast("Checking updates...")
+        toast("Checking for updates...")
         scope.launch {
             try {
                 val rel = withContext(Dispatchers.IO) { api.checkLatestApkReleaseDetailed(CURRENT_APP_VERSION) }
                 if (rel == null) {
-                    toast("Already on latest v$CURRENT_APP_VERSION")
+                    toast("You are on the latest version (v$CURRENT_APP_VERSION)")
                     return@launch
                 }
                 showUpdateConfirmDialog(context, scope, palette, rel, toast)
@@ -61,11 +59,11 @@ object InAppUpdater {
 
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(20), d(14), d(20), d(8))
+            setPadding(d(4), d(4), d(4), d(4))
         }
         box.addView(TextView(context).apply {
-            text = "New Version ${rel.tag}$sizeMb"
-            textSize = 15f
+            text = "New Release ${rel.tag}$sizeMb"
+            textSize = 14.5f
             typeface = UiKit.fontBold(context)
             setTextColor(palette.cyan)
             setPadding(0, 0, 0, d(8))
@@ -74,17 +72,21 @@ object InAppUpdater {
             text = rel.notes
             textSize = 13f
             typeface = UiKit.fontRegular(context)
-            setTextColor(palette.text)
+            setTextColor(palette.muted)
         })
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("App Update Ready")
-            .setView(box)
-            .setPositiveButton("Download & Install") { _, _ ->
-                startStreamingDownload(context, scope, palette, rel, toast)
-            }
-            .setNegativeButton("Later", null)
-            .show()
+        UiKit.frostedDialog(
+            ctx = context,
+            p = palette,
+            title = "App Update Available",
+            body = box,
+            actions = listOf(
+                UiKit.FrostedAction("Later", palette.cardAlt) {},
+                UiKit.FrostedAction("Download & Install", palette.emerald) {
+                    startStreamingDownload(context, scope, palette, rel, toast)
+                },
+            ),
+        )
     }
 
     private fun startStreamingDownload(
@@ -99,7 +101,7 @@ object InAppUpdater {
 
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(d(20), d(16), d(20), d(10))
+            setPadding(d(4), d(6), d(4), d(6))
         }
         val statusTxt = TextView(context).apply {
             text = "Connecting..."
@@ -119,12 +121,16 @@ object InAppUpdater {
         box.addView(statusTxt)
         box.addView(prog)
 
-        val dlg = MaterialAlertDialogBuilder(context)
-            .setTitle("Updating to ${rel.tag}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("Cancel") { _, _ -> cancelled = true }
-            .show()
+        val dlg = UiKit.frostedDialog(
+            ctx = context,
+            p = palette,
+            title = "Downloading ${rel.tag}",
+            body = box,
+            actions = listOf(
+                UiKit.FrostedAction("Cancel", palette.rose) { cancelled = true },
+            ),
+            cancelable = false,
+        )
 
         scope.launch {
             try {
@@ -135,7 +141,7 @@ object InAppUpdater {
                             if (total > 0) {
                                 val pct = ((got * 100L) / total).toInt().coerceIn(0, 100)
                                 prog.progress = pct
-                                statusTxt.text = "Downloading ${pct}%  •  %.1f / %.1f MB".format(
+                                statusTxt.text = "Downloading $pct% · %.1f / %.1f MB".format(
                                     got / (1024.0 * 1024.0),
                                     total / (1024.0 * 1024.0),
                                 )
@@ -148,7 +154,7 @@ object InAppUpdater {
                 }
                 dlg.dismiss()
                 triggerPackageInstall(context, apkFile, toast)
-            } catch (ex: InterruptedException) {
+            } catch (_: InterruptedException) {
                 dlg.dismiss()
                 toast("Download cancelled")
             } catch (ex: Exception) {
@@ -219,7 +225,7 @@ object InAppUpdater {
 
     private fun triggerPackageInstall(context: Context, apkFile: File, toast: (String) -> Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-            toast("Allow 'Install unknown apps' once to update directly")
+            toast("Enable 'Install unknown apps' once to install updates in-app")
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
