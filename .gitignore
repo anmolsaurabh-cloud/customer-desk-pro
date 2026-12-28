@@ -22,3 +22,6 @@ portal/.env
 portal/data/.admin_key
 portal/data/.session_secret
 portal/data/.vault_key
+*.jks
+*.keystore
+*.key

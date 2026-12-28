@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "3.0.0"
+CURRENT_VERSION = "4.0.0"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 
@@ -25,6 +25,7 @@ class ReleaseInfo:
     asset_name: str
     asset_url: str
     sha256: str = ""
+    size_bytes: int = 0
 
 
 def _parse_version(ver: str) -> tuple[int, ...]:
@@ -56,7 +57,7 @@ def check_latest_release(
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/3.0"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.0"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -81,10 +82,51 @@ def check_latest_release(
     return ReleaseInfo(
         tag=tag,
         version=tag.lstrip("vV"),
-        notes=str(data.get("body") or ""),
+        notes=clean_release_notes(str(data.get("body") or "")),
         asset_name=str(match.get("name") or ""),
         asset_url=str(match.get("browser_download_url") or ""),
+        size_bytes=int(match.get("size") or 0),
     )
+
+
+def clean_release_notes(notes: str) -> str:
+    lines = []
+    for raw in (notes or "").splitlines():
+        s = raw.strip().lstrip("#*-• ").strip()
+        if s and not s.startswith("<!--"):
+            lines.append(f"• {s}")
+        if len(lines) >= 6:
+            break
+    return "\n".join(lines) if lines else "Performance, security, and UI enhancements."
+
+
+def download_file_with_progress(
+    url: str,
+    dest: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    timeout: float = 30.0,
+) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.0"})
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        with tmp_path.open("wb") as out:
+            while True:
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Download cancelled.")
+                chunk = resp.read(32768)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if progress_cb:
+                    progress_cb(downloaded, total)
+    tmp_path.replace(dest)
+    return dest
 
 
 def backup_directory(app_dir: Path, backup_dir: Path) -> Path:

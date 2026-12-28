@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -22,9 +23,25 @@ from PySide6.QtWidgets import (
 try:
     from net_client import KeepAliveHttpClient, cache_base_dir, run_bg
     from ui_cloud_settings import CloudAndUpdaterDialog
+    from ui_icons import svg_icon, svg_pixmap
+    from ui_theme import (
+        FROST_THEMES,
+        GlowCard,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        try_apply_win_acrylic,
+    )
 except ImportError:
     from app.net_client import KeepAliveHttpClient, cache_base_dir, run_bg  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
+    from app.ui_icons import svg_icon, svg_pixmap  # type: ignore[no-redef]
+    from app.ui_theme import (  # type: ignore[no-redef]
+        FROST_THEMES,
+        GlowCard,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        try_apply_win_acrylic,
+    )
 
 
 DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
@@ -60,36 +77,38 @@ class PortalLoginDialog(QDialog):
         self.session_token: str = ""
         self.user_info: dict = {}
         self.role_mode: str = "customer"
+        self._theme_id = "frost-obsidian"
+        apply_app_theme(self._theme_id)
+        try_apply_win_acrylic(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 22, 22, 20)
         root.setSpacing(14)
 
-        card = QFrame()
-        card.setStyleSheet(
-            "QFrame { background:#0F172A; border:1px solid #263B63; border-radius:16px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
+        card = GlowCard(self)
         clay = QVBoxLayout(card)
-        clay.setContentsMargins(20, 20, 20, 20)
+        clay.setContentsMargins(22, 22, 22, 20)
         clay.setSpacing(12)
 
         hdr = QHBoxLayout()
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(svg_pixmap("shield", "#38BDF8", 34))
+        logo_lbl.setStyleSheet("border:none;background:transparent;")
+        hdr.addWidget(logo_lbl)
         title_col = QVBoxLayout()
         title = QLabel("Customer Desk Pro")
-        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #F8FAFC;")
-        sub = QLabel("AES-256-GCM Encrypted Vault  •  v3.0")
-        sub.setStyleSheet("font-size: 12px; color: #7DD3FC;")
+        title.setStyleSheet("font-size: 20px; font-weight: 800; border:none; background:transparent;")
+        sub = QLabel("AES-256-GCM Vault · v4.0")
+        sub.setStyleSheet("font-size: 12px; color: #7DD3FC; border:none; background:transparent;")
         title_col.addWidget(title)
         title_col.addWidget(sub)
         hdr.addLayout(title_col, 1)
 
-        badge = QLabel("ZERO-TRUST")
-        badge.setStyleSheet(
-            "background: rgba(52, 211, 153, 0.14); color: #6EE7B7; border: 1px solid #10B981; "
-            "border-radius: 10px; padding: 4px 10px; font-size: 10px; font-weight: 800;"
-        )
-        hdr.addWidget(badge, 0, Qt.AlignTop)
+        self.theme_btn = QPushButton()
+        self.theme_btn.setIcon(svg_icon("palette", "#38BDF8", 16))
+        self.theme_btn.setToolTip("Switch Frosted Theme")
+        self.theme_btn.clicked.connect(self._cycle_theme)
+        hdr.addWidget(self.theme_btn, 0, Qt.AlignTop)
         clay.addLayout(hdr)
 
         form = QFormLayout()
@@ -151,6 +170,17 @@ class PortalLoginDialog(QDialog):
 
         root.addWidget(card)
         QApplication.processEvents()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        paint_aurora_backdrop(self, p, self._theme_id)
+        p.end()
+
+    def _cycle_theme(self) -> None:
+        keys = list(FROST_THEMES.keys())
+        idx = (keys.index(self._theme_id) + 1) % len(keys) if self._theme_id in keys else 0
+        self._theme_id = apply_app_theme(keys[idx])
+        self.update()
 
     def _toggle_pw(self) -> None:
         is_pw = self.pw_edit.echoMode() == QLineEdit.Password

@@ -115,7 +115,7 @@ class AdminSupportPresenter(
             })
             addView(TextView(context).apply {
                 val roleLbl = if (isOwner) "Master Owner" else "Support Staff"
-                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v3.0"
+                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v4.0"
                 textSize = 11.5f
                 setTextColor(if (isOwner) p.emerald else p.cyan)
                 maxLines = 1
@@ -1150,26 +1150,13 @@ class AdminSupportPresenter(
             ).apply { bottomMargin = d(8) }
             setOnClickListener { requestStorageAndCameraPerms() }
         })
-        sCol.addView(UiKit.pillBtn(context, "Check App Update (GitHub v3.0.0)", p.indigo).apply {
+        sCol.addView(UiKit.pillBtn(context, "Check App Update (In-App v4.0.0)", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(8) }
             setOnClickListener {
-                scope.launch {
-                    try {
-                        val found = withContext(Dispatchers.IO) { api.checkLatestApkRelease("3.0.0") }
-                        if (found == null) {
-                            toast("You are already on the latest Android release (v3.0.0)")
-                        } else {
-                            val (tag, dlUrl) = found
-                            toast("Downloading $tag APK...")
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(dlUrl)))
-                        }
-                    } catch (ex: Exception) {
-                        toast("Update check failed: ${ex.message}")
-                    }
-                }
+                InAppUpdater.checkAndPrompt(context, scope, api, p) { toast(it) }
             }
         })
         sCol.addView(UiKit.pillBtn(context, "Clear Local Offline Cache", p.rose).apply {

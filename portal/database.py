@@ -189,6 +189,17 @@ class PortalDatabase:
                     UNIQUE(category_name, name)
                 );
 
+                CREATE TABLE IF NOT EXISTS customer_sub_categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    category_name TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(customer_id, category_name, name),
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     customer_id INTEGER,
@@ -519,7 +530,7 @@ class PortalDatabase:
             "recent_activity": [dict(r) for r in a_rows],
             "ledger": ledger,
             "categories": [str(r["name"]) for r in cat_rows],
-            "sub_categories": self.list_sub_categories_map(),
+            "sub_categories": self.list_customer_sub_categories_map(cid),
         }
         return self._cache_set(ckey, res)
 
@@ -615,17 +626,134 @@ class PortalDatabase:
         with self._connect() as conn:
             self._seed_customer_categories_conn(conn, cid)
             moved = conn.execute(
-                "UPDATE documents SET category = 'General' WHERE customer_id = ? AND LOWER(category) = LOWER(?)",
+                "UPDATE documents SET category = 'General', sub_category = '' WHERE customer_id = ? AND LOWER(category) = LOWER(?)",
                 (cid, clean),
             ).rowcount
             cur = conn.execute(
                 "DELETE FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
                 (cid, clean),
             )
+            conn.execute(
+                "DELETE FROM customer_sub_categories WHERE customer_id = ? AND LOWER(category_name) = LOWER(?)",
+                (cid, clean),
+            )
             if cur.rowcount == 0 and moved == 0:
                 raise ValueError(f"Category '{clean}' not found.")
-        self._cache_invalidate(f"cust_cats:{cid}", f"cust_boot:{cid}", f"docs:{cid}", "admin_boot")
+        self._cache_invalidate(f"cust_cats:{cid}", f"cust_sub:{cid}", f"cust_boot:{cid}", f"docs:{cid}", "admin_boot")
         return {"categories": self.list_customer_categories(cid), "moved_docs": int(moved)}
+
+    def list_customer_sub_categories_map(self, customer_id: int) -> dict[str, list[str]]:
+        cid = int(customer_id)
+        ckey = f"cust_sub:{cid}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+        base = self.list_sub_categories_map()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT category_name, name, hidden FROM customer_sub_categories WHERE customer_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        hidden_pairs: set[tuple[str, str]] = set()
+        for r in rows:
+            if int(r["hidden"] or 0) == 1:
+                hidden_pairs.add((str(r["category_name"]).strip().lower(), str(r["name"]).strip().lower()))
+
+        out: dict[str, list[str]] = {}
+        seen_by_cat: dict[str, set[str]] = {}
+        for cat, subs in base.items():
+            ck = cat.strip().lower()
+            for sub in subs:
+                sk = sub.strip().lower()
+                if (ck, sk) in hidden_pairs:
+                    continue
+                out.setdefault(cat, []).append(sub)
+                seen_by_cat.setdefault(ck, set()).add(sk)
+
+        for r in rows:
+            if int(r["hidden"] or 0) == 1:
+                continue
+            cat = str(r["category_name"] or "").strip()
+            sub = str(r["name"] or "").strip()
+            if not cat or not sub:
+                continue
+            ck, sk = cat.lower(), sub.lower()
+            target_cat = next((k for k in out.keys() if k.lower() == ck), cat)
+            if sk not in seen_by_cat.get(ck, set()):
+                out.setdefault(target_cat, []).append(sub)
+                seen_by_cat.setdefault(ck, set()).add(sk)
+        return self._cache_set(ckey, out)
+
+    def add_customer_sub_category(self, customer_id: int, category_name: str, sub_name: str) -> dict[str, list[str]]:
+        cid = int(customer_id)
+        cat_clean = validate_category_name(category_name)
+        sub_clean = validate_category_name(sub_name)
+        with self._connect() as conn:
+            self._seed_customer_categories_conn(conn, cid)
+            cat_row = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                (cid, cat_clean),
+            ).fetchone()
+            if not cat_row:
+                conn.execute(
+                    "INSERT INTO customer_categories (customer_id, name, created_at) VALUES (?, ?, ?)",
+                    (cid, cat_clean, utc_now_iso()),
+                )
+                canonical_cat = cat_clean
+            else:
+                canonical_cat = str(cat_row["name"])
+            existing = conn.execute(
+                "SELECT id FROM customer_sub_categories WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(name) = LOWER(?)",
+                (cid, canonical_cat, sub_clean),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE customer_sub_categories SET hidden = 0, name = ? WHERE id = ?",
+                    (sub_clean, int(existing["id"])),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO customer_sub_categories (customer_id, category_name, name, hidden, created_at) VALUES (?, ?, ?, 0, ?)",
+                    (cid, canonical_cat, sub_clean, utc_now_iso()),
+                )
+        self._cache_invalidate(f"cust_sub:{cid}", f"cust_cats:{cid}", f"cust_boot:{cid}")
+        return self.list_customer_sub_categories_map(cid)
+
+    def delete_customer_sub_category(self, customer_id: int, category_name: str, sub_name: str) -> dict[str, Any]:
+        cid = int(customer_id)
+        cat_clean = sanitize_plain_text(category_name, max_len=40)
+        sub_clean = sanitize_plain_text(sub_name, max_len=40)
+        if not cat_clean or not sub_clean:
+            raise ValueError("Category and Sub-Category name are required.")
+        current_map = self.list_customer_sub_categories_map(cid)
+        matched_cat = next((k for k in current_map.keys() if k.lower() == cat_clean.lower()), None)
+        if not matched_cat or all(s.lower() != sub_clean.lower() for s in current_map.get(matched_cat, [])):
+            raise ValueError(f"Sub-category '{sub_clean}' not found in '{cat_clean}'.")
+        with self._connect() as conn:
+            cleared = conn.execute(
+                "UPDATE documents SET sub_category = '' WHERE customer_id = ? AND LOWER(category) = LOWER(?) AND LOWER(sub_category) = LOWER(?)",
+                (cid, matched_cat, sub_clean),
+            ).rowcount
+            existing = conn.execute(
+                "SELECT id FROM customer_sub_categories WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(name) = LOWER(?)",
+                (cid, matched_cat, sub_clean),
+            ).fetchone()
+            global_exists = conn.execute(
+                "SELECT id FROM sub_categories WHERE LOWER(category_name) = LOWER(?) AND LOWER(name) = LOWER(?)",
+                (matched_cat, sub_clean),
+            ).fetchone()
+            if global_exists:
+                if existing:
+                    conn.execute("UPDATE customer_sub_categories SET hidden = 1 WHERE id = ?", (int(existing["id"]),))
+                else:
+                    conn.execute(
+                        "INSERT INTO customer_sub_categories (customer_id, category_name, name, hidden, created_at) VALUES (?, ?, ?, 1, ?)",
+                        (cid, matched_cat, sub_clean, utc_now_iso()),
+                    )
+            elif existing:
+                conn.execute("DELETE FROM customer_sub_categories WHERE id = ?", (int(existing["id"]),))
+        self._cache_invalidate(f"cust_sub:{cid}", f"cust_boot:{cid}", f"docs:{cid}")
+        return {"sub_categories": self.list_customer_sub_categories_map(cid), "cleared_docs": int(cleared)}
 
     def soft_delete_customer(self, customer_id: int) -> bool:
         cid = int(customer_id)

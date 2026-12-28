@@ -19,15 +19,35 @@ try:
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
     from ui_3d_card import CR80CardWidget
     from ui_cloud_settings import CloudAndUpdaterDialog
-    from ui_theme import STUDIO_QSS, apply_app_theme
+    from ui_doc_views import VaultDocGallery
+    from ui_icons import svg_icon
+    from ui_theme import (
+        FROST_THEMES,
+        GlowCard,
+        STUDIO_QSS,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        show_frosted_toast,
+        try_apply_win_acrylic,
+    )
 except ImportError:
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_3d_card import CR80CardWidget  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
-    from app.ui_theme import STUDIO_QSS, apply_app_theme  # type: ignore[no-redef]
+    from app.ui_doc_views import VaultDocGallery  # type: ignore[no-redef]
+    from app.ui_icons import svg_icon  # type: ignore[no-redef]
+    from app.ui_theme import (  # type: ignore[no-redef]
+        FROST_THEMES,
+        GlowCard,
+        STUDIO_QSS,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        show_frosted_toast,
+        try_apply_win_acrylic,
+    )
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -74,7 +94,9 @@ class CustomerPortalWindow(QDialog):
         self._preview_gen = 0
         self._refresh_gen = 0
         self._ledger_data: dict = {}
-        self._theme_mode = "dark"
+        self._active_doc: dict | None = None
+        self._theme_mode = apply_app_theme("frost-obsidian")
+        try_apply_win_acrylic(self)
 
         self.setWindowTitle(
             f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})"
@@ -85,51 +107,54 @@ class CustomerPortalWindow(QDialog):
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(10)
 
-        # ── Top Glass Header Bar ────────────────────────────────────────────
-        hdr_frame = QFrame()
-        hdr_frame.setStyleSheet(
-            "QFrame { background:#0F172A; border:1px solid #263B63; border-radius:12px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
+        # ── Top Frosted Glass Header Bar ────────────────────────────────────
+        hdr_frame = GlowCard(self)
         hdr = QHBoxLayout(hdr_frame)
         hdr.setContentsMargins(14, 9, 14, 9)
         hdr.setSpacing(8)
 
         self.hdr_title = QLabel(
-            f"<b style='font-size:15px;color:#F8FAFC'>{html.escape(str(self.customer.get('full_name', '')))}</b>"
-            f" &nbsp; <span style='color:#7DD3FC;font-family:monospace'>[{html.escape(str(self.customer.get('user_id', '')))}]</span>"
+            f"<b style='font-size:15px'>{html.escape(str(self.customer.get('full_name', '')))}</b>"
+            f" &nbsp; <span style='color:#7DD3FC;font-family:JetBrains Mono, monospace'>[{html.escape(str(self.customer.get('user_id', '')))}]</span>"
         )
+        self.hdr_title.setStyleSheet("border:none;background:transparent;")
         hdr.addWidget(self.hdr_title)
 
-        self.enc_pill = QLabel("AES-256-GCM • 256-bit")
+        self.enc_pill = QLabel("AES-256-GCM")
         self.enc_pill.setStyleSheet(
             "background:rgba(52,211,153,0.14); color:#6EE7B7; border:1px solid #10B981; "
             "border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;"
         )
         hdr.addWidget(self.enc_pill)
 
-        self.sync_status_lbl = QLabel("Loading vault...")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;")
+        self.sync_status_lbl = QLabel("Ready")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;border:none;background:transparent;")
         hdr.addWidget(self.sync_status_lbl, 1)
 
-        btn_edit_prof = QPushButton("Edit Profile")
+        btn_edit_prof = QPushButton("Profile")
+        btn_edit_prof.setIcon(svg_icon("edit", "#FFFFFF", 15))
         btn_edit_prof.setProperty("accent", "primary")
         btn_edit_prof.clicked.connect(self.open_edit_profile)
 
-        btn_sec = QPushButton("Security & Logs")
+        btn_sec = QPushButton("Security")
+        btn_sec.setIcon(svg_icon("shield", "#38BDF8", 15))
         btn_sec.clicked.connect(self.open_security_dialog)
 
-        self.btn_theme = QPushButton("Light Theme")
+        self.btn_theme = QPushButton("Theme")
+        self.btn_theme.setIcon(svg_icon("palette", "#38BDF8", 15))
         self.btn_theme.clicked.connect(self._toggle_theme)
 
         btn_upd = QPushButton("Updates")
+        btn_upd.setIcon(svg_icon("download", "#38BDF8", 15))
         btn_upd.clicked.connect(lambda: CloudAndUpdaterDialog(self, default_portal_url=self.base_url).exec())
 
-        btn_ref = QPushButton("Refresh")
+        btn_ref = QPushButton("Sync")
+        btn_ref.setIcon(svg_icon("refresh", "#FFFFFF", 15))
         btn_ref.setProperty("accent", "cyan")
         btn_ref.clicked.connect(lambda: self.refresh_all(silent=False))
 
-        btn_signout = QPushButton("Close Vault" if self.embedded_admin else "Sign Out")
+        btn_signout = QPushButton("Close" if self.embedded_admin else "Sign Out")
+        btn_signout.setIcon(svg_icon("logout", "#FB7185", 15))
         btn_signout.setProperty("accent", "danger")
         btn_signout.clicked.connect(self._handle_sign_out)
 
@@ -159,16 +184,16 @@ class CustomerPortalWindow(QDialog):
         left.addWidget(btn_photo)
 
         # Profile Details Card
-        prof_box = QFrame()
-        prof_box.setStyleSheet("QFrame { background:#0F172A; border:1px solid #1E2D4A; border-radius:12px; }")
+        prof_box = GlowCard(self)
         play = QVBoxLayout(prof_box)
         play.setContentsMargins(12, 10, 12, 10)
         play.setSpacing(6)
         phdr = QHBoxLayout()
-        plbl = QLabel("<b>Profile Details</b> <span style='color:#94A3B8;font-size:11px'>(User ID locked to ADMIN-2)</span>")
+        plbl = QLabel("<b>Profile Details</b> <span style='color:#94A3B8;font-size:11px'>(User ID: ADMIN-2)</span>")
         plbl.setStyleSheet("border:none;background:transparent;")
         phdr.addWidget(plbl, 1)
-        b_ep = QPushButton("Edit / Custom Fields")
+        b_ep = QPushButton("Custom Fields")
+        b_ep.setIcon(svg_icon("edit", "#FFFFFF", 14))
         b_ep.setProperty("accent", "primary")
         b_ep.clicked.connect(self.open_edit_profile)
         phdr.addWidget(b_ep)
@@ -176,15 +201,17 @@ class CustomerPortalWindow(QDialog):
 
         self.prof_lbl = QLabel(self._profile_html())
         self.prof_lbl.setWordWrap(True)
-        self.prof_lbl.setStyleSheet("border:none;background:transparent;color:#e2e8f0;line-height:1.4;")
+        self.prof_lbl.setStyleSheet("border:none;background:transparent;line-height:1.45;")
         play.addWidget(self.prof_lbl)
         left.addWidget(prof_box)
 
         self.ledger_lbl = QLabel("Billing: loading...")
-        self.ledger_lbl.setStyleSheet("padding:10px;background:#0F172A;border:1px solid #1E2D4A;border-radius:10px;color:#7dd3fc;font-weight:bold;")
+        self.ledger_lbl.setProperty("glass", True)
+        self.ledger_lbl.setStyleSheet("padding:10px;border-radius:12px;color:#7dd3fc;font-weight:bold;")
         left.addWidget(self.ledger_lbl)
 
-        btn_ledger = QPushButton("View Tasks & Payment History")
+        btn_ledger = QPushButton("Tasks & Billing")
+        btn_ledger.setIcon(svg_icon("wallet", "#FFFFFF", 15))
         btn_ledger.setProperty("accent", "emerald")
         btn_ledger.clicked.connect(self.open_ledger_dialog)
         left.addWidget(btn_ledger)
@@ -193,7 +220,7 @@ class CustomerPortalWindow(QDialog):
         left_scroll.setWidget(left_host)
         main_split.addWidget(left_scroll)
 
-        # ── Right Panel: Search / Category Manager / Split Vault ────────────
+        # ── Right Panel: Search / Categories & Sub-Categories / Grid-Tile-List Vault
         right_w = QWidget()
         right = QVBoxLayout(right_w)
         right.setContentsMargins(6, 0, 0, 0)
@@ -201,7 +228,7 @@ class CustomerPortalWindow(QDialog):
 
         bar = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("🔍 Search documents by title, sub-category, ID...")
+        self.search_edit.setPlaceholderText("Search documents...")
         self.search_edit.textChanged.connect(self._render_docs)
 
         self.cat_combo = QComboBox()
@@ -211,24 +238,41 @@ class CustomerPortalWindow(QDialog):
         self.sort_combo.addItems(["Newest", "Name A-Z", "Category", "Largest"])
         self.sort_combo.currentTextChanged.connect(self._render_docs)
 
+        self._view_btns = {}
+        for vmode, vicon, vtip in (
+            ("grid", "grid", "Grid View"),
+            ("tile", "tile", "Tile View"),
+            ("list", "list", "List View"),
+        ):
+            vb = QPushButton()
+            vb.setIcon(svg_icon(vicon, "#38BDF8", 15))
+            vb.setToolTip(vtip)
+            vb.setFixedWidth(36)
+            vb.clicked.connect(lambda _c=False, m=vmode: self._switch_view_mode(m))
+            self._view_btns[vmode] = vb
+
         btn_add_cat = QPushButton("+ Category")
+        btn_add_cat.setIcon(svg_icon("plus", "#FFFFFF", 14))
         btn_add_cat.setProperty("accent", "emerald")
         btn_add_cat.clicked.connect(self.add_category_dialog)
 
-        btn_del_cat = QPushButton("Delete Category")
+        btn_del_cat = QPushButton("Del Category")
+        btn_del_cat.setIcon(svg_icon("trash", "#FB7185", 14))
         btn_del_cat.setProperty("accent", "danger")
         btn_del_cat.clicked.connect(self.delete_selected_category)
 
         bar.addWidget(self.search_edit, 2)
         bar.addWidget(self.cat_combo, 1)
         bar.addWidget(self.sort_combo, 1)
+        for vb in self._view_btns.values():
+            bar.addWidget(vb)
         bar.addWidget(btn_add_cat)
         bar.addWidget(btn_del_cat)
         right.addLayout(bar)
 
-        # Sub-category filter bar (ADMIN-2 defined inside selected category)
+        # Sub-category filter bar (Customer & ADMIN-2 can both Add/Delete!)
         self.subcat_bar = QFrame()
-        self.subcat_bar.setStyleSheet("QFrame { background:#0B1222; border:1px solid #1E2D4A; border-radius:10px; }")
+        self.subcat_bar.setProperty("glass", True)
         self.subcat_lay = QHBoxLayout(self.subcat_bar)
         self.subcat_lay.setContentsMargins(10, 6, 10, 6)
         self.subcat_lay.setSpacing(6)
@@ -236,39 +280,33 @@ class CustomerPortalWindow(QDialog):
         right.addWidget(self.subcat_bar)
 
         vault_split = QSplitter(Qt.Horizontal)
-        self.doc_list = QTreeWidget()
-        self.doc_list.setHeaderHidden(True)
-        self.doc_list.setStyleSheet(
-            "QTreeWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
-            "QTreeWidget::item { padding:6px 8px; border-radius:8px; margin-bottom:2px; }"
-            "QTreeWidget::item:selected { background:#1d4ed8; color:#ffffff; }"
-            "QTreeWidget::item:hover { background:#16213a; }"
-        )
-        self.doc_list.currentItemChanged.connect(lambda cur, _prev: self._update_inline_preview(cur))
-        self.doc_list.itemDoubleClicked.connect(lambda _it, _col: self.view_selected())
-        vault_split.addWidget(self.doc_list)
+        self.doc_gallery = VaultDocGallery(self._on_gallery_menu_action)
+        self.doc_gallery.docSelected.connect(self._update_inline_preview)
+        self.doc_gallery.docActivated.connect(lambda d: (setattr(self, "_active_doc", d), self.view_selected()))
+        self.doc_gallery.batchAction.connect(self._on_batch_action)
+        vault_split.addWidget(self.doc_gallery)
 
-        self.inline_preview = QLabel("Select a document to preview\n(Double-click to open full viewer)")
+        self.inline_preview = QLabel("Select a document to preview\n(Double-click to zoom)")
+        self.inline_preview.setProperty("glass", True)
         self.inline_preview.setAlignment(Qt.AlignCenter)
         self.inline_preview.setMinimumWidth(280)
-        self.inline_preview.setStyleSheet(
-            "background:#0b1222; border:1px solid #1e2d4a; border-radius:12px; color:#94a3b8; padding:10px;"
-        )
+        self.inline_preview.setStyleSheet("color:#94a3b8;padding:10px;border-radius:14px;")
         vault_split.addWidget(self.inline_preview)
         vault_split.setStretchFactor(0, 3)
         vault_split.setStretchFactor(1, 2)
         right.addWidget(vault_split, 1)
 
         acts = QHBoxLayout()
-        for label, accent, fn in (
-            ("+ Upload Document", "cyan", self.upload_doc),
-            ("View", "primary", self.view_selected),
-            ("Studio", "primary", self.studio_selected),
-            ("Edit Details", "", self.edit_selected),
-            ("Download", "emerald", self.download_selected),
-            ("Delete Doc", "danger", self.delete_selected),
+        for label, icon_name, accent, fn in (
+            ("Upload", "upload", "cyan", self.upload_doc),
+            ("View", "eye", "primary", self.view_selected),
+            ("Studio", "sliders", "primary", self.studio_selected),
+            ("Details", "edit", "", self.edit_selected),
+            ("Download", "download", "emerald", self.download_selected),
+            ("Delete", "trash", "danger", self.delete_selected),
         ):
             b = QPushButton(label)
+            b.setIcon(svg_icon(icon_name, "#FFFFFF" if accent and accent != "danger" else "#94A3B8", 15))
             if accent:
                 b.setProperty("accent", accent)
             b.clicked.connect(fn)
@@ -280,14 +318,76 @@ class CustomerPortalWindow(QDialog):
         main_split.setStretchFactor(1, 2)
         outer.addWidget(main_split, 1)
 
+        self._switch_view_mode("grid")
         self._sync_category_combo()
         self._load_cached_first()
         self.refresh_all(silent=True)
 
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        paint_aurora_backdrop(self, p, self._theme_mode)
+        p.end()
+
+    def _switch_view_mode(self, mode: str) -> None:
+        self.doc_gallery.set_view_mode(mode)
+        for m, btn in getattr(self, "_view_btns", {}).items():
+            btn.setProperty("accent", "primary" if m == mode else "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _on_gallery_menu_action(self, action: str, doc: dict) -> None:
+        self._active_doc = doc
+        if action == "view":
+            self.view_selected()
+        elif action == "studio":
+            self.studio_selected()
+        elif action == "edit":
+            self.edit_selected()
+        elif action == "download":
+            self.download_selected()
+        elif action == "delete":
+            self.delete_selected()
+
+    def _on_batch_action(self, action: str, docs: list) -> None:
+        if not docs:
+            return
+        if action == "delete":
+            if QMessageBox.question(self, "Delete Selected", f"Delete {len(docs)} documents?") != QMessageBox.Yes:
+                return
+            def _work():
+                for d in docs:
+                    self._api_json("DELETE", f"/api/documents/{d['doc_uid']}")
+            run_bg(self, _work, lambda _r: (self.doc_gallery.selected_uids.clear(), self.refresh_all(silent=True)),
+                   lambda msg: QMessageBox.warning(self, "Error", msg))
+        elif action == "move":
+            cats = self.categories or ["General"]
+            cat_name, ok = QInputDialog.getItem(self, "Move Selected", "Target category:", cats, 0, False)
+            if not ok or not cat_name:
+                return
+            def _work_move():
+                for d in docs:
+                    self._api_json("PUT", f"/api/documents/{d['doc_uid']}", {"category": cat_name})
+            run_bg(self, _work_move, lambda _r: (self.doc_gallery.selected_uids.clear(), self.refresh_all(silent=True)),
+                   lambda msg: QMessageBox.warning(self, "Error", msg))
+        elif action == "download":
+            out_dir = QFileDialog.getExistingDirectory(self, "Select Folder to Save Selected Documents")
+            if not out_dir:
+                return
+            def _work_dl():
+                for d in docs:
+                    raw = self._api_bytes(f"/api/documents/{d['doc_uid']}/download")
+                    fname = str(d.get("original_name") or f"{d['doc_uid']}{d.get('ext', '')}")
+                    Path(out_dir, fname).write_bytes(raw)
+            run_bg(self, _work_dl, lambda _r: show_frosted_toast(self, f"Saved {len(docs)} files", "ok"),
+                   lambda msg: QMessageBox.warning(self, "Error", msg))
+
     def _toggle_theme(self) -> None:
-        next_mode = "light" if self._theme_mode == "dark" else "dark"
-        self._theme_mode = apply_app_theme(next_mode)
-        self.btn_theme.setText("Dark Theme" if self._theme_mode == "light" else "Light Theme")
+        keys = list(FROST_THEMES.keys())
+        idx = (keys.index(self._theme_mode) + 1) % len(keys) if self._theme_mode in keys else 0
+        self._theme_mode = apply_app_theme(keys[idx])
+        self.btn_theme.setText(FROST_THEMES[self._theme_mode]["label"])
+        self.update()
+        show_frosted_toast(self, f"Theme: {FROST_THEMES[self._theme_mode]['label']}", "info")
 
     def _handle_sign_out(self) -> None:
         if not self.embedded_admin:
@@ -357,12 +457,12 @@ class CustomerPortalWindow(QDialog):
             if w:
                 w.deleteLater()
         cat = self.cat_combo.currentText()
-        subs = self._sub_cats_for(cat) if cat and cat != "ALL" else []
-        if not subs:
+        if not cat or cat == "ALL":
             self.subcat_bar.setVisible(False)
             return
+        subs = self._sub_cats_for(cat)
         self.subcat_bar.setVisible(True)
-        lbl = QLabel(f"<b>{html.escape(cat)} Sub-Categories:</b>")
+        lbl = QLabel(f"<b>{html.escape(cat)}:</b>")
         lbl.setStyleSheet("border:none;background:transparent;color:#7DD3FC;font-size:12px;")
         self.subcat_lay.addWidget(lbl)
         for s in ["ALL", *subs]:
@@ -372,6 +472,50 @@ class CustomerPortalWindow(QDialog):
             btn.clicked.connect(lambda _c=False, sub=s: self._select_sub_cat(sub))
             self.subcat_lay.addWidget(btn)
         self.subcat_lay.addStretch()
+
+        b_add_sub = QPushButton("+ Sub-Cat")
+        b_add_sub.setIcon(svg_icon("plus", "#34D399", 13))
+        b_add_sub.clicked.connect(lambda _c=False, c=cat: self.add_subcategory_dialog(c))
+        self.subcat_lay.addWidget(b_add_sub)
+        if subs:
+            b_del_sub = QPushButton("Del Sub-Cat")
+            b_del_sub.setIcon(svg_icon("trash", "#FB7185", 13))
+            b_del_sub.setProperty("accent", "danger")
+            b_del_sub.clicked.connect(lambda _c=False, c=cat: self.delete_subcategory_dialog(c))
+            self.subcat_lay.addWidget(b_del_sub)
+
+    def add_subcategory_dialog(self, cat: str) -> None:
+        raw, ok = QInputDialog.getText(self, "Add Sub-Category", f"Sub-categories for '{cat}' (comma-separated):")
+        if not ok or not raw.strip():
+            return
+        names = [x.strip() for x in raw.split(",") if x.strip()]
+        if not names:
+            return
+        def _ok(res: dict) -> None:
+            if isinstance(res.get("sub_categories"), dict):
+                self.sub_categories = dict(res["sub_categories"])
+            self._rebuild_subcat_bar()
+            show_frosted_toast(self, "Sub-category added", "ok")
+        run_bg(self, lambda: self._api_json("POST", "/api/me/subcategories", {"category": cat, "names": names}),
+               _ok, lambda msg: QMessageBox.warning(self, "Error", msg))
+
+    def delete_subcategory_dialog(self, cat: str) -> None:
+        subs = self._sub_cats_for(cat)
+        if not subs:
+            return
+        sub, ok = QInputDialog.getItem(self, "Delete Sub-Category", f"Select sub-category to remove from '{cat}':", subs, 0, False)
+        if not ok or not sub:
+            return
+        def _ok(res: dict) -> None:
+            if isinstance(res.get("sub_categories"), dict):
+                self.sub_categories = dict(res["sub_categories"])
+            if self.selected_sub_cat == sub:
+                self.selected_sub_cat = "ALL"
+            self._rebuild_subcat_bar()
+            self.refresh_all(silent=True)
+            show_frosted_toast(self, "Sub-category deleted", "ok")
+        run_bg(self, lambda: self._api_json("POST", "/api/me/subcategories/delete", {"category": cat, "name": sub}),
+               _ok, lambda msg: QMessageBox.warning(self, "Error", msg))
 
     def _select_sub_cat(self, sub: str) -> None:
         self.selected_sub_cat = sub
@@ -416,10 +560,9 @@ class CustomerPortalWindow(QDialog):
         return raw
 
     def _selected_doc(self) -> dict | None:
-        item = self.doc_list.currentItem()
-        doc = item.data(0, Qt.UserRole) if item is not None else None
+        doc = self._active_doc or getattr(self.doc_gallery, "current_doc", None)
         if not isinstance(doc, dict):
-            QMessageBox.information(self, "Select Document", "Please expand a category folder and select a document.")
+            QMessageBox.information(self, "Select Document", "Please select a document first.")
             return None
         return doc
 
@@ -534,38 +677,7 @@ class CustomerPortalWindow(QDialog):
         elif sort_by == "Largest":
             items.sort(key=lambda x: int(x.get("size_bytes", 0)), reverse=True)
         self.filtered_docs = items
-        self.doc_list.clear()
-
-        grouped: dict[str, list[dict]] = {}
-        if cat == "ALL" and not q:
-            for c_name in self.categories:
-                grouped[c_name] = []
-        for d in items:
-            grouped.setdefault(str(d.get("category") or "General"), []).append(d)
-
-        for cat_name in grouped.keys():
-            folder = QTreeWidgetItem([f"📁 {cat_name}  ({len(grouped[cat_name])})"])
-            folder.setData(0, Qt.UserRole, None)
-            self.doc_list.addTopLevelItem(folder)
-            for d in grouped[cat_name]:
-                kb = max(1, int(d.get("size_bytes", 0)) // 1024)
-                sub = f" › {html.escape(str(d['sub_category']))}" if d.get("sub_category") else ""
-                exp = f"  •  Exp: {html.escape(str(d['expiry_date']))}" if d.get("expiry_date") else ""
-                child = QTreeWidgetItem(folder)
-                child.setData(0, Qt.UserRole, d)
-                card = QLabel(
-                    f"<div style='line-height:1.4'>"
-                    f"<b style='color:#f8fafc;font-size:13px'>📄 {html.escape(str(d.get('title', '')))}</b><br>"
-                    f"<span style='color:#7dd3fc;font-size:11px'>{html.escape(cat_name)}{sub}</span>"
-                    f"<span style='color:#94a3b8;font-size:11px'>  •  {kb} KB{exp}</span>"
-                    f"</div>"
-                )
-                card.setStyleSheet(
-                    "background:#111c33; border:1px solid #24365a; border-radius:10px; padding:8px 12px; margin:2px 0;"
-                )
-                self.doc_list.setItemWidget(child, 0, card)
-            if q or cat != "ALL":
-                folder.setExpanded(True)
+        self.doc_gallery.set_docs(items)
 
     # ── Per-Customer Category Management ────────────────────────────────────
 
@@ -852,7 +964,9 @@ class CustomerPortalWindow(QDialog):
             self.inline_preview.setText("Preview unavailable")
 
     def _update_inline_preview(self, item) -> None:
-        doc = item.data(0, Qt.UserRole) if item is not None else None
+        doc = item if isinstance(item, dict) else (item.data(0, Qt.UserRole) if item is not None else None)
+        if isinstance(doc, dict):
+            self._active_doc = doc
         self._preview_gen += 1
         gen = self._preview_gen
         if not isinstance(doc, dict):

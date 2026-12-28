@@ -21,8 +21,16 @@ class PortalApiClient(
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/3.0"
+        private const val USER_AGENT = "CustomerDeskPro-Android/4.0"
     }
+
+    data class ApkReleaseInfo(
+        val tag: String,
+        val version: String,
+        val notes: String,
+        val downloadUrl: String,
+        val sizeBytes: Long,
+    )
 
     data class AuthResult(
         val role: String, // "customer", "admin", or "admin_p2"
@@ -208,10 +216,16 @@ class PortalApiClient(
 
     fun customerBootstrap(): JSONObject = request("GET", "/api/customer/bootstrap", auth = true)
 
-    fun checkLatestApkRelease(
-        currentVersion: String = "3.0.0",
+    fun fetchRuntimeConfig(): JSONObject? = try {
+        request("GET", "/api/app/runtime-config", auth = false, timeoutMs = 8_000)
+    } catch (_: Exception) {
+        null
+    }
+
+    fun checkLatestApkReleaseDetailed(
+        currentVersion: String = "4.0.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
-    ): Pair<String, String>? {
+    ): ApkReleaseInfo? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8_000
@@ -241,10 +255,52 @@ class PortalApiClient(
             val a = assets.getJSONObject(i)
             val name = a.optString("name")
             if (name.endsWith(".apk", ignoreCase = true)) {
-                return tag to a.optString("browser_download_url")
+                val cleanNotes = json.optString("body")
+                    .lines()
+                    .map { it.trim().trimStart('#', '*', '-', '•').trim() }
+                    .filter { it.isNotBlank() && !it.startsWith("<!--") }
+                    .take(5)
+                    .joinToString("\n• ", prefix = "• ")
+                return ApkReleaseInfo(
+                    tag = tag,
+                    version = remoteVer,
+                    notes = cleanNotes.ifBlank { "• Security, speed, and Frosted UI updates." },
+                    downloadUrl = a.optString("browser_download_url"),
+                    sizeBytes = a.optLong("size", 0L),
+                )
             }
         }
         return null
+    }
+
+    fun checkLatestApkRelease(
+        currentVersion: String = "4.0.0",
+        repo: String = "anmolsaurabh-cloud/customer-desk-pro",
+    ): Pair<String, String>? {
+        val rel = checkLatestApkReleaseDetailed(currentVersion, repo) ?: return null
+        return rel.tag to rel.downloadUrl
+    }
+
+    fun customerAddSubCategories(category: String, names: List<String>): Map<String, List<String>> {
+        val arr = JSONArray()
+        names.forEach { if (it.isNotBlank()) arr.put(it.trim()) }
+        val res = request(
+            "POST",
+            "/api/me/subcategories",
+            JSONObject().put("category", category.trim()).put("names", arr),
+            auth = true,
+        )
+        return parseSubCatMap(res.optJSONObject("sub_categories"))
+    }
+
+    fun customerDeleteSubCategory(category: String, name: String): Map<String, List<String>> {
+        val res = request(
+            "POST",
+            "/api/me/subcategories/delete",
+            JSONObject().put("category", category.trim()).put("name", name.trim()),
+            auth = true,
+        )
+        return parseSubCatMap(res.optJSONObject("sub_categories"))
     }
 
     private fun parseSubCatMap(obj: JSONObject?): Map<String, List<String>> {

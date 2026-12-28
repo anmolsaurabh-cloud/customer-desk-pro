@@ -31,8 +31,18 @@ jobs:
 
       - name: Build Debug APK (CustomerDeskPro.apk)
         working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/cdp-release.jks
+            export ANDROID_KEYSTORE_PATH=/tmp/cdp-release.jks
+          fi
           gradle assembleDebug --no-daemon
+          rm -f /tmp/cdp-release.jks
 
       - name: Prepare APK Artifact
         run: |

@@ -3,26 +3,32 @@
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDate, QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt
+from PySide6.QtCore import QDate, QEasingCurve, QPropertyAnimation, QRect, QRectF, QTimer, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QConicalGradient,
     QFont,
+    QFontDatabase,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QRadialGradient,
     QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QCalendarWidget,
+    QFrame,
     QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
+    QLabel,
     QPushButton,
     QWidget,
 )
@@ -396,12 +402,276 @@ QListWidget::item:selected {
 """
 
 
-def apply_app_theme(mode: str = "dark") -> str:
+_FONTS_LOADED = False
+
+FROST_THEMES: dict[str, dict[str, Any]] = {
+    "frost-obsidian": {
+        "label": "Frost Obsidian",
+        "dark": True,
+        "bg": "#060913",
+        "surface": "rgba(15, 23, 42, 0.72)",
+        "tile": "rgba(21, 32, 58, 0.66)",
+        "border": "rgba(226, 232, 240, 0.16)",
+        "text": "#F8FAFC",
+        "muted": "#94A3B8",
+        "accent": "#38BDF8",
+        "accent2": "#6366F1",
+        "orb1": "#0EA5E9",
+        "orb2": "#6366F1",
+    },
+    "crystal-mist": {
+        "label": "Crystal Mist",
+        "dark": False,
+        "bg": "#EDF3FA",
+        "surface": "rgba(255, 255, 255, 0.78)",
+        "tile": "rgba(241, 246, 253, 0.85)",
+        "border": "rgba(15, 23, 42, 0.12)",
+        "text": "#0F172A",
+        "muted": "#475569",
+        "accent": "#0284C7",
+        "accent2": "#4F46E5",
+        "orb1": "#38BDF8",
+        "orb2": "#818CF8",
+    },
+    "aurora-velvet": {
+        "label": "Aurora Velvet",
+        "dark": True,
+        "bg": "#0B0618",
+        "surface": "rgba(28, 16, 56, 0.72)",
+        "tile": "rgba(40, 22, 78, 0.66)",
+        "border": "rgba(233, 213, 255, 0.18)",
+        "text": "#FAF5FF",
+        "muted": "#C4B5FD",
+        "accent": "#E879F9",
+        "accent2": "#8B5CF6",
+        "orb1": "#EC4899",
+        "orb2": "#7C3AED",
+    },
+    "emerald-glass": {
+        "label": "Emerald Glass",
+        "dark": True,
+        "bg": "#031512",
+        "surface": "rgba(7, 36, 30, 0.74)",
+        "tile": "rgba(11, 52, 44, 0.68)",
+        "border": "rgba(167, 243, 208, 0.18)",
+        "text": "#ECFDF5",
+        "muted": "#A7F3D0",
+        "accent": "#34D399",
+        "accent2": "#0D9488",
+        "orb1": "#10B981",
+        "orb2": "#0EA5E9",
+    },
+}
+
+
+def load_bundled_fonts() -> None:
+    global _FONTS_LOADED
+    if _FONTS_LOADED:
+        return
+    fonts_dir = Path(__file__).resolve().parent / "fonts"
+    if fonts_dir.is_dir():
+        for ttf in fonts_dir.glob("*.ttf"):
+            try:
+                QFontDatabase.addApplicationFont(str(ttf))
+            except Exception:
+                pass
     app = QApplication.instance()
-    chosen = "light" if str(mode).lower() == "light" else "dark"
     if app is not None:
-        app.setStyleSheet(LIGHT_STUDIO_QSS if chosen == "light" else STUDIO_QSS)
-    return chosen
+        f = QFont("Plus Jakarta Sans", 10)
+        f.setHintingPreference(QFont.PreferNoHinting)
+        app.setFont(f)
+    _FONTS_LOADED = True
+
+
+def build_frosted_qss(theme_id: str = "frost-obsidian") -> str:
+    t = FROST_THEMES.get(theme_id) or FROST_THEMES["frost-obsidian"]
+    return f"""
+QMainWindow, QDialog {{
+    background-color: {t['bg']};
+    color: {t['text']};
+    font-family: "Plus Jakarta Sans", "Segoe UI", "Noto Sans", sans-serif;
+    font-size: 13px;
+}}
+QWidget {{
+    color: {t['text']};
+    font-family: "Plus Jakarta Sans", "Segoe UI", "Noto Sans", sans-serif;
+    font-size: 13px;
+}}
+QFrame[glass="true"], QGroupBox {{
+    background-color: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 16px;
+}}
+QGroupBox {{
+    margin-top: 14px;
+    padding-top: 12px;
+    font-weight: 700;
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 14px;
+    padding: 0 6px;
+    color: {t['accent']};
+}}
+QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {{
+    background-color: {t['tile']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 11px;
+    padding: 8px 12px;
+    selection-background-color: {t['accent2']};
+}}
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {{
+    border: 1.5px solid {t['accent']};
+}}
+QPushButton {{
+    background-color: {t['tile']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 11px;
+    padding: 7px 13px;
+    font-weight: 600;
+}}
+QPushButton:hover {{
+    border-color: {t['accent']};
+}}
+QPushButton:pressed {{
+    padding-top: 8px;
+    padding-bottom: 6px;
+}}
+QPushButton[accent="primary"], QPushButton[accent="cyan"] {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t['accent']}, stop:1 {t['accent2']});
+    border: 1px solid rgba(255,255,255,0.28);
+    color: #FFFFFF;
+    font-weight: 700;
+}}
+QPushButton[accent="emerald"] {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #059669, stop:1 #10B981);
+    border: 1px solid rgba(167,243,208,0.38);
+    color: #FFFFFF;
+    font-weight: 700;
+}}
+QPushButton[accent="danger"] {{
+    background: rgba(225, 29, 72, 0.22);
+    border: 1px solid rgba(251, 113, 133, 0.55);
+    color: #FB7185;
+    font-weight: 700;
+}}
+QTabBar::tab {{
+    background: transparent;
+    color: {t['muted']};
+    padding: 8px 16px;
+    border-radius: 10px;
+    font-weight: 700;
+}}
+QTabBar::tab:selected {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t['accent']}, stop:1 {t['accent2']});
+    color: #FFFFFF;
+}}
+QProgressBar {{
+    background-color: {t['tile']};
+    border: 1px solid {t['border']};
+    border-radius: 8px;
+    text-align: center;
+    height: 18px;
+}}
+QProgressBar::chunk {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t['accent']}, stop:1 {t['accent2']});
+    border-radius: 7px;
+}}
+"""
+
+
+def try_apply_win_acrylic(widget: QWidget) -> None:
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    try:
+        import ctypes
+
+        hwnd = int(widget.winId())
+        dwm = ctypes.windll.dwmapi
+        val = ctypes.c_int(2)  # Mica/Backdrop hint on Win11 22H2+
+        dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
+def paint_aurora_backdrop(widget: QWidget, painter: QPainter, theme_id: str = "frost-obsidian") -> None:
+    t = FROST_THEMES.get(theme_id) or FROST_THEMES["frost-obsidian"]
+    rect = widget.rect()
+    painter.fillRect(rect, QColor(t["bg"]))
+    for cx, cy, col, alpha in (
+        (rect.width() * 0.14, rect.height() * 0.15, t["orb1"], 48),
+        (rect.width() * 0.86, rect.height() * 0.82, t["orb2"], 52),
+    ):
+        c = QColor(col)
+        c.setAlpha(alpha)
+        grad = QRadialGradient(cx, cy, max(240.0, rect.width() * 0.45))
+        grad.setColorAt(0.0, c)
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(rect, QBrush(grad))
+
+
+def apply_app_theme(mode: str = "frost-obsidian") -> str:
+    load_bundled_fonts()
+    app = QApplication.instance()
+    low = str(mode or "frost-obsidian").lower()
+    if low == "light":
+        chosen = "crystal-mist"
+    elif low == "dark":
+        chosen = "frost-obsidian"
+    else:
+        chosen = low if low in FROST_THEMES else "frost-obsidian"
+    if app is not None:
+        app.setStyleSheet(build_frosted_qss(chosen))
+    return low if low in ("light", "dark") else chosen
+
+
+class GlowCard(QFrame):
+    """Frosted glass card with smooth hover glow elevation (Qt6 PropertyAnimation)."""
+
+    def __init__(self, parent=None, *, glow_color: str = "#38BDF8") -> None:
+        super().__init__(parent)
+        self.setProperty("glass", True)
+        self._shadow = QGraphicsDropShadowEffect(self)
+        c = QColor(glow_color)
+        c.setAlpha(35)
+        self._shadow.setColor(c)
+        self._shadow.setBlurRadius(12)
+        self._shadow.setOffset(0, 4)
+        self.setGraphicsEffect(self._shadow)
+        self._anim = QPropertyAnimation(self._shadow, b"blurRadius", self)
+        self._anim.setDuration(180)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def enterEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._shadow.blurRadius())
+        self._anim.setEndValue(28)
+        self._anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._shadow.blurRadius())
+        self._anim.setEndValue(12)
+        self._anim.start()
+        super().leaveEvent(event)
+
+
+def show_frosted_toast(parent: QWidget, message: str, kind: str = "info") -> None:
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    col = "#10B981" if kind == "ok" else ("#FB7185" if kind == "err" else "#38BDF8")
+    lbl = QLabel(f"  {message}  ", parent)
+    lbl.setStyleSheet(
+        f"background:rgba(15,23,42,0.92);color:#F8FAFC;border:1.5px solid {col};"
+        "border-radius:12px;padding:9px 14px;font-weight:700;"
+    )
+    lbl.adjustSize()
+    lbl.move(max(12, parent.width() - lbl.width() - 22), max(12, parent.height() - lbl.height() - 22))
+    lbl.show()
+    QTimer.singleShot(2800, lbl.deleteLater)
 
 
 def make_circular_avatar_pixmap(

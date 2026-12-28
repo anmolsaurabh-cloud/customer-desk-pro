@@ -1,447 +1,280 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="en" data-theme="frost-obsidian">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Customer Desk Pro — Secure Document Vault</title>
-  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Customer Desk Pro</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
 </head>
 <body>
   <div class="bg-orb orb-1"></div>
   <div class="bg-orb orb-2"></div>
   <div class="bg-orb orb-3"></div>
 
-  <!-- ── Login View ─────────────────────────────────────────────────────── -->
-  <main id="login-view" class="auth-shell">
-    <section class="auth-card glass">
+  <!-- Auth View -->
+  <section id="authSection" class="auth-shell">
+    <div class="hero-pane glass fx-tile">
       <div class="brand-row">
-        <div class="brand-mark">CD</div>
+        <div class="brand-mark" id="heroBrandIcon"></div>
         <div>
-          <h1>Customer Desk <span class="accent">Pro</span></h1>
-          <p class="subtitle">AES-256-GCM Encrypted Vault &bull; v3.0</p>
+          <strong style="font-size:1.1rem;">Customer Desk Pro</strong>
+          <p class="muted" id="heroCryptoBadge">AES-256-GCM Encrypted Vault</p>
         </div>
       </div>
+      <h1 class="hero-title">Frosted Digital Vault &amp; Identity Studio</h1>
+      <div class="hero-features">
+        <div class="feat-pill fx-tile"><span class="feat-icon" id="fiShield"></span><span>256-Bit Vault</span></div>
+        <div class="feat-pill fx-tile"><span class="feat-icon" id="fiCard"></span><span>3D CR80 Identity</span></div>
+        <div class="feat-pill fx-tile"><span class="feat-icon" id="fiGrid"></span><span>Grid · Tile · List</span></div>
+        <div class="feat-pill fx-tile"><span class="feat-icon" id="fiStudio"></span><span>Document Studio</span></div>
+      </div>
+    </div>
 
-      <form id="login-form" autocomplete="on">
-        <label class="field">
-          <span>Customer User ID</span>
-          <input id="login-uid" type="text" placeholder="Assigned by Admin (e.g. CUST-1001)" required autocomplete="username" />
-        </label>
+    <div class="auth-card glass beam-box">
+      <div class="auth-head">
+        <h2 style="margin:0;font-size:1.25rem;" id="authTitle">Sign In</h2>
+        <button id="authThemeBtn" type="button" class="btn btn-icon-sm" title="Switch Theme"></button>
+      </div>
 
-        <label class="field">
-          <span>Password</span>
+      <form id="loginForm" class="auth-form">
+        <label>User ID<input id="loginUserId" required autocomplete="username" placeholder="CUST-1001" /></label>
+        <label>Password
           <div class="pw-wrap">
-            <input id="login-pw" type="password" placeholder="Enter your password" required autocomplete="current-password" />
-            <button type="button" id="toggle-pw" class="icon-btn" aria-label="Show password">Show</button>
+            <input id="loginPassword" type="password" required autocomplete="current-password" placeholder="••••••••" />
+            <button type="button" class="pw-eye" id="toggleLoginPw" title="Show/Hide"></button>
           </div>
         </label>
-
-        <div id="login-error" class="alert hidden"></div>
-
-        <button type="submit" id="login-btn" class="btn btn-primary btn-full">
-          Sign In Securely
-        </button>
-
-        <div style="display:flex;gap:8px">
-          <button type="button" id="open-register-btn" class="btn btn-ghost sm hidden" style="flex:1">Create Account</button>
-          <button type="button" id="open-forgot-btn" class="btn btn-ghost sm" style="flex:1">Forgot Password?</button>
-        </div>
+        <button type="submit" class="btn btn-primary w-full" id="loginSubmitBtn">Unlock Vault</button>
       </form>
 
-      <div class="auth-footer">
-        <span class="shield-dot"></span>
-        <span>AES-256-GCM &bull; Zero-Trust Private Vault</span>
-      </div>
-      <div id="auth-policy-note" class="muted" style="text-align:center;margin-top:10px;font-size:0.78rem">
-        Usernames are assigned exclusively by Admin (ADMIN-2).
-      </div>
-    </section>
-  </main>
+      <form id="registerForm" class="auth-form hidden">
+        <label>User ID (Optional)<input id="regUserId" placeholder="CUST-XXXX" /></label>
+        <label>Full Name<input id="regFullName" required placeholder="Full Name" /></label>
+        <label>Mobile<input id="regPhone" placeholder="+91 ..." /></label>
+        <label>Password (min 8 chars)<input id="regPassword" type="password" required minlength="8" /></label>
+        <button type="submit" class="btn btn-primary w-full">Create Account</button>
+      </form>
 
-  <!-- ── Customer Portal View ───────────────────────────────────────────── -->
-  <div id="portal-view" class="portal-shell hidden">
-    <header class="topbar glass">
-      <div class="brand-row">
-        <div class="brand-mark sm">CD</div>
-        <div>
-          <strong class="topbar-title">Customer Desk <span class="accent">Pro</span></strong>
-          <span class="topbar-sub" id="topbar-user">Secure Vault</span>
-        </div>
-        <span class="sec-pill" id="enc-badge">AES-256-GCM</span>
+      <form id="forgotForm" class="auth-form hidden">
+        <label>User ID<input id="forgotUserId" required placeholder="CUST-1001" /></label>
+        <label>Mobile Number<input id="forgotPhone" required placeholder="+91 ..." /></label>
+        <label>Email<input id="forgotEmail" type="email" required placeholder="you@example.com" /></label>
+        <label>New Password<input id="forgotNewPw" type="password" required minlength="8" /></label>
+        <button type="submit" class="btn btn-primary w-full">Reset Password</button>
+      </form>
+
+      <div class="auth-foot">
+        <button type="button" id="toggleForgotBtn" class="btn btn-sm">Forgot Password</button>
+        <button type="button" id="toggleRegBtn" class="btn btn-sm hidden">Sign Up</button>
+        <a href="/admin" class="btn btn-sm">Admin</a>
       </div>
-      <div class="topbar-actions">
-        <button id="open-profile-btn" class="btn btn-ghost sm">Edit Profile</button>
-        <button id="theme-toggle-btn" class="btn btn-ghost sm">Day Mode</button>
-        <button id="open-security-btn" class="btn btn-ghost sm">Security &amp; Logs</button>
-        <button id="logout-btn" class="btn btn-danger-soft sm">Sign Out</button>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <section id="appSection" class="app-shell hidden">
+    <header class="topbar glass">
+      <div class="top-left">
+        <div id="topBrandIcon" class="brand-mark" style="width:40px;height:40px;border-radius:13px;"></div>
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong id="topName">Member</strong>
+            <span id="topUid" class="pill mono">CUST</span>
+          </div>
+          <div class="muted" id="topStats" style="font-size:0.74rem;">AES-256-GCM</div>
+        </div>
+      </div>
+
+      <nav class="nav-rail" id="navRail">
+        <button type="button" class="nav-tab active" data-tab="vault" id="tabBtnVault">Vault</button>
+        <button type="button" class="nav-tab" data-tab="studio" id="tabBtnStudio">Studio</button>
+        <button type="button" class="nav-tab" data-tab="card" id="tabBtnCard">Identity</button>
+        <button type="button" class="nav-tab" data-tab="billing" id="tabBtnBilling">Ledger</button>
+      </nav>
+
+      <div class="top-right">
+        <button type="button" id="uploadTriggerBtn" class="btn btn-primary btn-sm">Upload</button>
+        <button type="button" id="themeBtn" class="btn btn-icon-sm" title="Switch Frosted Theme"></button>
+        <button type="button" id="securityBtn" class="btn btn-icon-sm" title="Security"></button>
+        <button type="button" id="refreshBtn" class="btn btn-icon-sm" title="Sync"></button>
+        <button type="button" id="logoutBtn" class="btn btn-danger btn-icon-sm" title="Sign Out"></button>
       </div>
     </header>
 
-    <div class="portal-grid">
-      <!-- Left Column: 3D ID Card + Profile Details -->
-      <section class="panel glass id-panel">
-        <div class="panel-head">
-          <div>
-            <h2>Digital 3D ID Card</h2>
-            <p class="muted">ISO CR80 &bull; Hover to tilt &bull; Protected Photo</p>
-          </div>
-          <div style="display:flex;gap:6px">
-            <button id="flip-card-btn" class="btn btn-ghost sm">Flip</button>
-            <button id="download-card-btn" class="btn btn-primary sm">PNG</button>
-          </div>
+    <!-- Vault Tab -->
+    <section id="tab-vault" class="pane-card glass">
+      <div class="vault-bar">
+        <div class="search-box">
+          <span id="searchIconSlot"></span>
+          <input id="docSearch" placeholder="Search documents..." />
         </div>
-
-        <div class="card-stage" id="card-stage">
-          <div class="id-card-3d" id="id-card-3d">
-            <div class="card-face card-front">
-              <div class="holo-sheen" id="holo-sheen"></div>
-              <div class="card-top">
-                <div class="card-brand">
-                  <span class="chip-dot"></span>
-                  <span>CUSTOMER DESK PRO</span>
-                </div>
-                <span class="tier-pill" id="card-tier">VERIFIED MEMBER</span>
-              </div>
-
-              <div class="card-mid">
-                <div class="avatar-ring">
-                  <div class="avatar-inner" id="card-initials">CD</div>
-                </div>
-                <div class="card-identity">
-                  <div class="card-name" id="card-name">Customer Name</div>
-                  <div class="card-id" id="card-uid">CUST-0000</div>
-                  <div class="card-meta" id="card-phone">—</div>
-                </div>
-              </div>
-
-              <div class="card-bottom">
-                <div class="emv-chip">
-                  <span></span><span></span><span></span><span></span>
-                </div>
-                <div class="card-bottom-info">
-                  <small>MEMBER SINCE</small>
-                  <strong id="card-since">2026</strong>
-                </div>
-                <div class="card-bottom-info right">
-                  <small>BLOOD</small>
-                  <strong id="card-blood">—</strong>
-                </div>
-              </div>
-            </div>
-
-            <div class="card-face card-back">
-              <div class="mag-stripe"></div>
-              <div class="back-body">
-                <div class="back-details">
-                  <div><small>EMAIL</small><span id="card-email">—</span></div>
-                  <div><small>DATE OF BIRTH</small><span id="card-dob">—</span></div>
-                  <div><small>ADDRESS</small><span id="card-address">—</span></div>
-                </div>
-                <div class="qr-box" id="card-qr" title="Customer Verification Code"></div>
-              </div>
-              <div class="back-foot">
-                <span>AES-256-GCM &bull; Private Vault</span>
-                <span id="card-uid-back">CUST-0000</span>
-              </div>
-            </div>
-          </div>
+        <select id="sortSelect" style="width:auto;min-width:128px;">
+          <option value="newest">Newest</option>
+          <option value="name">A – Z</option>
+          <option value="size">Size</option>
+        </select>
+        <div class="segmented" id="viewSwitcher">
+          <button type="button" class="seg-btn active" data-view="grid" id="viewGridBtn" title="Grid View">Grid</button>
+          <button type="button" class="seg-btn" data-view="tile" id="viewTileBtn" title="Tile View">Tile</button>
+          <button type="button" class="seg-btn" data-view="list" id="viewListBtn" title="List View">List</button>
         </div>
+      </div>
 
-        <input id="card-photo-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
-        <button id="upload-photo-btn" class="btn btn-ghost btn-full sm">Upload / Change ID Photo (Core Field)</button>
+      <div id="catBar" class="chip-row"></div>
+      <div id="subCatBar" class="chip-row hidden"></div>
+      <div id="docGrid"></div>
+    </section>
 
-        <div class="kpi-strip" style="margin-top:12px">
-          <div class="kpi-box">
-            <span class="kpi-label">Documents</span>
-            <strong class="kpi-val" id="kpi-docs">0</strong>
+    <!-- Studio Tab -->
+    <section id="tab-studio" class="pane-card glass hidden">
+      <div class="studio-grid">
+        <div class="studio-stage"><img id="studioPreviewImg" alt="Preview" /><p id="studioEmptyMsg" class="muted">Select a document in Vault to edit.</p></div>
+        <div style="display:grid;gap:10px;align-content:start;">
+          <label>Document<select id="studioDocSelect"></select></label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button type="button" id="studioRotateBtn" class="btn btn-sm" style="flex:1;">Rotate 90°</button>
+            <span id="studioRotVal" class="pill mono">0°</span>
           </div>
-          <div class="kpi-box">
-            <span class="kpi-label">Due Balance</span>
-            <strong class="kpi-val" id="kpi-due">₹0</strong>
-          </div>
-        </div>
-
-        <!-- Profile Summary + Custom Fields -->
-        <div class="profile-summary">
-          <div class="profile-summary-head">
-            <strong style="font-size:0.95rem">My Profile Details</strong>
-            <button id="edit-profile-inline-btn" class="btn btn-primary xs">Edit &amp; Custom Fields</button>
-          </div>
-          <div id="profile-kv-list" class="profile-kv-grid"></div>
-        </div>
-      </section>
-
-      <!-- Right Column: Categories + Sub-Categories + Document Vault -->
-      <section class="panel glass vault-panel">
-        <div class="panel-head wrap">
-          <div>
-            <h2>My Encrypted Documents</h2>
-            <p class="muted">Manage your categories, upload, preview &amp; enhance safely</p>
-          </div>
-          <div class="search-wrap">
-            <input id="doc-search" type="search" placeholder="Search documents..." />
-            <select id="cat-filter"></select>
-            <select id="doc-sort">
-              <option value="newest">Sort: Newest</option>
-              <option value="name">Sort: Name A-Z</option>
-              <option value="category">Sort: Category</option>
-              <option value="size">Sort: Largest</option>
+          <label>Filter
+            <select id="studioFilter">
+              <option value="none">Original</option>
+              <option value="enhance">Auto Enhance</option>
+              <option value="bw">Black &amp; White</option>
+              <option value="scan">Document Scan</option>
             </select>
+          </label>
+          <label>Format<select id="studioFormat"><option value="PNG">PNG</option><option value="JPEG">JPEG</option><option value="PDF">PDF</option></select></label>
+          <label>Target Size (KB)<input id="studioTargetKb" type="number" min="0" placeholder="Optional" /></label>
+          <button type="button" id="studioApplyBtn" class="btn btn-primary w-full">Save New Version</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Identity & Profile Tab -->
+    <section id="tab-card" class="pane-card glass hidden">
+      <div class="id-layout">
+        <div style="display:grid;gap:12px;">
+          <div id="cr80Host"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+            <button type="button" id="flipCardBtn" class="btn btn-sm">Flip</button>
+            <button type="button" id="dlCardPngBtn" class="btn btn-sm btn-primary">Download PNG</button>
+            <label class="btn btn-sm" style="cursor:pointer;">Photo<input id="photoUploadInput" type="file" accept="image/png,image/jpeg,image/webp" hidden /></label>
           </div>
         </div>
-
-        <!-- Category Manager Strip -->
-        <div class="cat-bar" id="cust-cat-bar"></div>
-        <div class="subcat-bar hidden" id="cust-subcat-bar"></div>
-
-        <form id="add-cat-form" style="display:flex;gap:8px;margin-bottom:14px">
-          <input id="cust-new-cat" class="inline-input" type="text" placeholder="Add new category (e.g. Property, Tax, Medical)" maxlength="36" required />
-          <button type="submit" class="btn btn-ghost sm">+ Add Category</button>
-        </form>
-
-        <!-- Upload Dropzone -->
-        <form id="upload-form" class="upload-zone">
-          <input id="file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.txt" hidden />
-          <div class="drop-area" id="drop-area">
-            <div class="drop-title">Drop a document here or <span class="accent">browse file</span></div>
-            <div class="drop-sub">PDF, JPG, PNG, WEBP, BMP, TIFF, TXT &bull; Max 20 MB &bull; AES-256-GCM Encrypted</div>
-            <div id="selected-file-label" class="selected-file hidden"></div>
+        <div style="display:grid;gap:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <h3 style="margin:0;font-size:1rem;">Profile &amp; Custom Fields</h3>
+            <button type="button" id="editProfileBtn" class="btn btn-sm btn-primary">Edit Profile</button>
           </div>
-          <div class="upload-controls">
-            <input id="doc-title" type="text" placeholder="Document title (optional)" />
-            <select id="doc-category"></select>
-            <select id="doc-subcategory"><option value="">Sub-Category (optional)</option></select>
-            <button type="submit" id="upload-btn" class="btn btn-primary">Upload</button>
-          </div>
-          <div id="upload-status" class="upload-status hidden"></div>
-        </form>
+          <div id="profileKvGrid" class="kv-grid"></div>
+        </div>
+      </div>
+    </section>
 
-        <div id="doc-list" class="doc-list"></div>
-      </section>
+    <!-- Billing & Tasks Tab -->
+    <section id="tab-billing" class="pane-card glass hidden">
+      <div class="kpi-row">
+        <div class="kpi-tile fx-tile"><span class="muted">Total Billed</span><div class="kpi-val" id="ledBilled">₹0</div></div>
+        <div class="kpi-tile fx-tile"><span class="muted">Total Paid</span><div class="kpi-val" style="color:var(--success)" id="ledPaid">₹0</div></div>
+        <div class="kpi-tile fx-tile"><span class="muted">Balance Due</span><div class="kpi-val" style="color:var(--danger)" id="ledDue">₹0</div></div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
+        <div><h3 style="margin:0 0 10px;font-size:0.95rem;">Tasks</h3><div id="custTasksList" style="display:grid;gap:8px;"></div></div>
+        <div><h3 style="margin:0 0 10px;font-size:0.95rem;">Payments</h3><div id="custPaysList" style="display:grid;gap:8px;"></div></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- Floating Multi-Select Bar -->
+  <div id="multiSelectDock" class="select-dock glass hidden">
+    <strong id="multiSelCount" style="font-size:0.84rem;padding:0 6px;">0 selected</strong>
+    <button type="button" id="msSelectAllBtn" class="btn btn-sm">All</button>
+    <button type="button" id="msMoveBtn" class="btn btn-sm">Move</button>
+    <button type="button" id="msDownloadBtn" class="btn btn-sm btn-primary">Download</button>
+    <button type="button" id="msDeleteBtn" class="btn btn-sm btn-danger">Delete</button>
+    <button type="button" id="msCancelBtn" class="btn btn-icon-sm" title="Cancel"></button>
+  </div>
+
+  <!-- Upload Modal -->
+  <div id="uploadModal" class="modal hidden">
+    <form id="uploadForm" class="modal-box glass">
+      <div class="modal-head"><h3 style="margin:0;">Upload Document</h3><button type="button" class="btn btn-icon-sm" data-close="uploadModal">✕</button></div>
+      <label>Title<input id="upTitle" required placeholder="Document Title" /></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Category<select id="upCategory"></select></label>
+        <label>Sub-Category<select id="upSubCategory"></select></label>
+      </div>
+      <label>File<input id="upFile" type="file" required /></label>
+      <button type="submit" class="btn btn-primary w-full">Encrypt &amp; Upload</button>
+    </form>
+  </div>
+
+  <!-- Document Preview Modal -->
+  <div id="previewModal" class="modal hidden">
+    <div class="modal-box modal-wide glass">
+      <div class="modal-head"><strong id="previewTitle">Preview</strong><button type="button" class="btn btn-icon-sm" data-close="previewModal">✕</button></div>
+      <div id="previewBody" class="studio-stage"></div>
     </div>
   </div>
 
-  <!-- ── Edit Profile & Custom Fields Modal ─────────────────────────────── -->
-  <div id="profile-modal" class="modal hidden">
-    <div class="modal-card glass">
-      <div class="modal-head">
-        <strong>Edit Profile &amp; Custom Fields</strong>
-        <button id="profile-close" class="btn btn-ghost sm">Close</button>
+  <!-- Edit Document Modal -->
+  <div id="editDocModal" class="modal hidden">
+    <form id="editDocForm" class="modal-box glass">
+      <div class="modal-head"><h3 style="margin:0;">Edit Document</h3><button type="button" class="btn btn-icon-sm" data-close="editDocModal">✕</button></div>
+      <input type="hidden" id="edDocUid" />
+      <label>Title<input id="edTitle" required /></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Category<select id="edCategory"></select></label>
+        <label>Sub-Category<select id="edSubCategory"></select></label>
       </div>
-      <form id="profile-form" class="sec-form">
-        <label class="field">
-          <span class="field-head"><span>Username / User ID</span><span class="lock-badge">Locked • ADMIN-2 Only</span></span>
-          <input id="pf-uid" type="text" readonly />
-        </label>
-        <label class="field">
-          <span class="field-head"><span>Full Name *</span><span class="const-badge">Constant Field</span></span>
-          <input id="pf-name" type="text" required maxlength="120" />
-        </label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <label class="field">
-            <span class="field-head"><span>Mobile Number</span><span class="const-badge">Constant</span></span>
-            <input id="pf-phone" type="text" maxlength="40" placeholder="+91 ..." />
-          </label>
-          <label class="field">
-            <span class="field-head"><span>Date of Birth</span><span class="const-badge">Constant</span></span>
-            <input id="pf-dob" type="date" />
-          </label>
-        </div>
-        <label class="field">
-          <span class="field-head"><span>Address</span><span class="const-badge">Constant Field</span></span>
-          <input id="pf-address" type="text" maxlength="240" />
-        </label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <label class="field"><span>Email</span><input id="pf-email" type="email" maxlength="120" /></label>
-          <label class="field"><span>Blood Group</span><input id="pf-blood" type="text" maxlength="16" placeholder="e.g. O+" /></label>
-        </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Issue Date<input id="edIssueDate" type="date" /></label>
+        <label>Expiry Date<input id="edExpiryDate" type="date" /></label>
+      </div>
+      <button type="submit" class="btn btn-primary w-full">Save</button>
+    </form>
+  </div>
 
-        <hr style="border:none;border-top:1px solid var(--border);margin:8px 0" />
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <strong style="font-size:0.9rem">Custom Profile Fields</strong>
-          <button type="button" id="pf-add-cf-btn" class="btn btn-ghost xs">+ Add Field</button>
-        </div>
-        <p class="muted" style="font-size:0.75rem">Add any extra fields you want (e.g. Father Name, PAN, Nominee) — constant fields (Name, DOB, Address, Mobile, Photo) cannot be deleted.</p>
-        <div id="pf-cf-list" style="display:flex;flex-direction:column;gap:8px"></div>
+  <!-- Edit Profile & Custom Fields Modal -->
+  <div id="profileModal" class="modal hidden">
+    <form id="profileForm" class="modal-box glass">
+      <div class="modal-head"><h3 style="margin:0;">Edit Profile</h3><button type="button" class="btn btn-icon-sm" data-close="profileModal">✕</button></div>
+      <label>User ID (Assigned by ADMIN-2)<input id="pfUserId" readonly /></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Full Name<input id="pfName" required /></label>
+        <label>Mobile<input id="pfPhone" /></label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Date of Birth<input id="pfDob" type="date" /></label>
+        <label>Blood Group<input id="pfBlood" placeholder="O+" /></label>
+      </div>
+      <label>Email<input id="pfEmail" type="email" /></label>
+      <label>Address<input id="pfAddress" /></label>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+        <strong style="font-size:0.84rem;">Custom Fields</strong>
+        <button type="button" id="addCustomFieldBtn" class="btn btn-sm">+ Add Field</button>
+      </div>
+      <div id="customFieldsEditor" style="display:grid;gap:8px;"></div>
+      <button type="submit" class="btn btn-primary w-full">Save Profile</button>
+    </form>
+  </div>
 
-        <div id="profile-status" class="upload-status hidden"></div>
-        <button type="submit" id="profile-save-btn" class="btn btn-primary">Save Profile Changes</button>
+  <!-- Security Modal -->
+  <div id="securityModal" class="modal hidden">
+    <div class="modal-box glass">
+      <div class="modal-head"><h3 style="margin:0;">Security</h3><button type="button" class="btn btn-icon-sm" data-close="securityModal">✕</button></div>
+      <form id="pwForm" style="display:grid;gap:10px;">
+        <label>Current Password<input id="curPw" type="password" required /></label>
+        <label>New Password (min 8 chars)<input id="newPw" type="password" required minlength="8" /></label>
+        <button type="submit" class="btn btn-primary w-full">Update Password</button>
       </form>
+      <strong style="font-size:0.84rem;">Recent Activity</strong>
+      <div id="auditList" style="display:grid;gap:6px;max-height:200px;overflow:auto;"></div>
     </div>
   </div>
 
-  <!-- ── Self-Registration Modal (if enabled) ───────────────────────────── -->
-  <div id="register-modal" class="modal hidden">
-    <div class="modal-card glass">
-      <div class="modal-head">
-        <strong>Create Customer Account</strong>
-        <button id="register-close" class="btn btn-ghost sm">Close</button>
-      </div>
-      <form id="register-form" class="sec-form">
-        <label class="field"><span>Choose User ID</span><input id="reg-uid" type="text" placeholder="e.g. RAHUL2026" required /></label>
-        <label class="field"><span>Full Name</span><input id="reg-name" type="text" placeholder="Your Full Name" required /></label>
-        <label class="field"><span>Phone Number</span><input id="reg-phone" type="text" placeholder="+91 ..." /></label>
-        <label class="field"><span>Password</span><input id="reg-pw" type="password" placeholder="Min 8 chars (letters + numbers)" required minlength="8" /></label>
-        <div id="reg-err" class="alert hidden"></div>
-        <button type="submit" class="btn btn-primary">Create Account &amp; Sign In</button>
-      </form>
-    </div>
-  </div>
-
-  <!-- ── Forgot Password Modal ──────────────────────────────────────────── -->
-  <div id="forgot-modal" class="modal hidden">
-    <div class="modal-card glass">
-      <div class="modal-head">
-        <strong>Forgot Password</strong>
-        <button id="forgot-close" class="btn btn-ghost sm">Close</button>
-      </div>
-      <form id="forgot-form" class="sec-form">
-        <label class="field"><span>Your User ID</span><input id="fg-uid" type="text" required /></label>
-        <label class="field"><span>Registered Phone</span><input id="fg-phone" type="text" placeholder="+91 ..." /></label>
-        <div id="fg-status" class="upload-status hidden"></div>
-        <button type="submit" class="btn btn-primary">Send Reset Request</button>
-      </form>
-    </div>
-  </div>
-
-  <!-- ── Document Edit Modal ────────────────────────────────────────────── -->
-  <div id="doc-edit-modal" class="modal hidden">
-    <div class="modal-card glass">
-      <div class="modal-head">
-        <strong>Edit Document Details</strong>
-        <button id="doc-edit-close" class="btn btn-ghost sm">Close</button>
-      </div>
-      <form id="doc-edit-form" class="sec-form">
-        <input id="de-uid" type="hidden" />
-        <label class="field"><span>Document Name</span><input id="de-title" type="text" required /></label>
-        <label class="field"><span>Category</span><select id="de-category"></select></label>
-        <label class="field"><span>Sub-Category</span><select id="de-sub"></select></label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <label class="field"><span>Issue Date</span><input id="de-issue" type="date" /></label>
-          <label class="field"><span>Expiry Date</span><input id="de-expiry" type="date" /></label>
-        </div>
-        <div id="doc-edit-status" class="upload-status hidden"></div>
-        <button type="submit" class="btn btn-primary">Save Changes</button>
-      </form>
-    </div>
-  </div>
-
-  <!-- ── Document Studio Modal ──────────────────────────────────────────── -->
-  <div id="studio-modal" class="modal hidden">
-    <div class="modal-card glass wide">
-      <div class="modal-head">
-        <strong id="studio-title">Document Studio</strong>
-        <button id="studio-close" class="btn btn-ghost sm">Close</button>
-      </div>
-      <div style="display:grid;grid-template-columns:1.1fr 0.9fr;gap:16px;align-items:start">
-        <div id="studio-canvas-wrap" class="preview-body" style="min-height:340px;position:relative;user-select:none;overflow:hidden;cursor:crosshair" title="Left-drag: Crop | Right-drag: Rotate">
-          <img id="studio-preview-img" alt="Preview" draggable="false" style="max-height:58vh;transition:filter 0.1s;pointer-events:none" />
-          <iframe id="studio-preview-pdf" class="hidden" title="PDF Preview" style="width:100%;height:58vh;border:none;background:#fff;border-radius:10px"></iframe>
-          <div id="studio-crop-box" class="hidden" style="position:absolute;border:2px dashed #38bdf8;background:rgba(56,189,248,0.16);pointer-events:none"></div>
-          <div style="position:absolute;bottom:8px;left:8px;background:rgba(2,6,23,0.72);color:#bae6fd;padding:4px 8px;border-radius:6px;font-size:0.72rem;pointer-events:none">Left-drag: Crop &bull; Right-drag: Rotate</div>
-        </div>
-        <form id="studio-form" class="sec-form">
-          <input id="st-uid" type="hidden" />
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            <label class="field"><span>Format</span>
-              <select id="st-format">
-                <option value="jpg">JPG</option>
-                <option value="png">PNG</option>
-                <option value="pdf">PDF</option>
-              </select>
-            </label>
-            <label class="field"><span>Rotate</span>
-              <select id="st-rotate">
-                <option value="0">0°</option>
-                <option value="90">90°</option>
-                <option value="180">180°</option>
-                <option value="270">270°</option>
-              </select>
-            </label>
-          </div>
-          <label class="field"><span>Target Size (KB)</span>
-            <input id="st-kb" type="number" min="5" max="20480" placeholder="Optional (e.g. 50 or 200)" />
-          </label>
-          <label class="field"><span>Custom Rotation (<span id="st-rot-val">0</span>°)</span>
-            <input id="st-rot-slider" type="range" min="-180" max="180" value="0" />
-          </label>
-          <label class="field"><span>Brightness (<span id="st-br-val">100</span>%)</span>
-            <input id="st-brightness" type="range" min="40" max="180" value="100" />
-          </label>
-          <label class="field"><span>Contrast (<span id="st-ct-val">100</span>%)</span>
-            <input id="st-contrast" type="range" min="40" max="200" value="100" />
-          </label>
-          <label class="field"><span>Saturation (<span id="st-sat-val">100</span>%)</span>
-            <input id="st-saturation" type="range" min="0" max="220" value="100" />
-          </label>
-          <label class="field"><span>Sharpness (<span id="st-shp-val">100</span>%)</span>
-            <input id="st-sharpness" type="range" min="50" max="250" value="100" />
-          </label>
-          <label class="field"><span>Smoothness / Blur (<span id="st-sm-val">0</span>)</span>
-            <input id="st-smooth" type="range" min="0" max="5" step="0.5" value="0" />
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:0.88rem;color:#cbd5e1">
-            <input id="st-gray" type="checkbox" style="width:auto" />
-            <span>Black &amp; White (Grayscale Scan)</span>
-          </label>
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">
-            <label class="field"><span>Left %</span><input id="st-cl" type="number" min="0" max="90" value="0" /></label>
-            <label class="field"><span>Top %</span><input id="st-ct" type="number" min="0" max="90" value="0" /></label>
-            <label class="field"><span>Right %</span><input id="st-cr" type="number" min="10" max="100" value="100" /></label>
-            <label class="field"><span>Bottom %</span><input id="st-cb" type="number" min="10" max="100" value="100" /></label>
-          </div>
-          <div style="display:flex;gap:8px">
-            <button type="button" id="st-apply-crop" class="btn btn-ghost sm" style="flex:1">Apply Crop Preview</button>
-            <button type="button" id="st-reset-crop" class="btn btn-ghost sm">Reset</button>
-          </div>
-          <div id="studio-status" class="upload-status hidden"></div>
-          <button type="submit" id="studio-save-btn" class="btn btn-primary">Save as New Version (v2+)</button>
-        </form>
-      </div>
-    </div>
-  </div>
-
-  <!-- ── Preview Modal ──────────────────────────────────────────────────── -->
-  <div id="preview-modal" class="modal hidden">
-    <div class="modal-card glass wide">
-      <div class="modal-head">
-        <strong id="preview-title">Document Preview</strong>
-        <div class="modal-actions">
-          <a id="preview-download" class="btn btn-primary sm" download>Download</a>
-          <button id="preview-close" class="btn btn-ghost sm">Close</button>
-        </div>
-      </div>
-      <div id="preview-body" class="preview-body"></div>
-    </div>
-  </div>
-
-  <!-- ── Security & Activity Modal ──────────────────────────────────────── -->
-  <div id="security-modal" class="modal hidden">
-    <div class="modal-card glass">
-      <div class="modal-head">
-        <strong>Security &amp; Account Activity</strong>
-        <button id="security-close" class="btn btn-ghost sm">Close</button>
-      </div>
-      <div class="alert-warn" style="margin-bottom:12px" id="sec-info-box">
-        Vault Cipher: <strong>AES-256-GCM (256-bit)</strong> &bull; Changing password signs out all older sessions automatically.
-      </div>
-      <form id="password-form" class="sec-form">
-        <h3>Change Password</h3>
-        <input id="cur-pw" type="password" placeholder="Current password" required />
-        <input id="new-pw" type="password" placeholder="New password (min 8 chars, mix letters + numbers)" required minlength="8" />
-        <div class="pw-meter-track"><div id="pw-meter-fill" class="pw-meter-fill"></div></div>
-        <div id="pw-meter-lbl" class="muted" style="font-size:0.75rem">Password strength: —</div>
-        <div id="pw-status" class="upload-status hidden"></div>
-        <button type="submit" class="btn btn-primary">Update Password</button>
-      </form>
-      <div class="audit-section">
-        <h3>Recent Security Activity</h3>
-        <ul id="audit-list" class="audit-list"></ul>
-      </div>
-    </div>
-  </div>
-
-  <script src="/app.js"></script>
+  <div id="toastStack" class="toast-stack"></div>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

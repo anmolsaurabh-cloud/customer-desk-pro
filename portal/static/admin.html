@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="frost-obsidian">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -10,14 +10,15 @@
 <body>
   <div class="bg-orb orb-1"></div>
   <div class="bg-orb orb-2"></div>
+  <div class="bg-orb orb-3"></div>
 
-  <main id="admin-login-view" class="auth-shell">
-    <section class="auth-card glass">
+  <main id="admin-login-view" class="auth-shell" style="grid-template-columns:minmax(320px,440px);justify-content:center;">
+    <section class="auth-card glass beam-box">
       <div class="brand-row">
         <div class="brand-mark">AD</div>
         <div>
-          <h1>Admin <span class="accent">Console</span></h1>
-          <p class="subtitle">Zero-Trust Staff Access &bull; Dual Role Security &bull; v3.0</p>
+          <h1 style="margin:0;font-size:1.3rem;">Admin <span class="accent">Console</span></h1>
+          <p class="muted">Zero-Trust Staff &amp; Owner Access · v4.0</p>
         </div>
       </div>
 
@@ -63,13 +64,12 @@
 
     <!-- Owner Controls (ADMIN-2 ONLY) -->
     <section id="adm-owner-bar" class="panel glass hidden" style="margin-top:16px">
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-        <strong style="margin-right:6px">Theme Manager (ADMIN-2):</strong>
-        <button type="button" class="btn btn-ghost sm" data-theme="midnight">Midnight</button>
-        <button type="button" class="btn btn-ghost sm" data-theme="ocean">Ocean</button>
-        <button type="button" class="btn btn-ghost sm" data-theme="emerald">Emerald</button>
-        <button type="button" class="btn btn-ghost sm" data-theme="royal">Royal</button>
-        <button type="button" class="btn btn-ghost sm" data-theme="day">Daylight</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <strong style="margin-right:6px">Frosted Theme:</strong>
+        <button type="button" class="btn btn-ghost sm" data-theme="frost-obsidian">Frost Obsidian</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="crystal-mist">Crystal Mist</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="aurora-velvet">Aurora Velvet</button>
+        <button type="button" class="btn btn-ghost sm" data-theme="emerald-glass">Emerald Glass</button>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
         <strong style="margin-right:6px">Layout Manager (ADMIN-2):</strong>

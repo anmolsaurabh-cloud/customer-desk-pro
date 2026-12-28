@@ -1,12 +1,15 @@
-"""Desktop PySide6 dialog for Cloud Portal Sync, Dual Admin Recovery, and Auto-Updater."""
+"""Desktop PySide6 dialog for Cloud Connection, Admin Recovery, Hot-Patch & Progress Updater."""
 
 from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -15,52 +18,78 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
 )
 
-from app.updater import CURRENT_VERSION, DEFAULT_GITHUB_REPO, check_latest_release
+try:
+    from hotpatch import fetch_and_apply_portal_hotpatch
+    from net_client import run_bg
+    from ui_icons import svg_icon
+    from updater import (
+        CURRENT_VERSION,
+        DEFAULT_GITHUB_REPO,
+        apply_update_with_rollback,
+        check_latest_release,
+        download_file_with_progress,
+    )
+except ImportError:  # pragma: no cover
+    from app.hotpatch import fetch_and_apply_portal_hotpatch  # type: ignore[no-redef]
+    from app.net_client import run_bg  # type: ignore[no-redef]
+    from app.ui_icons import svg_icon  # type: ignore[no-redef]
+    from app.updater import (  # type: ignore[no-redef]
+        CURRENT_VERSION,
+        DEFAULT_GITHUB_REPO,
+        apply_update_with_rollback,
+        check_latest_release,
+        download_file_with_progress,
+    )
 
 
 class CloudAndUpdaterDialog(QDialog):
-    """Connects the native Desktop App to the Cloud Portal API & GitHub Auto-Updater."""
+    """Connects the native Desktop App to Cloud Portal, Ed25519 Hot-Patches & In-App Progress Updater."""
 
     def __init__(self, parent=None, default_portal_url: str = "https://customer-desk-pro.onrender.com") -> None:
         super().__init__(parent)
-        self.setWindowTitle("Customer Desk Pro — Cloud Portal & Auto-Updater")
+        self.setWindowTitle(f"Updates & Recovery — v{CURRENT_VERSION}")
         self.setMinimumWidth(520)
+        self._cancel_dl = False
+        self._latest_release = None
 
         root = QVBoxLayout(self)
-        root.setSpacing(14)
+        root.setSpacing(12)
 
         # ── Cloud Portal Connection ─────────────────────────────────────────
-        cloud_box = QGroupBox("Secure Cloud Portal (Dual Telegram + Offline Vault)")
+        cloud_box = QGroupBox("Server Connection")
         cloud_form = QFormLayout(cloud_box)
         self.url_edit = QLineEdit(default_portal_url)
-        self.url_edit.setPlaceholderText("https://your-portal.onrender.com")
+        self.url_edit.setPlaceholderText("https://customer-desk-pro.onrender.com")
         self.admin_key_edit = QLineEdit()
         self.admin_key_edit.setEchoMode(QLineEdit.Password)
-        self.admin_key_edit.setPlaceholderText("Optional X-Admin-Key for provisioning")
-        cloud_form.addRow("Portal URL:", self.url_edit)
-        cloud_form.addRow("Admin API Key:", self.admin_key_edit)
+        self.admin_key_edit.setPlaceholderText("Optional X-Admin-Key")
+        cloud_form.addRow("Server URL:", self.url_edit)
+        cloud_form.addRow("Admin Key:", self.admin_key_edit)
 
-        self.conn_status = QLabel("Not checked yet.")
+        self.conn_status = QLabel("Ready")
         self.conn_status.setStyleSheet("color: #94a3b8;")
-        test_btn = QPushButton("Test Portal Connection")
+        test_btn = QPushButton("Test Connection")
+        test_btn.setIcon(svg_icon("cloud", "#38BDF8", 16))
         test_btn.clicked.connect(self._test_portal)
         cloud_form.addRow(test_btn, self.conn_status)
         root.addWidget(cloud_box)
 
         # ── Dual Admin Recovery ─────────────────────────────────────────────
-        rec_box = QGroupBox("Admin Password Recovery (ADMIN-1 / ADMIN-2)")
+        rec_box = QGroupBox("Admin Password Recovery")
         rec_form = QFormLayout(rec_box)
         self.rec_admin_id = QLineEdit("ADMIN-1")
         self.rec_code = QLineEdit()
         self.rec_code.setPlaceholderText("Private recovery code")
         self.rec_new_pw = QLineEdit()
         self.rec_new_pw.setEchoMode(QLineEdit.Password)
-        self.rec_new_pw.setPlaceholderText("New password (min 6 chars)")
-        rec_btn = QPushButton("Reset Admin Password")
+        self.rec_new_pw.setPlaceholderText("New password (min 8 chars)")
+        rec_btn = QPushButton("Reset Password")
+        rec_btn.setIcon(svg_icon("key", "#38BDF8", 16))
         rec_btn.clicked.connect(self._recover_admin)
         rec_form.addRow("Admin ID:", self.rec_admin_id)
         rec_form.addRow("Recovery Code:", self.rec_code)
@@ -68,26 +97,55 @@ class CloudAndUpdaterDialog(QDialog):
         rec_form.addRow("", rec_btn)
         root.addWidget(rec_box)
 
-        # ── GitHub Releases Auto-Updater ────────────────────────────────────
-        upd_box = QGroupBox(f"Software Updates & Auto-Rollback (Current: v{CURRENT_VERSION})")
+        # ── Hot-Patches & Streaming In-App Updater ──────────────────────────
+        upd_box = QGroupBox(f"Updates & Module Patches (v{CURRENT_VERSION})")
         upd_layout = QVBoxLayout(upd_box)
         self.repo_edit = QLineEdit(DEFAULT_GITHUB_REPO)
-        self.upd_status = QLabel("Auto-rollback protects your app if any update fails.")
+        self.upd_status = QLabel("Check for lightweight hot-patches or full app releases.")
         self.upd_status.setWordWrap(True)
-        chk_btn = QPushButton("Check GitHub Releases for Updates")
-        chk_btn.clicked.connect(self._check_updates)
-        upd_layout.addWidget(QLabel("GitHub Repository (owner/repo):"))
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+
+        btn_row = QHBoxLayout()
+        self.patch_btn = QPushButton("Check Hot-Patch")
+        self.patch_btn.setIcon(svg_icon("shield", "#34D399", 16))
+        self.patch_btn.setProperty("accent", "emerald")
+        self.patch_btn.clicked.connect(self._check_hotpatch)
+
+        self.chk_btn = QPushButton("Check App Update")
+        self.chk_btn.setIcon(svg_icon("refresh", "#FFFFFF", 16))
+        self.chk_btn.setProperty("accent", "primary")
+        self.chk_btn.clicked.connect(self._check_updates)
+
+        self.dl_btn = QPushButton("Download & Install")
+        self.dl_btn.setIcon(svg_icon("download", "#FFFFFF", 16))
+        self.dl_btn.setProperty("accent", "cyan")
+        self.dl_btn.setVisible(False)
+        self.dl_btn.clicked.connect(self._download_and_install)
+
+        btn_row.addWidget(self.patch_btn)
+        btn_row.addWidget(self.chk_btn)
+        btn_row.addWidget(self.dl_btn)
+
+        upd_layout.addWidget(QLabel("Release Source:"))
         upd_layout.addWidget(self.repo_edit)
-        upd_layout.addWidget(chk_btn)
+        upd_layout.addLayout(btn_row)
+        upd_layout.addWidget(self.progress)
         upd_layout.addWidget(self.upd_status)
         root.addWidget(upd_box)
 
         close_row = QHBoxLayout()
         close_row.addStretch()
         close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self._handle_close)
         close_row.addWidget(close_btn)
         root.addLayout(close_row)
+
+    def _handle_close(self) -> None:
+        self._cancel_dl = True
+        self.accept()
 
     def _test_portal(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
@@ -98,14 +156,14 @@ class CloudAndUpdaterDialog(QDialog):
             with urllib.request.urlopen(f"{base}/api/health", timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("ok"):
-                self.conn_status.setText(f"Online (v{data.get('version', '?')})")
-                self.conn_status.setStyleSheet("color: #22c55e; font-weight: bold;")
+                self.conn_status.setText(f"Online · v{data.get('version', '?')}")
+                self.conn_status.setStyleSheet("color: #34D399; font-weight: bold;")
             else:
                 self.conn_status.setText("Unexpected response.")
-                self.conn_status.setStyleSheet("color: #f97316;")
+                self.conn_status.setStyleSheet("color: #F59E0B;")
         except Exception as exc:
             self.conn_status.setText(f"Offline: {exc}")
-            self.conn_status.setStyleSheet("color: #ef4444;")
+            self.conn_status.setStyleSheet("color: #FB7185;")
 
     def _recover_admin(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
@@ -129,13 +187,96 @@ class CloudAndUpdaterDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))
 
+    def _check_hotpatch(self) -> None:
+        base = self.url_edit.text().strip().rstrip("/")
+        if not base:
+            return
+        self.patch_btn.setEnabled(False)
+        self.upd_status.setText("Checking signed module patches...")
+
+        def _ok(res: dict) -> None:
+            self.patch_btn.setEnabled(True)
+            if res.get("updated"):
+                self.upd_status.setText(f"Verified patch {res.get('version')} staged. Restart app to activate.")
+                QMessageBox.information(self, "Patch Installed", f"Security patch {res.get('version')} verified & ready.")
+            else:
+                self.upd_status.setText(str(res.get("message") or "Modules are up to date."))
+
+        def _err(msg: str) -> None:
+            self.patch_btn.setEnabled(True)
+            self.upd_status.setText(f"Patch check failed: {msg}")
+
+        run_bg(self, lambda: fetch_and_apply_portal_hotpatch(base), _ok, _err)
+
     def _check_updates(self) -> None:
         repo = self.repo_edit.text().strip() or DEFAULT_GITHUB_REPO
         kw = "Windows" if sys.platform == "win32" else "Linux"
-        rel = check_latest_release(repo=repo, asset_keyword=kw, current_version=CURRENT_VERSION)
-        if not rel:
-            self.upd_status.setText(f"You are on the latest version (v{CURRENT_VERSION}) or offline.")
+        self.chk_btn.setEnabled(False)
+        self.upd_status.setText("Checking latest release...")
+
+        def _ok(rel) -> None:
+            self.chk_btn.setEnabled(True)
+            self._latest_release = rel
+            if not rel:
+                self.dl_btn.setVisible(False)
+                self.upd_status.setText(f"Already on latest version (v{CURRENT_VERSION}).")
+                return
+            mb = f" ({rel.size_bytes / (1024 * 1024):.1f} MB)" if getattr(rel, "size_bytes", 0) else ""
+            self.upd_status.setText(f"Update available: {rel.tag}{mb}\n{rel.notes}")
+            self.dl_btn.setVisible(True)
+
+        def _err(msg: str) -> None:
+            self.chk_btn.setEnabled(True)
+            self.upd_status.setText(f"Update check failed: {msg}")
+
+        run_bg(self, lambda: check_latest_release(repo=repo, asset_keyword=kw, current_version=CURRENT_VERSION), _ok, _err)
+
+    def _download_and_install(self) -> None:
+        rel = self._latest_release
+        if not rel or not rel.asset_url:
             return
-        self.upd_status.setText(
-            f"New version available: {rel.tag} ({rel.asset_name}). Ready for safe verified update with auto-rollback."
-        )
+        self._cancel_dl = False
+        self.dl_btn.setEnabled(False)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.upd_status.setText(f"Downloading {rel.asset_name}...")
+
+        dest_dir = Path(tempfile.gettempdir()) / "customer_desk_updates"
+        dest_file = dest_dir / rel.asset_name
+
+        def _work() -> dict:
+            download_file_with_progress(
+                rel.asset_url,
+                dest_file,
+                progress_cb=lambda got, tot: None,
+                cancel_check=lambda: self._cancel_dl,
+            )
+            if rel.asset_name.lower().endswith((".tar.gz", ".tgz", ".zip")) and not getattr(sys, "frozen", False):
+                app_root = Path(__file__).resolve().parent.parent
+                return apply_update_with_rollback(
+                    app_dir=app_root,
+                    archive_path=dest_file,
+                    expected_sha256=rel.sha256,
+                )
+            return {"status": "downloaded", "file": str(dest_file)}
+
+        def _ok(res: dict) -> None:
+            self.progress.setValue(100)
+            self.dl_btn.setEnabled(True)
+            st = res.get("status")
+            if st == "updated":
+                self.upd_status.setText("Update applied cleanly. Restart app to use new version.")
+                QMessageBox.information(self, "Update Complete", "App updated & verified! Please restart.")
+            elif st == "downloaded":
+                fpath = str(res.get("file") or dest_file)
+                self.upd_status.setText(f"Downloaded to {fpath}")
+                QMessageBox.information(self, "Update Ready", f"Downloaded cleanly:\n{fpath}")
+            else:
+                self.upd_status.setText(str(res.get("reason") or "Update rolled back safely."))
+
+        def _err(msg: str) -> None:
+            self.dl_btn.setEnabled(True)
+            self.progress.setVisible(False)
+            self.upd_status.setText(f"Download failed: {msg}")
+
+        run_bg(self, _work, _ok, _err)

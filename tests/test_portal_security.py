@@ -159,6 +159,50 @@ class CryptoAndDesktopHardeningTests(unittest.TestCase):
         self.assertEqual(vault_ops_engine._safe_csv_cell("@SUM(A1)"), "'@SUM(A1)")
         self.assertEqual(vault_ops_engine._safe_csv_cell("normal text"), "normal text")
 
+    def test_ed25519_hotpatch_sign_verify_and_rollback(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        import hotpatch
+
+        priv = Ed25519PrivateKey.generate()
+        pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+        def make_zip(files: dict[str, str]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for k, v in files.items():
+                    zf.writestr(k, v)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "patches"
+            z1 = make_zip({"ui_icons.py": "PATCH_VER = 1\n"})
+            sig1 = priv.sign(z1)
+            res1 = hotpatch.verify_and_install_hotpatch(z1, sig1, patch_version="4.0.1", public_key_hex=pub_hex, root_dir=root)
+            self.assertTrue(res1["ok"])
+            self.assertEqual((root / "current/code/ui_icons.py").read_text(), "PATCH_VER = 1\n")
+
+            # Install second patch & verify rollback back to first
+            z2 = make_zip({"ui_icons.py": "PATCH_VER = 2\n"})
+            res2 = hotpatch.verify_and_install_hotpatch(z2, priv.sign(z2), patch_version="4.0.2", public_key_hex=pub_hex, root_dir=root)
+            self.assertTrue(res2["ok"])
+            self.assertEqual((root / "current/code/ui_icons.py").read_text(), "PATCH_VER = 2\n")
+            self.assertTrue(hotpatch.rollback_hotpatch(root_dir=root))
+            self.assertEqual((root / "current/code/ui_icons.py").read_text(), "PATCH_VER = 1\n")
+
+            # Tampered payload rejected
+            bad_zip = make_zip({"ui_icons.py": "PWNED = True\n"})
+            with self.assertRaises(ValueError):
+                hotpatch.verify_and_install_hotpatch(bad_zip, sig1, patch_version="4.0.9", public_key_hex=pub_hex, root_dir=root)
+
+            # Even signed Zip-Slip or banned executable extension rejected
+            evil_zip = make_zip({"../../escape.py": "x=1"})
+            with self.assertRaises(ValueError):
+                hotpatch.verify_and_install_hotpatch(evil_zip, priv.sign(evil_zip), public_key_hex=pub_hex, root_dir=root)
+            exe_zip = make_zip({"evil.sh": "rm -rf /"})
+            with self.assertRaises(ValueError):
+                hotpatch.verify_and_install_hotpatch(exe_zip, priv.sign(exe_zip), public_key_hex=pub_hex, root_dir=root)
+
 
 class PortalEndToEndSecurityTests(unittest.TestCase):
     @classmethod
@@ -486,7 +530,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(clean_sec["warnings"], [])
 
-    def test_03_login_rate_limiter_blocks_brute_force(self) -> None:
+    def test_99_login_rate_limiter_blocks_brute_force(self) -> None:
         last_code = 0
         for _ in range(10):
             last_code, _, _ = self.http.request(
@@ -495,6 +539,87 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
                 json_body={"user_id": "BRUTE-USER", "password": "WrongPassword1"},
             )
         self.assertEqual(last_code, 429)
+
+    def test_04_v4_customer_subcategories_isolation_and_manifest(self) -> None:
+        # Runtime config, patch manifest & static JS modules (without traversal)
+        code, cfg, _ = self.http.request("GET", "/api/auth/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(cfg.get("version"), "4.0.0")
+
+        code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
+        self.assertEqual(code, 200)
+        self.assertTrue(rt.get("ok"))
+
+        code, pm, _ = self.http.request("GET", "/api/desktop/patch-manifest")
+        self.assertEqual(code, 200)
+        self.assertTrue(pm.get("ok"))
+
+        code, mod_js, _ = self.http.request("GET", "/modules/icons.js")
+        self.assertEqual(code, 200)
+        self.assertIn("svg", mod_js.get("_raw", "").lower())
+
+        code, _, _ = self.http.request("GET", "/modules/../server.py")
+        self.assertIn(code, (403, 404))
+
+        # Login rotated ADMIN-2 (from test_02) or fallback cleanly if run standalone
+        code, a2_l1, _ = self.http.request("POST", "/api/admin/login", json_body={"admin_id": "ADMIN-2", "password": "Admin2Strong!99"})
+        p2_secret = "Master2Strong!99"
+        if code != 200:
+            code, a2_l1, _ = self.http.request("POST", "/api/admin/login", json_body={"admin_id": "ADMIN-2", "password": "admin2345"})
+            p2_secret = "master2026"
+        self.assertEqual(code, 200)
+        code, a2_l2, _ = self.http.request(
+            "POST",
+            "/api/admin/verify-p2",
+            json_body={"preauth_token": a2_l1["preauth_token"], "password2": p2_secret},
+        )
+        self.assertEqual(code, 200)
+        a2_tok = a2_l2["token"]
+
+        for uid, name in (("CUST-V4A", "Alice Alpha"), ("CUST-V4B", "Bob Beta")):
+            code, _, _ = self.http.request(
+                "POST",
+                "/api/admin/customers",
+                token=a2_tok,
+                json_body={"user_id": uid, "full_name": name, "password": "PassUser400"},
+            )
+            self.assertEqual(code, 201)
+
+        _, la, _ = self.http.request("POST", "/api/auth/login", json_body={"user_id": "CUST-V4A", "password": "PassUser400"})
+        _, lb, _ = self.http.request("POST", "/api/auth/login", json_body={"user_id": "CUST-V4B", "password": "PassUser400"})
+        tok_a, tok_b = la["token"], lb["token"]
+
+        # Customer A adds personal sub-categories under ID Proof
+        code, add_res, _ = self.http.request(
+            "POST",
+            "/api/me/subcategories",
+            token=tok_a,
+            json_body={"category": "ID Proof", "names": ["ePassport", "SmartCard"]},
+        )
+        self.assertEqual(code, 201)
+        self.assertIn("ePassport", add_res["sub_categories"].get("ID Proof", []))
+
+        # Customer B remains isolated from Customer A's personal sub-categories
+        code, boot_b, _ = self.http.request("GET", "/api/customer/bootstrap", token=tok_b)
+        self.assertEqual(code, 200)
+        self.assertNotIn("ePassport", boot_b.get("sub_categories", {}).get("ID Proof", []))
+
+        # Customer A deletes own sub-category, but global /api/admin/subcategories still 403
+        code, del_res, _ = self.http.request(
+            "POST",
+            "/api/me/subcategories/delete",
+            token=tok_a,
+            json_body={"category": "ID Proof", "name": "ePassport"},
+        )
+        self.assertEqual(code, 200)
+        self.assertNotIn("ePassport", del_res["sub_categories"].get("ID Proof", []))
+        code, _, _ = self.http.request(
+            "POST",
+            "/api/admin/subcategories",
+            token=tok_a,
+            json_body={"category": "ID Proof", "name": "ForbiddenGlobal"},
+        )
+        self.assertEqual(code, 403)
 
 
 class _InstantStubHandler(BaseHTTPRequestHandler):
@@ -552,6 +677,36 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                     for th in list(getattr(w, "_bg_workers", [])):
                         th.wait(10000)
                     w.close()
+
+                # Modular v4 widgets: VaultDocGallery (Grid/Tile/List), 3D CR80 Card, Cloud/Hotpatch dialog
+                import ui_3d_card
+                import ui_cloud_settings
+                import ui_doc_views
+
+                sample_docs = [
+                    {
+                        "doc_uid": "DOC-1",
+                        "title": "Sample Aadhaar",
+                        "ext": ".pdf",
+                        "category": "ID Proof",
+                        "sub_category": "Aadhaar",
+                        "size_bytes": 42000,
+                        "version_num": 1,
+                    }
+                ]
+                gallery = ui_doc_views.VaultDocGallery(on_menu_action=lambda act, d: None)
+                gallery.set_docs(sample_docs)
+                for mode in ("grid", "tile", "list"):
+                    gallery.set_view_mode(mode)
+                gallery.close()
+
+                card = ui_3d_card.CR80CardWidget()
+                card.canvas.set_customer({"user_id": "CUST-4", "full_name": "Design Test", "phone": "+91-9000000000"})
+                card.close()
+
+                cloud_dlg = ui_cloud_settings.CloudAndUpdaterDialog(default_portal_url=stub_url)
+                cloud_dlg.close()
+
                 app.processEvents()
             finally:
                 if old_cd_data is None:

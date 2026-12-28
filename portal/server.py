@@ -285,7 +285,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "customer-desk-portal",
-                    "version": "3.0.0",
+                    "version": "4.0.0",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -297,8 +297,56 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "public_register_enabled": ALLOW_PUBLIC_REGISTER,
-                    "version": "3.0.0",
+                    "version": "4.0.0",
                     "encryption": encryption_backend_info(),
+                },
+            )
+            return
+
+        if path == "/api/app/runtime-config":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "version": "4.0.0",
+                    "themes": [
+                        {"id": "frost-obsidian", "name": "Frost Obsidian", "dark": True},
+                        {"id": "crystal-mist", "name": "Crystal Mist", "dark": False},
+                        {"id": "aurora-velvet", "name": "Aurora Velvet", "dark": True},
+                        {"id": "emerald-glass", "name": "Emerald Glass", "dark": True},
+                    ],
+                    "default_theme": os.environ.get("PORTAL_DEFAULT_THEME", "frost-obsidian"),
+                    "max_upload_mb": 20,
+                    "min_password_length": 8,
+                    "features": {
+                        "user_categories": True,
+                        "user_subcategories": True,
+                        "view_modes": ["grid", "tile", "list"],
+                        "multi_select": True,
+                        "in_app_updater": True,
+                    },
+                    "announcement": os.environ.get("PORTAL_ANNOUNCEMENT", ""),
+                },
+            )
+            return
+
+        if path == "/api/desktop/patch-manifest":
+            manifest_path = DATA_DIR / "hotpatch_manifest.json"
+            if manifest_path.is_file():
+                try:
+                    raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    self._send_json(200, {"ok": True, "manifest": raw_m})
+                    return
+                except Exception:
+                    pass
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "manifest": {
+                        "app_version": "4.0.0",
+                        "patches": [],
+                    },
                 },
             )
             return
@@ -312,7 +360,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Customer not found"})
                 return
             boot["ok"] = True
-            boot["version"] = "3.0.0"
+            boot["version"] = "4.0.0"
             boot["encryption"] = encryption_backend_info()
             self._send_json(200, boot)
             return
@@ -324,7 +372,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             docs = PORTAL_DB.list_documents_for_customer(cust["id"])
             logs = PORTAL_DB.list_audit_for_customer(cust["id"], limit=20)
             cats = PORTAL_DB.list_customer_categories(cust["id"])
-            sub_cats = PORTAL_DB.list_sub_categories_map()
+            sub_cats = PORTAL_DB.list_customer_sub_categories_map(cust["id"])
             self._send_json(
                 200,
                 {
@@ -348,7 +396,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "categories": PORTAL_DB.list_customer_categories(cust["id"]),
-                    "sub_categories": PORTAL_DB.list_sub_categories_map(),
+                    "sub_categories": PORTAL_DB.list_customer_sub_categories_map(cust["id"]),
                 },
             )
             return
@@ -538,6 +586,12 @@ class PortalHandler(BaseHTTPRequestHandler):
         if path in ("/styles.css", "/app.js", "/admin.js", "/logo.svg"):
             self._serve_static(path.lstrip("/"))
             return
+        if path.startswith("/modules/") and path.endswith(".js"):
+            self._serve_static(path.lstrip("/"))
+            return
+        if path.startswith("/fonts/") and (path.endswith(".ttf") or path.endswith(".woff2")):
+            self._serve_static(path.lstrip("/"))
+            return
 
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
@@ -680,7 +734,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "categories": cats,
-                    "sub_categories": PORTAL_DB.list_sub_categories_map(),
+                    "sub_categories": PORTAL_DB.list_customer_sub_categories_map(cust["id"]),
                 },
             )
             return
@@ -702,7 +756,66 @@ class PortalHandler(BaseHTTPRequestHandler):
                 detail=f"{sanitize_plain_text(body.get('name', ''), max_len=40)} (moved {res['moved_docs']} docs to General)",
                 ip_addr=self._client_ip(),
             )
-            self._send_json(200, {"ok": True, "sub_categories": PORTAL_DB.list_sub_categories_map(), **res})
+            self._send_json(
+                200,
+                {"ok": True, "sub_categories": PORTAL_DB.list_customer_sub_categories_map(cust["id"]), **res},
+            )
+            return
+
+        if path == "/api/me/subcategories":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                cat_name = str(body.get("category", "")).strip()
+                raw_names = body.get("names")
+                sub_map: dict[str, list[str]] = {}
+                if isinstance(raw_names, list) and raw_names:
+                    for item in raw_names:
+                        sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, str(item))
+                else:
+                    sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="subcategory_add",
+                detail=sanitize_plain_text(f"{cat_name}/{body.get('name', '') or ','.join(str(x) for x in (raw_names or []))}", max_len=80),
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(
+                201,
+                {
+                    "ok": True,
+                    "categories": PORTAL_DB.list_customer_categories(cust["id"]),
+                    "sub_categories": sub_map,
+                },
+            )
+            return
+
+        if path == "/api/me/subcategories/delete":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                res = PORTAL_DB.delete_customer_sub_category(
+                    cust["id"], str(body.get("category", "")), str(body.get("name", ""))
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="subcategory_delete",
+                detail=sanitize_plain_text(f"{body.get('category', '')}/{body.get('name', '')}", max_len=80),
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, **res})
             return
 
         if path == "/api/me/password":
@@ -1531,8 +1644,9 @@ class PortalHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
     def _serve_static(self, filename: str) -> None:
-        fpath = (STATIC_DIR / filename).resolve()
-        if fpath.parent != STATIC_DIR.resolve() or not fpath.is_file():
+        base = STATIC_DIR.resolve()
+        fpath = (base / filename).resolve()
+        if (fpath != base and base not in fpath.parents) or not fpath.is_file():
             self._send_json(404, {"ok": False, "error": "Asset not found"})
             return
         ctype = CONTENT_TYPES.get(fpath.suffix.lower(), "application/octet-stream")

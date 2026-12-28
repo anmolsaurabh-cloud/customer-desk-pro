@@ -22,13 +22,17 @@ import android.text.TextUtils
 import android.util.Base64
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,6 +42,10 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.navigation.NavigationBarView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import eightbitlab.com.blurview.BlurTarget
+import eightbitlab.com.blurview.BlurView
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -72,9 +80,9 @@ object UiKit {
         "ocean" -> Palette(
             dark = true,
             bg = Color.parseColor("#041320"),
-            card = Color.parseColor("#08263D"),
-            cardAlt = Color.parseColor("#0C3B5E"),
-            border = Color.parseColor("#1D5B88"),
+            card = Color.parseColor("#BF08263D"),
+            cardAlt = Color.parseColor("#D90C3B5E"),
+            border = Color.parseColor("#5938BDF8"),
             cyan = Color.parseColor("#22D3EE"),
             indigo = Color.parseColor("#0284C7"),
             emerald = Color.parseColor("#10B981"),
@@ -83,40 +91,40 @@ object UiKit {
             text = Color.parseColor("#F0F9FF"),
             muted = Color.parseColor("#93C5FD"),
         )
-        "emerald" -> Palette(
+        "emerald", "emerald-glass" -> Palette(
             dark = true,
-            bg = Color.parseColor("#021410"),
-            card = Color.parseColor("#062C22"),
-            cardAlt = Color.parseColor("#0B4234"),
-            border = Color.parseColor("#176852"),
+            bg = Color.parseColor("#031512"),
+            card = Color.parseColor("#B807241E"),
+            cardAlt = Color.parseColor("#CC0B342C"),
+            border = Color.parseColor("#4DA7F3D0"),
             cyan = Color.parseColor("#34D399"),
-            indigo = Color.parseColor("#059669"),
+            indigo = Color.parseColor("#0D9488"),
             emerald = Color.parseColor("#10B981"),
             amber = Color.parseColor("#FBBF24"),
             rose = Color.parseColor("#FB7185"),
             text = Color.parseColor("#ECFDF5"),
             muted = Color.parseColor("#A7F3D0"),
         )
-        "royal" -> Palette(
+        "royal", "aurora-velvet" -> Palette(
             dark = true,
-            bg = Color.parseColor("#0D051A"),
-            card = Color.parseColor("#1E123B"),
-            cardAlt = Color.parseColor("#2E1C59"),
-            border = Color.parseColor("#5B21B6"),
-            cyan = Color.parseColor("#C084FC"),
-            indigo = Color.parseColor("#7C3AED"),
-            emerald = Color.parseColor("#10B981"),
-            amber = Color.parseColor("#F59E0B"),
+            bg = Color.parseColor("#0B0618"),
+            card = Color.parseColor("#BA1A0F34"),
+            cardAlt = Color.parseColor("#CC26164A"),
+            border = Color.parseColor("#4DE9D5FF"),
+            cyan = Color.parseColor("#E879F9"),
+            indigo = Color.parseColor("#8B5CF6"),
+            emerald = Color.parseColor("#34D399"),
+            amber = Color.parseColor("#FBBF24"),
             rose = Color.parseColor("#FB7185"),
             text = Color.parseColor("#FAF5FF"),
-            muted = Color.parseColor("#DDD6FE"),
+            muted = Color.parseColor("#C4B5FD"),
         )
-        "daylight" -> Palette(
+        "daylight", "crystal-mist" -> Palette(
             dark = false,
-            bg = Color.parseColor("#F4F7FB"),
-            card = Color.parseColor("#FFFFFF"),
-            cardAlt = Color.parseColor("#E6EEF8"),
-            border = Color.parseColor("#CBD5E1"),
+            bg = Color.parseColor("#EDF3FA"),
+            card = Color.parseColor("#CCFFFFFF"),
+            cardAlt = Color.parseColor("#E6F1F6FD"),
+            border = Color.parseColor("#2E0F172A"),
             cyan = Color.parseColor("#0284C7"),
             indigo = Color.parseColor("#4F46E5"),
             emerald = Color.parseColor("#059669"),
@@ -125,20 +133,85 @@ object UiKit {
             text = Color.parseColor("#0F172A"),
             muted = Color.parseColor("#475569"),
         )
-        else -> Palette(
+        else -> Palette( // frost-obsidian
             dark = true,
-            bg = Color.parseColor("#070B14"),
-            card = Color.parseColor("#0F172A"),
-            cardAlt = Color.parseColor("#16223D"),
-            border = Color.parseColor("#24375C"),
+            bg = Color.parseColor("#050811"),
+            card = Color.parseColor("#BA0F172A"),
+            cardAlt = Color.parseColor("#CC141F38"),
+            border = Color.parseColor("#38E2E8F0"),
             cyan = Color.parseColor("#38BDF8"),
-            indigo = Color.parseColor("#6366F1"),
-            emerald = Color.parseColor("#10B981"),
-            amber = Color.parseColor("#F59E0B"),
+            indigo = Color.parseColor("#818CF8"),
+            emerald = Color.parseColor("#34D399"),
+            amber = Color.parseColor("#FBBF24"),
             rose = Color.parseColor("#FB7185"),
             text = Color.parseColor("#F8FAFC"),
             muted = Color.parseColor("#94A3B8"),
         )
+    }
+
+    fun fontRegular(ctx: Context): Typeface =
+        ResourcesCompat.getFont(ctx, R.font.jakarta_regular) ?: Typeface.DEFAULT
+
+    fun fontSemiBold(ctx: Context): Typeface =
+        ResourcesCompat.getFont(ctx, R.font.jakarta_semibold) ?: Typeface.DEFAULT_BOLD
+
+    fun fontBold(ctx: Context): Typeface =
+        ResourcesCompat.getFont(ctx, R.font.jakarta_bold) ?: Typeface.DEFAULT_BOLD
+
+    fun fontMono(ctx: Context): Typeface =
+        ResourcesCompat.getFont(ctx, R.font.jetbrains_mono_bold) ?: Typeface.MONOSPACE
+
+    fun auroraBackground(p: Palette): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(
+            Color.argb(255, (Color.red(p.bg) + 12).coerceAtMost(255), (Color.green(p.bg) + 20).coerceAtMost(255), (Color.blue(p.bg) + 36).coerceAtMost(255)),
+            p.bg,
+            Color.argb(255, (Color.red(p.bg) + 6).coerceAtMost(255), (Color.green(p.bg) + 12).coerceAtMost(255), (Color.blue(p.bg) + 24).coerceAtMost(255)),
+        ),
+    )
+
+    fun frostedBlurBar(ctx: Context, p: Palette, target: BlurTarget, blurRadius: Float = 22f): BlurView =
+        BlurView(ctx).apply {
+            val overlay = if (p.dark) Color.argb(145, Color.red(p.bg), Color.green(p.bg), Color.blue(p.bg))
+            else Color.argb(165, 255, 255, 255)
+            setupWith(target)
+                .setFrameClearDrawable(auroraBackground(p))
+                .setBlurRadius(blurRadius)
+                .setOverlayColor(overlay)
+        }
+
+    @SuppressLint("ClickableViewAccessibility")
+    fun attachSpringTouch(v: View) {
+        v.setOnTouchListener { target, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    target.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    target.animate().scaleX(0.955f).scaleY(0.955f).setDuration(90).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    target.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(190)
+                        .setInterpolator(OvershootInterpolator(1.6f))
+                        .start()
+                }
+            }
+            false
+        }
+    }
+
+    fun encodeQrBitmap(text: String, sizePx: Int = 220): Bitmap? = try {
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+        for (x in 0 until sizePx) {
+            for (y in 0 until sizePx) {
+                bmp.setPixel(x, y, if (matrix[x, y]) Color.parseColor("#0B132B") else Color.WHITE)
+            }
+        }
+        bmp
+    } catch (_: Exception) {
+        null
     }
 
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
@@ -173,7 +246,7 @@ object UiKit {
         backgroundTintList = ColorStateList.valueOf(bgColor)
         cornerRadius = dp(ctx, if (compact) 10 else 14)
         textSize = if (compact) 12.5f else 14f
-        typeface = Typeface.DEFAULT_BOLD
+        typeface = fontBold(ctx)
         minWidth = 0
         minimumWidth = 0
         minHeight = dp(ctx, if (compact) 38 else 46)
@@ -183,6 +256,7 @@ object UiKit {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         setPadding(dp(ctx, if (compact) 10 else 16), dp(ctx, 6), dp(ctx, if (compact) 10 else 16), dp(ctx, 6))
+        attachSpringTouch(this)
     }
 
     fun iconSquareBtn(
@@ -202,6 +276,7 @@ object UiKit {
         isClickable = true
         isFocusable = true
         layoutParams = LinearLayout.LayoutParams(sz, sz)
+        attachSpringTouch(this)
     }
 
     fun avatarView(ctx: Context, name: String, photoBase64: String?, accent: Int, sizeDp: Int = 44): ImageView =
@@ -395,11 +470,13 @@ object UiKit {
             set(value) {
                 field = value
                 photoBmp = decodeDataUrlBitmap(value.optString("photo_base64"))
+                qrBmp = encodeQrBitmap("CDP:${value.optString("user_id")}:${value.optString("full_name")}", 190)
                 invalidate()
             }
         var flipped = false
             private set
         private var photoBmp: Bitmap? = null
+        private var qrBmp: Bitmap? = null
         private var sheenRatio = 0.35f
 
         init {
@@ -469,12 +546,26 @@ object UiKit {
             }
             canvas.drawRoundRect(cardRect, r, r, bgPaint)
 
+            // Vector guilloché security waves
+            val waveP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = w * 0.0022f
+                color = Color.argb(42, 125, 211, 252)
+            }
+            for (i in 0..6) {
+                val path = android.graphics.Path()
+                val wy = h * (0.14f + i * 0.13f)
+                path.moveTo(pad, wy)
+                path.quadTo(w * 0.5f, wy - h * 0.09f, w - pad, wy)
+                canvas.drawPath(path, waveP)
+            }
+
             // Holographic sheen
             val sx = sheenRatio * w
             val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     sx - w * 0.25f, 0f, sx + w * 0.25f, h,
-                    intArrayOf(Color.TRANSPARENT, Color.argb(38, 56, 189, 248), Color.TRANSPARENT),
+                    intArrayOf(Color.TRANSPARENT, Color.argb(56, 56, 189, 248), Color.TRANSPARENT),
                     null,
                     Shader.TileMode.CLAMP,
                 )
@@ -483,24 +574,26 @@ object UiKit {
 
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = w * 0.006f
-                color = Color.parseColor("#38BDF8")
+                strokeWidth = w * 0.005f
+                color = Color.argb(120, 224, 242, 254)
             }
             canvas.drawRoundRect(cardRect, r, r, borderPaint)
 
             val titleP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#38BDF8")
-                textSize = w * 0.033f
-                isFakeBoldText = true
+                color = Color.parseColor("#7DD3FC")
+                textSize = w * 0.030f
+                letterSpacing = 0.10f
+                typeface = fontBold(context)
             }
             val bodyP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = w * 0.048f
-                isFakeBoldText = true
+                textSize = w * 0.049f
+                typeface = fontBold(context)
             }
             val subP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor("#CBD5E1")
-                textSize = w * 0.028f
+                textSize = w * 0.027f
+                typeface = fontSemiBold(context)
             }
 
             if (!isBack) {
@@ -553,26 +646,35 @@ object UiKit {
                 val idP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#7DD3FC")
                     textSize = w * 0.036f
-                    isFakeBoldText = true
-                    typeface = Typeface.MONOSPACE
+                    typeface = fontMono(context)
                 }
                 canvas.drawText(customer.optString("user_id", "CUST-ID"), w * 0.06f, h * 0.60f, idP)
                 canvas.drawText(customer.optString("phone", "").ifBlank { "No Phone" }, w * 0.06f, h * 0.72f, subP)
-                canvas.drawText(customer.optString("email", "").ifBlank { customer.optString("address", "") }, w * 0.06f, h * 0.81f, subP)
-                val blood = customer.optString("blood_group", "—").ifBlank { "—" }
+                canvas.drawText("DOB: ${customer.optString("dob", "—").ifBlank { "—" }}", w * 0.06f, h * 0.81f, subP)
+                val blood = customer.optString("blood_group", "O+").ifBlank { "O+" }
                 val since = customer.optString("created_at", "2026").take(4)
-                canvas.drawText("Blood: $blood   •   Member Since: $since", w * 0.06f, h * 0.91f, subP)
+                canvas.drawText("Blood: $blood   •   Since: $since", w * 0.06f, h * 0.91f, subP)
             } else {
-                // Back side: Magstripe + Signature + Verification note
+                // Back side: Magstripe + Real Scannable QR Code + Details
                 val stripe = Paint().apply { color = Color.parseColor("#020617") }
-                canvas.drawRect(pad, h * 0.14f, w - pad, h * 0.30f, stripe)
-                val sigBox = RectF(w * 0.06f, h * 0.40f, w * 0.94f, h * 0.56f)
-                canvas.drawRoundRect(sigBox, w * 0.015f, w * 0.015f, Paint().apply { color = Color.parseColor("#1E293B") })
-                canvas.drawText("AUTHORIZED VAULT HOLDER", w * 0.08f, h * 0.49f, titleP)
+                canvas.drawRect(pad, h * 0.12f, w - pad, h * 0.27f, stripe)
+                canvas.drawText("AES-256-GCM VERIFIED IDENTITY", w * 0.06f, h * 0.39f, titleP)
                 val uid = customer.optString("user_id", "")
-                canvas.drawText("ID: $uid  •  DOB: ${customer.optString("dob", "—").ifBlank { "—" }}", w * 0.06f, h * 0.69f, subP)
-                canvas.drawText("Address: ${customer.optString("address", "—").ifBlank { "—" }}", w * 0.06f, h * 0.79f, subP)
-                canvas.drawText("AES-256-GCM Encrypted Cloud Vault", w * 0.06f, h * 0.90f, subP)
+                canvas.drawText("ID: $uid", w * 0.06f, h * 0.51f, subP)
+                canvas.drawText("DOB: ${customer.optString("dob", "—").ifBlank { "—" }}", w * 0.06f, h * 0.62f, subP)
+                canvas.drawText("Email: ${customer.optString("email", "—").ifBlank { "—" }}", w * 0.06f, h * 0.73f, subP)
+                canvas.drawText("Addr: ${customer.optString("address", "—").ifBlank { "—" }}", w * 0.06f, h * 0.84f, subP)
+                qrBmp?.let { qb ->
+                    val qrSize = h * 0.44f
+                    val qLeft = w * 0.94f - qrSize
+                    val qTop = h * 0.42f
+                    val qBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+                    canvas.drawRoundRect(
+                        RectF(qLeft - w * 0.014f, qTop - w * 0.014f, qLeft + qrSize + w * 0.014f, qTop + qrSize + w * 0.014f),
+                        w * 0.02f, w * 0.02f, qBg,
+                    )
+                    canvas.drawBitmap(qb, null, RectF(qLeft, qTop, qLeft + qrSize, qTop + qrSize), null)
+                }
             }
         }
     }

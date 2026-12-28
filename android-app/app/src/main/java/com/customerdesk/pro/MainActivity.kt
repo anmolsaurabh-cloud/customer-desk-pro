@@ -197,9 +197,8 @@ class MainActivity : AppCompatActivity() {
         UiKit.applySystemBars(this, p)
         val d = { v: Int -> UiKit.dp(this, v) }
         hostContainer.removeAllViews()
-        hostContainer.setBackgroundColor(p.bg)
-
-        val scroll = ScrollView(this).apply { setBackgroundColor(p.bg) }
+        hostContainer.background = UiKit.auroraBackground(p)
+        scroll.background = UiKit.auroraBackground(p)
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -211,7 +210,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(d(76), d(76)).apply { bottomMargin = d(10) }
         }
         outer.addView(logo)
-        outer.addView(UiKit.badge(this, "CUSTOMER • ADMIN-1 • ADMIN-2  |  v3.0", p.cyan, p).apply {
+        outer.addView(UiKit.badge(this, "AES-256-GCM • v4.0", p.cyan, p).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -220,12 +219,13 @@ class MainActivity : AppCompatActivity() {
         outer.addView(TextView(this).apply {
             text = "Customer Desk Pro"
             textSize = 24f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = UiKit.fontBold(this@MainActivity)
             setTextColor(p.text)
         })
         outer.addView(TextView(this).apply {
-            text = "Private Cloud Vault, Studio & Admin Desk"
+            text = "Frosted Digital Vault & Identity Studio"
             textSize = 13f
+            typeface = UiKit.fontRegular(this@MainActivity)
             setTextColor(p.muted)
             setPadding(0, d(3), 0, d(18))
         })
@@ -541,7 +541,7 @@ class MainActivity : AppCompatActivity() {
         }
         val (aTil, aEd) = UiKit.inputBox(this, p, "Admin ID (ADMIN-1 or ADMIN-2)", "ADMIN-1")
         val (rTil, rEd) = UiKit.inputBox(this, p, "Recovery Code")
-        val (pTil, pEd) = UiKit.inputBox(this, p, "New Admin Password (min 6 chars)", password = true)
+        val (pTil, pEd) = UiKit.inputBox(this, p, "New Admin Password (min 8 chars)", password = true)
         listOf(aTil, rTil, pTil).forEach { col.addView(it) }
 
         MaterialAlertDialogBuilder(this)
@@ -585,7 +585,9 @@ class MainActivity : AppCompatActivity() {
             requestGalleryPick = { cb -> pickGallery(cb) },
             requestCameraCapture = { cb -> captureCamera(cb) },
             onToggleTheme = {
-                cache.isDarkMode = !cache.isDarkMode
+                val themes = listOf("frost-obsidian", "crystal-mist", "aurora-velvet", "emerald-glass")
+                val next = themes[(themes.indexOf(cache.themeName).coerceAtLeast(0) + 1) % themes.size]
+                cache.themeName = next
                 showCustomerWorkspace(customer)
             },
             onLogoutOrClose = {

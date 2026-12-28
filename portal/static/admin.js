@@ -587,14 +587,14 @@
 
   document.querySelectorAll("[data-theme]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const t = btn.getAttribute("data-theme");
-      document.body.classList.remove("day-mode", "theme-ocean", "theme-emerald", "theme-royal");
-      if (t === "day") document.body.classList.add("day-mode");
-      else if (t === "ocean") document.body.classList.add("theme-ocean");
-      else if (t === "emerald") document.body.classList.add("theme-emerald");
-      else if (t === "royal") document.body.classList.add("theme-royal");
+      const t = btn.getAttribute("data-theme") || "frost-obsidian";
+      document.documentElement.setAttribute("data-theme", t);
+      localStorage.setItem("cdp_theme", t);
     });
   });
+
+  const savedTheme = localStorage.getItem("cdp_theme");
+  if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
 
   $("adm-manage-btn").addEventListener("click", () => {
     $("ma-status").classList.add("hidden");

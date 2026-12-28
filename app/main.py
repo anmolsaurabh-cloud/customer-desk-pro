@@ -8,6 +8,17 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+try:
+    from hotpatch import activate_verified_hotpatches
+except Exception:
+    try:
+        from app.hotpatch import activate_verified_hotpatches  # type: ignore[no-redef]
+    except Exception:
+        activate_verified_hotpatches = None  # type: ignore[assignment]
+
+if activate_verified_hotpatches is not None:
+    activate_verified_hotpatches()
+
 from PySide6.QtCore import QDate, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -572,7 +583,8 @@ class CustomerDeskWindow(QMainWindow):
                 self.close()
 
     def toggle_theme(self) -> None:
-        next_mode = "light" if self._theme_mode == "dark" else "dark"
+        is_dark = self._theme_mode in ("dark", "frost-obsidian", "aurora-velvet", "emerald-glass")
+        next_mode = "light" if is_dark else "dark"
         self._theme_mode = apply_app_theme(next_mode)
         self.db.set_setting("theme_mode", self._theme_mode)
         self.toast(f"Theme switched to {self._theme_mode.title()} mode.")
@@ -701,7 +713,7 @@ def main() -> int:
             break
     data_dir = os.environ.get("CUSTOMER_DESK_DATA")
     db = Database(data_dir=data_dir)
-    apply_app_theme(db.get_setting("theme_mode", "dark"))
+    apply_app_theme(db.get_setting("theme_mode", "frost-obsidian"))
 
     if db.get_setting("pin_hash", ""):
         lock = PinLockDialog(db)

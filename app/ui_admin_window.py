@@ -22,7 +22,14 @@ try:
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
     from ui_cloud_settings import CloudAndUpdaterDialog
     from ui_customer_window import CustomerPortalWindow
-    from ui_theme import apply_app_theme
+    from ui_icons import svg_icon
+    from ui_theme import (
+        FROST_THEMES,
+        GlowCard,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        try_apply_win_acrylic,
+    )
 except ImportError:
     from app.local_legacy_migrator import (  # type: ignore[no-redef]
         find_default_legacy_db,
@@ -33,9 +40,17 @@ except ImportError:
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
     from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
-    from app.ui_theme import apply_app_theme  # type: ignore[no-redef]
+    from app.ui_icons import svg_icon  # type: ignore[no-redef]
+    from app.ui_theme import (  # type: ignore[no-redef]
+        FROST_THEMES,
+        GlowCard,
+        apply_app_theme,
+        paint_aurora_backdrop,
+        try_apply_win_acrylic,
+    )
 
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -100,7 +115,8 @@ class AdminPortalWindow(QDialog):
         self._cache = DesktopDiskCache()
         self._refresh_gen = 0
         self._had_cache = False
-        self._theme_mode = "dark"
+        self._theme_mode = apply_app_theme("frost-obsidian")
+        try_apply_win_acrylic(self)
         self.legacy_db_path: Path | None = find_default_legacy_db()
         self.legacy_customers: list[dict] = []
         self._sync_workers: dict[str, _LegacySyncWorker] = {}
@@ -115,18 +131,15 @@ class AdminPortalWindow(QDialog):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
-        hdr_frame = QFrame()
-        hdr_frame.setStyleSheet(
-            "QFrame { background:#0F172A; border:1px solid #263B63; border-radius:12px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
+        hdr_frame = GlowCard(self)
         hdr = QHBoxLayout(hdr_frame)
         hdr.setContentsMargins(14, 9, 14, 9)
         hdr.setSpacing(8)
         title = QLabel(
-            f"<b style='font-size:15px;color:#F8FAFC'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
+            f"<b style='font-size:15px'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
             f" &nbsp; <span style='color:#7DD3FC'>[{html.escape(role_lbl)}]</span>"
         )
+        title.setStyleSheet("border:none;background:transparent;")
         hdr.addWidget(title)
 
         sec_badge = QLabel("AES-256-GCM")
@@ -136,18 +149,22 @@ class AdminPortalWindow(QDialog):
         )
         hdr.addWidget(sec_badge)
 
-        self.sync_status_lbl = QLabel("Loading...")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
+        self.sync_status_lbl = QLabel("Ready")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;border:none;background:transparent;")
         hdr.addWidget(self.sync_status_lbl, 1)
 
-        self.btn_theme = QPushButton("Light Theme")
+        self.btn_theme = QPushButton("Theme")
+        self.btn_theme.setIcon(svg_icon("palette", "#38BDF8", 16))
         self.btn_theme.clicked.connect(self._toggle_theme)
         btn_upd = QPushButton("Updates")
+        btn_upd.setIcon(svg_icon("download", "#38BDF8", 16))
         btn_upd.clicked.connect(lambda: CloudAndUpdaterDialog(self, default_portal_url=self.base_url).exec())
-        btn_ref = QPushButton("Refresh All")
+        btn_ref = QPushButton("Sync")
+        btn_ref.setIcon(svg_icon("refresh", "#FFFFFF", 16))
         btn_ref.setProperty("accent", "cyan")
         btn_ref.clicked.connect(lambda _c=False: self.refresh_all(silent=False))
         btn_out = QPushButton("Sign Out")
+        btn_out.setIcon(svg_icon("logout", "#FB7185", 16))
         btn_out.setProperty("accent", "danger")
         btn_out.clicked.connect(self._handle_sign_out)
 
@@ -339,10 +356,17 @@ class AdminPortalWindow(QDialog):
         self._refresh_legacy_customers()
         self.refresh_all(silent=True)
 
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        paint_aurora_backdrop(self, p, self._theme_mode)
+        p.end()
+
     def _toggle_theme(self) -> None:
-        next_mode = "light" if self._theme_mode == "dark" else "dark"
-        self._theme_mode = apply_app_theme(next_mode)
-        self.btn_theme.setText("Dark Theme" if self._theme_mode == "light" else "Light Theme")
+        keys = list(FROST_THEMES.keys())
+        idx = (keys.index(self._theme_mode) + 1) % len(keys) if self._theme_mode in keys else 0
+        self._theme_mode = apply_app_theme(keys[idx])
+        self.btn_theme.setText(FROST_THEMES[self._theme_mode]["label"])
+        self.update()
 
     def _handle_sign_out(self) -> None:
         try:

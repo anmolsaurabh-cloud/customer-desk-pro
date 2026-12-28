@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -21,6 +22,14 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+
+try:
+    from qr_wifi_engine import render_qr_image
+except Exception:  # pragma: no cover
+    try:
+        from app.qr_wifi_engine import render_qr_image  # type: ignore[no-redef]
+    except Exception:
+        render_qr_image = None  # type: ignore[assignment]
 
 
 class CR80CardCanvas(QWidget):
@@ -108,11 +117,20 @@ class CR80CardCanvas(QWidget):
             bg.setColorAt(1.0, QColor("#17203a"))
         p.fillRect(rect, bg)
 
-        # Ambient glow blobs
+        # Ambient glow blobs + Vector Guilloché security waves
         glow1 = QRadialGradient(QPointF(rect.left() + rect.width() * 0.85, rect.top() + rect.height() * 0.15), rect.width() * 0.55)
         glow1.setColorAt(0.0, QColor(56, 189, 248, 95))
         glow1.setColorAt(1.0, QColor(56, 189, 248, 0))
         p.fillRect(rect, QBrush(glow1))
+
+        p.setPen(QPen(QColor(125, 211, 252, 34), 1.0))
+        p.setBrush(Qt.NoBrush)
+        for wi in range(7):
+            wy = rect.top() + rect.height() * (0.14 + wi * 0.12)
+            wp = QPainterPath()
+            wp.moveTo(rect.left(), wy)
+            wp.quadTo(rect.center().x(), wy - rect.height() * 0.09, rect.right(), wy)
+            p.drawPath(wp)
 
         # Holographic sheen moving with cursor
         if include_tilt:
@@ -127,12 +145,12 @@ class CR80CardCanvas(QWidget):
         if not self.flipped:
             # Top brand bar
             p.setPen(QColor("#e2e8f0"))
-            p.setFont(QFont("Inter", int(10 * s), QFont.Bold))
+            p.setFont(QFont("Plus Jakarta Sans", int(10 * s), QFont.Bold))
             p.drawText(rect.adjusted(22 * s, 18 * s, -22 * s, 0), Qt.AlignLeft | Qt.AlignTop, "CUSTOMER DESK PRO")
 
             # Tier badge
             p.setPen(QColor("#fde68a"))
-            p.setFont(QFont("Inter", int(8.5 * s), QFont.Bold))
+            p.setFont(QFont("Plus Jakarta Sans", int(8.5 * s), QFont.Bold))
             p.drawText(rect.adjusted(22 * s, 18 * s, -22 * s, 0), Qt.AlignRight | Qt.AlignTop, str(self.customer.get("tier", "VERIFIED MEMBER")))
 
             # Avatar box
@@ -159,21 +177,21 @@ class CR80CardCanvas(QWidget):
                 name = str(self.customer.get("full_name", "CD"))
                 initials = "".join(w[0].upper() for w in name.split()[:2]) or "CD"
                 p.setPen(QColor("#e0f2fe"))
-                p.setFont(QFont("Inter", int(20 * s), QFont.Bold))
+                p.setFont(QFont("Plus Jakarta Sans", int(20 * s), QFont.Bold))
                 p.drawText(inner, Qt.AlignCenter, initials)
 
             # Identity text
             tx = av.right() + 18 * s
             p.setPen(QColor("#ffffff"))
-            p.setFont(QFont("Inter", int(15 * s), QFont.Bold))
+            p.setFont(QFont("Plus Jakarta Sans", int(15 * s), QFont.Bold))
             p.drawText(QRectF(tx, av.top() + 4 * s, rect.right() - tx - 18 * s, 28 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("full_name", "Customer")))
 
             p.setPen(QColor("#7dd3fc"))
-            p.setFont(QFont("Monospace", int(11 * s), QFont.Bold))
+            p.setFont(QFont("JetBrains Mono", int(11 * s), QFont.Bold))
             p.drawText(QRectF(tx, av.top() + 30 * s, rect.right() - tx - 18 * s, 22 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("user_id", "CUST-0000")))
 
             p.setPen(QColor("#cbd5e1"))
-            p.setFont(QFont("Inter", int(9.5 * s)))
+            p.setFont(QFont("Plus Jakarta Sans", int(9.5 * s)))
             p.drawText(QRectF(tx, av.top() + 52 * s, rect.right() - tx - 18 * s, 20 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("phone", "")))
 
             # EMV Chip
@@ -187,27 +205,39 @@ class CR80CardCanvas(QWidget):
 
             # Bottom meta
             p.setPen(QColor("#94a3b8"))
-            p.setFont(QFont("Inter", int(7.5 * s)))
-            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 48 * s, 120 * s, 14 * s), Qt.AlignLeft, "MEMBER SINCE")
+            p.setFont(QFont("Plus Jakarta Sans", int(7.5 * s)))
+            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 48 * s, 120 * s, 14 * s), Qt.AlignLeft, "DATE OF BIRTH")
             p.drawText(QRectF(rect.right() - 95 * s, rect.bottom() - 48 * s, 72 * s, 14 * s), Qt.AlignRight, "BLOOD")
             p.setPen(QColor("#f8fafc"))
-            p.setFont(QFont("Inter", int(10 * s), QFont.Bold))
-            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 34 * s, 120 * s, 18 * s), Qt.AlignLeft, str(self.customer.get("since", "2026")))
+            p.setFont(QFont("Plus Jakarta Sans", int(10 * s), QFont.Bold))
+            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 34 * s, 120 * s, 18 * s), Qt.AlignLeft, str(self.customer.get("dob") or self.customer.get("since", "2026")))
             p.drawText(QRectF(rect.right() - 95 * s, rect.bottom() - 34 * s, 72 * s, 18 * s), Qt.AlignRight, str(self.customer.get("blood_group", "O+")))
         else:
-            # Back face: magstripe + details
-            p.fillRect(QRectF(rect.left(), rect.top() + 26 * s, rect.width(), 38 * s), QColor("#020617"))
+            # Back face: magstripe + details + crisp scannable ISO-18004 QR code
+            p.fillRect(QRectF(rect.left(), rect.top() + 26 * s, rect.width(), 36 * s), QColor("#020617"))
             p.setPen(QColor("#cbd5e1"))
-            p.setFont(QFont("Inter", int(9.5 * s)))
-            info_rect = QRectF(rect.left() + 22 * s, rect.top() + 86 * s, rect.width() - 44 * s, 100 * s)
+            p.setFont(QFont("Plus Jakarta Sans", int(9.0 * s)))
+            info_rect = QRectF(rect.left() + 22 * s, rect.top() + 82 * s, rect.width() - 130 * s, 118 * s)
             txt = (
                 f"EMAIL: {self.customer.get('email', '—')}\n"
                 f"DOB: {self.customer.get('dob', '—')}\n"
                 f"ADDRESS: {self.customer.get('address', '—')}\n"
                 f"ID: {self.customer.get('user_id', 'CUST-0000')}\n"
-                "Protected by AES-256-GCM Encrypted Vault"
+                "AES-256-GCM Encrypted Identity"
             )
             p.drawText(info_rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, txt)
+
+            if render_qr_image is not None:
+                try:
+                    qr_im = render_qr_image(f"CDP:{self.customer.get('user_id', '')}:{self.customer.get('full_name', '')}", box_size=4, border=2).convert("RGBA")
+                    qimg = QImage(qr_im.tobytes("raw", "RGBA"), qr_im.width, qr_im.height, qr_im.width * 4, QImage.Format.Format_RGBA8888)
+                    qr_rect = QRectF(rect.right() - 102 * s, rect.bottom() - 114 * s, 80 * s, 80 * s)
+                    p.setBrush(QColor("#FFFFFF"))
+                    p.setPen(Qt.NoPen)
+                    p.drawRoundedRect(qr_rect.adjusted(-4 * s, -4 * s, 4 * s, 4 * s), 8 * s, 8 * s)
+                    p.drawPixmap(qr_rect.toRect(), QPixmap.fromImage(qimg))
+                except Exception:
+                    pass
 
         p.restore()
         # Specular glass border
