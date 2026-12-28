@@ -688,8 +688,8 @@ object UiKit {
 
         val selected = linkedSetOf<String>()
         val tileViews = linkedMapOf<String, Pair<LinearLayout, ImageView>>()
-        lateinit var selectAllBtn: TextView
-        lateinit var actionBtn: TextView
+        var selectAllBtn: TextView? = null
+        var actionBtn: TextView? = null
 
         fun refreshTiles() {
             tileViews.forEach { (name, pair) ->
@@ -702,12 +702,8 @@ object UiKit {
                 chk.setColorFilter(if (isSel) Color.BLACK else p.muted)
                 chk.background = roundedBg(if (isSel) p.cyan else p.cardAlt, if (isSel) p.cyan else p.border, 99, 1, ctx)
             }
-            if (::actionBtn.isInitialized) {
-                actionBtn.text = "$confirmLabel (${selected.size})"
-            }
-            if (::selectAllBtn.isInitialized) {
-                selectAllBtn.text = if (selected.size == items.size) "Clear All" else "Select All"
-            }
+            actionBtn?.text = "$confirmLabel (${selected.size})"
+            selectAllBtn?.text = if (selected.size == items.size) "Clear All" else "Select All"
         }
 
         selectAllBtn = pillBtn(ctx, "Select All", p.cardAlt, p.cyan, compact = true).apply {
