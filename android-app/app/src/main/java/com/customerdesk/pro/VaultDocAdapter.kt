@@ -316,7 +316,7 @@ class VaultDocAdapter(
     }
 
     private fun loadCachedThumb(uid: String, ext: String): Bitmap? {
-        val raw = if (ext == ".PDF") cache.getPreviewOrNull(uid, 1) else cache.getDocOrNull(uid) ?: return null
+        val raw = (if (ext == ".PDF") cache.getPreviewOrNull(uid, 1) else cache.getDocOrNull(uid)) ?: return null
         if (raw == null) return null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)

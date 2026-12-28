@@ -92,7 +92,7 @@ class LocalVaultCache(context: Context) {
         set(value) = prefs.edit().putString("theme_name", value).apply()
 
     var isDarkMode: Boolean
-        get() = themeName != "daylight"
+        get() = themeName !in setOf("daylight", "crystal-mist")
         set(value) {
             themeName = if (value) "midnight" else "daylight"
         }
@@ -125,6 +125,9 @@ class LocalVaultCache(context: Context) {
     fun hasPreviewCached(docUid: String, page: Int = 1): Boolean = previewFile(docUid, page).let { it.isFile && it.length() > 0 }
 
     fun getDocOrNull(docUid: String): ByteArray? = openFile(docFile(docUid), "doc:${safeKey(docUid)}")
+
+    fun getPreviewOrNull(docUid: String, page: Int = 1): ByteArray? =
+        openFile(previewFile(docUid, page), "prev:${safeKey(docUid)}:$page")
 
     fun putDoc(docUid: String, bytes: ByteArray) {
         sealFile(docFile(docUid), bytes, "doc:${safeKey(docUid)}")

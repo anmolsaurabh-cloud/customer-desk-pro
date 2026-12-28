@@ -198,7 +198,7 @@ class MainActivity : AppCompatActivity() {
         val d = { v: Int -> UiKit.dp(this, v) }
         hostContainer.removeAllViews()
         hostContainer.background = UiKit.auroraBackground(p)
-        scroll.background = UiKit.auroraBackground(p)
+        val scroll = ScrollView(this).apply { background = UiKit.auroraBackground(p) }
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL

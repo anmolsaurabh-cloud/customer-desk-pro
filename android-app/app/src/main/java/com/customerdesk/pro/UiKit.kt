@@ -206,7 +206,7 @@ object UiKit {
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
         for (x in 0 until sizePx) {
             for (y in 0 until sizePx) {
-                bmp.setPixel(x, y, if (matrix[x, y]) Color.parseColor("#0B132B") else Color.WHITE)
+                bmp.setPixel(x, y, if (matrix.get(x, y)) Color.parseColor("#0B132B") else Color.WHITE)
             }
         }
         bmp

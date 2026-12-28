@@ -1141,7 +1141,7 @@ class CustomerVaultPresenter(
                 withContext(Dispatchers.IO) {
                     for (doc in selected) {
                         val uid = doc.getString("doc_uid")
-                        val bytes = cache.loadDocBytes(uid) ?: api.downloadDocumentBytes(uid).also { cache.saveDocBytes(uid, it) }
+                        val bytes = cache.getDocOrFetch(uid, api)
                         saveBytesToDownloads(doc.optString("original_filename", "$uid.bin"), bytes)
                         count++
                     }
