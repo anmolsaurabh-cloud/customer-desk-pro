@@ -13,9 +13,11 @@ from __future__ import annotations
 import base64
 import html
 import json
+import secrets
 from pathlib import Path
 
 try:
+    from local_sync_queue import create_scoped_sync_queue
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
     from ui_3d_card import CR80CardWidget
     from ui_cloud_settings import CloudAndUpdaterDialog
@@ -32,6 +34,7 @@ try:
         try_apply_win_acrylic,
     )
 except ImportError:
+    from app.local_sync_queue import create_scoped_sync_queue  # type: ignore[no-redef]
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_3d_card import CR80CardWidget  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
@@ -48,7 +51,7 @@ except ImportError:
         try_apply_win_acrylic,
     )
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -97,6 +100,11 @@ class CustomerPortalWindow(QDialog):
         self._inline_pm: QPixmap | None = None
         self._http = KeepAliveHttpClient(self.base_url)
         self._cache = DesktopDiskCache()
+        self._sync_queue = create_scoped_sync_queue(self._cache, self.base_url, f"cust:{self._uid_key()}")
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(15_000)
+        self._sync_timer.timeout.connect(self._auto_flush_offline_queue)
+        self._sync_timer.start()
         self._preview_gen = 0
         self._refresh_gen = 0
         self._ledger_data: dict = {}
@@ -381,9 +389,28 @@ class CustomerPortalWindow(QDialog):
             if QMessageBox.question(self, "Delete Selected", f"Delete {len(docs)} documents?") != QMessageBox.Yes:
                 return
             def _work():
+                queued_any = False
                 for d in docs:
-                    self._api_json("DELETE", f"/api/documents/{d['doc_uid']}")
-            run_bg(self, _work, lambda _r: (self.doc_gallery.selected_uids.clear(), self.refresh_all(silent=True)),
+                    if str(d.get("doc_uid", "")).startswith("LOCAL-"):
+                        continue
+                    res = self._api_mutate("DELETE", f"/api/documents/{d['doc_uid']}", op_tag="doc_del")
+                    if res.get("queued_offline"):
+                        queued_any = True
+                return queued_any
+
+            def _after_del(queued_any: bool) -> None:
+                gone = {d["doc_uid"] for d in docs if not str(d.get("doc_uid", "")).startswith("LOCAL-")}
+                self.doc_gallery.selected_uids.clear()
+                if queued_any:
+                    self.docs = [d for d in self.docs if d.get("doc_uid") not in gone]
+                    self._save_cached_state()
+                    self._render_docs()
+                    self._update_sync_badge(online=False)
+                    show_frosted_toast(self, "Delete queued securely offline", "info")
+                else:
+                    self.refresh_all(silent=True)
+
+            run_bg(self, _work, _after_del,
                    lambda msg: QMessageBox.warning(self, "Error", msg))
         elif action == "move":
             cats = self.categories or ["General"]
@@ -391,9 +418,30 @@ class CustomerPortalWindow(QDialog):
             if not ok or not cat_name:
                 return
             def _work_move():
+                queued_any = False
                 for d in docs:
-                    self._api_json("PUT", f"/api/documents/{d['doc_uid']}", {"category": cat_name})
-            run_bg(self, _work_move, lambda _r: (self.doc_gallery.selected_uids.clear(), self.refresh_all(silent=True)),
+                    if str(d.get("doc_uid", "")).startswith("LOCAL-"):
+                        continue
+                    res = self._api_mutate("PUT", f"/api/documents/{d['doc_uid']}", {"category": cat_name}, op_tag="doc_move")
+                    if res.get("queued_offline"):
+                        queued_any = True
+                return queued_any
+
+            def _after_move(queued_any: bool) -> None:
+                moved = {d["doc_uid"] for d in docs}
+                self.doc_gallery.selected_uids.clear()
+                if queued_any:
+                    for d in self.docs:
+                        if d.get("doc_uid") in moved:
+                            d["category"] = cat_name
+                    self._save_cached_state()
+                    self._render_docs()
+                    self._update_sync_badge(online=False)
+                    show_frosted_toast(self, "Move queued securely offline", "info")
+                else:
+                    self.refresh_all(silent=True)
+
+            run_bg(self, _work_move, _after_move,
                    lambda msg: QMessageBox.warning(self, "Error", msg))
         elif action == "download":
             out_dir = QFileDialog.getExistingDirectory(self, "Select Folder to Save Selected Documents")
@@ -522,11 +570,23 @@ class CustomerPortalWindow(QDialog):
         if not names:
             return
         def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                cur_subs = list(self.sub_categories.get(cat) or [])
+                for nm in names:
+                    if nm not in cur_subs:
+                        cur_subs.append(nm)
+                self.sub_categories[cat] = cur_subs
+                self._save_cached_state()
+                self._rebuild_subcat_bar()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Sub-category encrypted & queued offline", "info")
+                return
             if isinstance(res.get("sub_categories"), dict):
                 self.sub_categories = dict(res["sub_categories"])
+            self._save_cached_state()
             self._rebuild_subcat_bar()
             show_frosted_toast(self, "Sub-category added", "ok")
-        run_bg(self, lambda: self._api_json("POST", "/api/me/subcategories", {"category": cat, "names": names}),
+        run_bg(self, lambda: self._api_mutate("POST", "/api/me/subcategories", {"category": cat, "names": names}, op_tag="subcat"),
                _ok, lambda msg: QMessageBox.warning(self, "Error", msg))
 
     def delete_subcategory_dialog(self, cat: str) -> None:
@@ -537,6 +597,16 @@ class CustomerPortalWindow(QDialog):
         if not ok or not sub:
             return
         def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.sub_categories[cat] = [s for s in (self.sub_categories.get(cat) or []) if s != sub]
+                if self.selected_sub_cat == sub:
+                    self.selected_sub_cat = "ALL"
+                self._save_cached_state()
+                self._rebuild_subcat_bar()
+                self._render_docs()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Sub-category delete queued offline", "info")
+                return
             if isinstance(res.get("sub_categories"), dict):
                 self.sub_categories = dict(res["sub_categories"])
             if self.selected_sub_cat == sub:
@@ -544,7 +614,7 @@ class CustomerPortalWindow(QDialog):
             self._rebuild_subcat_bar()
             self.refresh_all(silent=True)
             show_frosted_toast(self, "Sub-category deleted", "ok")
-        run_bg(self, lambda: self._api_json("POST", "/api/me/subcategories/delete", {"category": cat, "name": sub}),
+        run_bg(self, lambda: self._api_mutate("POST", "/api/me/subcategories/delete", {"category": cat, "name": sub}, op_tag="subcat"),
                _ok, lambda msg: QMessageBox.warning(self, "Error", msg))
 
     def _select_sub_cat(self, sub: str) -> None:
@@ -554,6 +624,24 @@ class CustomerPortalWindow(QDialog):
 
     def _api_json(self, method: str, path: str, body: dict | None = None, timeout: float = 45.0) -> dict:
         return self._http.request_json(method, path, body=body, token=self.token, timeout=timeout)
+
+    def _api_mutate(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        op_tag: str = "sync",
+        timeout: float = 45.0,
+    ) -> dict:
+        return self._sync_queue.send_or_enqueue(
+            method,
+            path,
+            body,
+            token=self.token,
+            op_tag=op_tag,
+            timeout=timeout,
+        )
 
     def _bytes_cache_key(self, path: str) -> str:
         uid = str(self.customer.get("user_id") or "CUST").upper()
@@ -607,8 +695,65 @@ class CustomerPortalWindow(QDialog):
             f"Due: ₹{self._ledger_data.get('total_due', 0)}"
         )
 
+    def _save_cached_state(self) -> None:
+        uid = self._uid_key()
+        self._cache.save_json(f"cust_docs_{uid}", self.docs)
+        self._cache.save_json(f"cust_ws_{uid}", self.workspace_items)
+        self._cache.save_json(
+            f"cust_meta_{uid}",
+            {
+                "customer": self.customer,
+                "categories": self.categories,
+                "sub_categories": self.sub_categories,
+            },
+        )
+        if self._ledger_data:
+            self._cache.save_json(f"cust_ledger_{uid}", self._ledger_data)
+
+    def _update_sync_badge(self, *, online: bool = True) -> None:
+        pending = self._sync_queue.pending_count()
+        if pending > 0:
+            self.sync_status_lbl.setText(f"🔒 Encrypted Queue ({pending} pending) • Auto-syncs")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
+        elif online:
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 8px;")
+        else:
+            self.sync_status_lbl.setText(f"⚠ Encrypted Cache ({len(self.docs)} docs)")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
+
+    def _auto_flush_offline_queue(self) -> None:
+        if not self.token or self._sync_queue.pending_count() <= 0:
+            return
+
+        def _work() -> dict:
+            return self._sync_queue.flush_once(self.token)
+
+        def _done(res: dict) -> None:
+            if int(res.get("synced", 0)) > 0:
+                self.refresh_all(silent=True)
+            else:
+                self._update_sync_badge(online=not bool(res.get("pending")))
+
+        run_bg(self, _work, _done, lambda _m: None)
+
     def _load_cached_first(self) -> None:
         uid = self._uid_key()
+        cmeta = self._cache.load_json(f"cust_meta_{uid}")
+        if isinstance(cmeta, dict):
+            if isinstance(cmeta.get("customer"), dict):
+                self.customer.update(cmeta["customer"])
+                self.card_widget.canvas.set_customer(self.customer)
+                self._apply_card_photo()
+                self.prof_lbl.setText(self._profile_html())
+            if isinstance(cmeta.get("categories"), list) and cmeta["categories"]:
+                self.categories = list(cmeta["categories"])
+            if isinstance(cmeta.get("sub_categories"), dict):
+                self.sub_categories = dict(cmeta["sub_categories"])
+            self._sync_category_combo()
+        cws = self._cache.load_json(f"cust_ws_{uid}")
+        if isinstance(cws, list):
+            self.workspace_items = cws
         cdocs = self._cache.load_json(f"cust_docs_{uid}")
         if isinstance(cdocs, list):
             self.docs = cdocs
@@ -616,7 +761,10 @@ class CustomerPortalWindow(QDialog):
         clg = self._cache.load_json(f"cust_ledger_{uid}")
         if isinstance(clg, dict):
             self._apply_ledger(clg)
-        if isinstance(cdocs, list) or isinstance(clg, dict):
+        pending = self._sync_queue.pending_count()
+        if pending > 0:
+            self._update_sync_badge(online=False)
+        elif isinstance(cdocs, list) or isinstance(clg, dict):
             self.sync_status_lbl.setText(f"Encrypted Cache ({len(self.docs)} docs) • Syncing...")
             self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
 
@@ -627,6 +775,8 @@ class CustomerPortalWindow(QDialog):
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;")
 
         def _fetch() -> dict:
+            if self.token and self._sync_queue.pending_count() > 0:
+                self._sync_queue.flush_once(self.token)
             try:
                 boot = self._api_json("GET", "/api/customer/bootstrap")
                 if isinstance(boot, dict) and "documents" in boot:
@@ -660,24 +810,20 @@ class CustomerPortalWindow(QDialog):
                 self.workspace_items = list(boot["workspace_items"])
             self._sync_category_combo()
 
-            uid = self._uid_key()
             self.docs = list(boot.get("documents", []) or [])
-            self._cache.save_json(f"cust_docs_{uid}", self.docs)
             self._render_docs()
             lg = boot.get("ledger")
             if lg is not None:
                 self._apply_ledger(lg)
-                self._cache.save_json(f"cust_ledger_{uid}", lg)
             elif not self._ledger_data:
                 self._apply_ledger({})
-            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
-            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 8px;")
+            self._save_cached_state()
+            self._update_sync_badge(online=True)
 
         def _err(msg: str) -> None:
             if gen != self._refresh_gen:
                 return
-            self.sync_status_lbl.setText("⚠ Offline cache active")
-            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
+            self._update_sync_badge(online=False)
             if not silent and not self.docs:
                 QMessageBox.warning(self, "Error", f"Could not load documents: {msg}")
 
@@ -717,18 +863,29 @@ class CustomerPortalWindow(QDialog):
         self.sync_status_lbl.setText("⏳ Adding category...")
 
         def _ok(res: dict) -> None:
+            clean_cat = name.strip()
+            if res.get("queued_offline"):
+                if clean_cat not in self.categories:
+                    self.categories.append(clean_cat)
+                self._save_cached_state()
+                self._sync_category_combo()
+                self._render_docs()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, f"Category '{clean_cat}' encrypted & queued offline", "info")
+                return
             self.categories = list(res.get("categories", self.categories))
             if isinstance(res.get("sub_categories"), dict):
                 self.sub_categories = dict(res["sub_categories"])
+            self._save_cached_state()
             self._sync_category_combo()
             self._render_docs()
-            self.sync_status_lbl.setText(f"⚡ Category '{name.strip()}' added")
+            self._update_sync_badge(online=True)
 
         def _err(msg: str) -> None:
             self.sync_status_lbl.setText("Category error")
             QMessageBox.warning(self, "Error", msg)
 
-        run_bg(self, lambda: self._api_json("POST", "/api/me/categories", {"name": name.strip()}), _ok, _err)
+        run_bg(self, lambda: self._api_mutate("POST", "/api/me/categories", {"name": name.strip()}, op_tag="category"), _ok, _err)
 
     def delete_selected_category(self) -> None:
         choices = [c for c in self.categories if c.lower() != "general"]
@@ -755,6 +912,20 @@ class CustomerPortalWindow(QDialog):
             return
 
         def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.categories = [c for c in self.categories if c != cat_name]
+                self.sub_categories.pop(cat_name, None)
+                for d in self.docs:
+                    if str(d.get("category", "")).lower() == cat_name.lower():
+                        d["category"] = "General"
+                if self.cat_combo.currentText() == cat_name:
+                    self.cat_combo.setCurrentText("ALL")
+                self._save_cached_state()
+                self._sync_category_combo()
+                self._render_docs()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, f"Category delete queued offline", "info")
+                return
             self.categories = list(res.get("categories", self.categories))
             if isinstance(res.get("sub_categories"), dict):
                 self.sub_categories = dict(res["sub_categories"])
@@ -765,7 +936,7 @@ class CustomerPortalWindow(QDialog):
         def _err(msg: str) -> None:
             QMessageBox.warning(self, "Delete Category Error", msg)
 
-        run_bg(self, lambda: self._api_json("POST", "/api/me/categories/delete", {"name": cat_name}), _ok, _err)
+        run_bg(self, lambda: self._api_mutate("POST", "/api/me/categories/delete", {"name": cat_name}, op_tag="category"), _ok, _err)
 
     # ── Profile Edit & Custom Fields ────────────────────────────────────────
 
@@ -858,10 +1029,24 @@ class CustomerPortalWindow(QDialog):
             save_btn.setText("Saving & Encrypting...")
 
             def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    self.customer.update({k: v for k, v in payload.items() if v != "" or k in ("custom_fields", "email", "blood_group")})
+                    self.card_widget.canvas.set_customer(self.customer)
+                    self.prof_lbl.setText(self._profile_html())
+                    self._save_cached_state()
+                    self._update_sync_badge(online=False)
+                    QMessageBox.information(
+                        dlg,
+                        "Saved Offline (Encrypted)",
+                        "Profile changes encrypted locally with AES-256-GCM and queued to sync automatically when online.",
+                    )
+                    dlg.accept()
+                    return
                 if isinstance(res.get("customer"), dict):
                     self.customer.update(res["customer"])
                 self.card_widget.canvas.set_customer(self.customer)
                 self.prof_lbl.setText(self._profile_html())
+                self._save_cached_state()
                 QMessageBox.information(dlg, "Saved", "Profile details updated & encrypted!")
                 dlg.accept()
                 self.refresh_all(silent=True)
@@ -871,7 +1056,7 @@ class CustomerPortalWindow(QDialog):
                 save_btn.setText("Save Profile Changes")
                 QMessageBox.warning(dlg, "Profile Error", msg)
 
-            run_bg(self, lambda: self._api_json("PUT", "/api/me/profile", payload), _ok, _err)
+            run_bg(self, lambda: self._api_mutate("PUT", "/api/me/profile", payload, op_tag="profile"), _ok, _err)
 
         save_btn.clicked.connect(_save)
         dlg.exec()
@@ -923,14 +1108,22 @@ class CustomerPortalWindow(QDialog):
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=86)
             b64_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-            return self._api_json("POST", "/api/me/photo", {"photo_base64": b64_url})
+            res = self._api_mutate("POST", "/api/me/photo", {"photo_base64": b64_url}, op_tag="photo")
+            if res.get("queued_offline"):
+                res["photo_base64"] = b64_url
+            return res
 
         def _ok(res: dict) -> None:
             if res.get("photo_base64"):
                 self.customer["photo_base64"] = res["photo_base64"]
             self._apply_card_photo()
             self.card_widget.canvas.set_customer(self.customer)
-            show_frosted_toast(self, "Profile photo updated", "ok")
+            self._save_cached_state()
+            if res.get("queued_offline"):
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Photo encrypted & queued offline", "info")
+            else:
+                show_frosted_toast(self, "Profile photo updated", "ok")
 
         run_bg(self, _work, _ok, lambda msg: QMessageBox.warning(self, "Photo Error", msg))
 
@@ -955,14 +1148,22 @@ class CustomerPortalWindow(QDialog):
             except Exception:
                 mime = "image/png" if fp.suffix.lower() == ".png" else "image/jpeg"
                 b64_url = f"data:{mime};base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
-            return self._api_json("POST", "/api/me/photo", {"photo_base64": b64_url})
+            res = self._api_mutate("POST", "/api/me/photo", {"photo_base64": b64_url}, op_tag="photo")
+            if res.get("queued_offline"):
+                res["photo_base64"] = b64_url
+            return res
 
         def _ok(res: dict) -> None:
             if res.get("photo_base64"):
                 self.customer["photo_base64"] = res["photo_base64"]
             self.card_widget.canvas.set_customer(self.customer, photo_path=fp)
-            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
-            QMessageBox.information(self, "Updated", "ID Card photo saved securely!")
+            self._save_cached_state()
+            if res.get("queued_offline"):
+                self._update_sync_badge(online=False)
+                QMessageBox.information(self, "Saved Offline (Encrypted)", "ID Card photo encrypted locally and queued to sync automatically!")
+            else:
+                self._update_sync_badge(online=True)
+                QMessageBox.information(self, "Updated", "ID Card photo saved securely!")
 
         def _err(msg: str) -> None:
             self.sync_status_lbl.setText("Photo error")
@@ -1014,6 +1215,10 @@ class CustomerPortalWindow(QDialog):
         form.addRow("", up_btn)
 
         def _go() -> None:
+            raw_bytes = fp.read_bytes()
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                QMessageBox.warning(dlg, "File Too Large", "Please select a document under 25 MB.")
+                return
             up_btn.setEnabled(False)
             up_btn.setText("Encrypting & Uploading...")
             payload = {
@@ -1023,10 +1228,34 @@ class CustomerPortalWindow(QDialog):
                 "sub_category": str(ed_sub.currentData() or ""),
                 "issue_date": ed_issue.text().strip(),
                 "expiry_date": ed_exp.text().strip(),
-                "content_base64": base64.b64encode(fp.read_bytes()).decode("ascii"),
+                "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
             }
 
-            def _ok(_res: dict) -> None:
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    temp_uid = f"LOCAL-{secrets.token_hex(4).upper()}"
+                    self._cache.put_bytes(self._bytes_cache_key(f"/api/documents/{temp_uid}/download"), raw_bytes)
+                    self.docs.insert(
+                        0,
+                        {
+                            "doc_uid": temp_uid,
+                            "title": f"{payload['title']} [Pending Sync]",
+                            "original_name": fp.name,
+                            "category": payload["category"],
+                            "sub_category": payload["sub_category"],
+                            "issue_date": payload["issue_date"],
+                            "expiry_date": payload["expiry_date"],
+                            "ext": fp.suffix.lower(),
+                            "size_bytes": len(raw_bytes),
+                            "pending_sync": True,
+                        },
+                    )
+                    self._save_cached_state()
+                    self._render_docs()
+                    self._update_sync_badge(online=False)
+                    dlg.accept()
+                    show_frosted_toast(self, "Document AES-256-GCM encrypted & queued offline", "info")
+                    return
                 dlg.accept()
                 self.refresh_all(silent=True)
 
@@ -1035,7 +1264,7 @@ class CustomerPortalWindow(QDialog):
                 up_btn.setText("Encrypt & Upload")
                 QMessageBox.critical(dlg, "Upload Failed", msg)
 
-            run_bg(self, lambda: self._api_json("POST", "/api/documents/upload", payload, timeout=90.0), _ok, _err)
+            run_bg(self, lambda: self._api_mutate("POST", "/api/documents/upload", payload, op_tag="upload", timeout=90.0), _ok, _err)
 
         up_btn.clicked.connect(_go)
         dlg.exec()
@@ -1158,6 +1387,9 @@ class CustomerPortalWindow(QDialog):
         doc = self._selected_doc()
         if not doc:
             return
+        if str(doc.get("doc_uid", "")).startswith("LOCAL-"):
+            QMessageBox.information(self, "Pending Sync", "This document is encrypted in your offline queue. Wait until it syncs online to edit details.")
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Edit — {doc.get('title', '')}")
         dlg.setMinimumWidth(400)
@@ -1207,7 +1439,15 @@ class CustomerPortalWindow(QDialog):
             save_btn.setEnabled(False)
             save_btn.setText("Saving...")
 
-            def _ok(_res: dict) -> None:
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    doc.update(payload)
+                    self._save_cached_state()
+                    self._render_docs()
+                    self._update_sync_badge(online=False)
+                    dlg.accept()
+                    show_frosted_toast(self, "Details encrypted & queued offline", "info")
+                    return
                 dlg.accept()
                 self.refresh_all(silent=True)
 
@@ -1216,7 +1456,7 @@ class CustomerPortalWindow(QDialog):
                 save_btn.setText("Save Changes")
                 QMessageBox.warning(dlg, "Error", msg)
 
-            run_bg(self, lambda: self._api_json("PUT", f"/api/documents/{doc['doc_uid']}", payload), _ok, _err)
+            run_bg(self, lambda: self._api_mutate("PUT", f"/api/documents/{doc['doc_uid']}", payload, op_tag="doc_edit"), _ok, _err)
 
         save_btn.clicked.connect(_save)
         dlg.exec()
@@ -1585,25 +1825,39 @@ class CustomerPortalWindow(QDialog):
         doc = self._selected_doc()
         if not doc:
             return
+        if str(doc.get("doc_uid", "")).startswith("LOCAL-"):
+            QMessageBox.information(self, "Pending Sync", "This document is waiting in the encrypted upload queue.")
+            return
         if QMessageBox.question(self, "Delete", f"Delete '{doc.get('title', '')}'?") != QMessageBox.Yes:
             return
         self.sync_status_lbl.setText("⏳ Deleting...")
+
+        def _after_del(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.docs = [d for d in self.docs if d.get("doc_uid") != doc["doc_uid"]]
+                self._save_cached_state()
+                self._render_docs()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Delete queued offline", "info")
+            else:
+                self.refresh_all(silent=True)
+
         run_bg(
             self,
-            lambda: self._api_json("DELETE", f"/api/documents/{doc['doc_uid']}"),
-            lambda _res: self.refresh_all(silent=True),
+            lambda: self._api_mutate("DELETE", f"/api/documents/{doc['doc_uid']}", op_tag="doc_del"),
+            _after_del,
             lambda msg: QMessageBox.critical(self, "Delete Failed", msg),
         )
 
     def open_ledger_dialog(self) -> None:
-        if self._ledger_data:
-            self._show_ledger_dialog(self._ledger_data)
+        if self._ledger_data or self._sync_queue.pending_count() > 0:
+            self._show_ledger_dialog(self._ledger_data or {})
             return
         run_bg(
             self,
             lambda: self._api_json("GET", "/api/me/ledger").get("ledger", {}),
-            lambda lg: (self._apply_ledger(lg), self._show_ledger_dialog(lg)),
-            lambda msg: QMessageBox.warning(self, "Error", msg),
+            lambda lg: (self._apply_ledger(lg), self._save_cached_state(), self._show_ledger_dialog(lg)),
+            lambda _msg: self._show_ledger_dialog(self._ledger_data or {}),
         )
 
     def _show_ledger_dialog(self, lg: dict) -> None:
@@ -1676,37 +1930,76 @@ class CustomerPortalWindow(QDialog):
             due = ""
             if kind == "todo":
                 due, _ = QInputDialog.getText(dlg, "Due Date", "Due Date YYYY-MM-DD (optional):")
+            uid = f"WS-{secrets.token_hex(5).upper()}"
+            payload = {
+                "item_uid": uid,
+                "kind": kind,
+                "title": title.strip(),
+                "body": body.strip(),
+                "is_done": False,
+                "due_date": due.strip(),
+            }
+
             def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    self.workspace_items.insert(0, payload)
+                    self._save_cached_state()
+                    _render_ws()
+                    self._update_sync_badge(online=False)
+                    show_frosted_toast(self, "Saved encrypted offline — auto-syncs online", "info")
+                    return
                 self.workspace_items = list(res.get("items") or [])
+                self._save_cached_state()
                 _render_ws()
-            run_bg(self, lambda: self._api_json("POST", "/api/me/workspace-items", {"kind": kind, "title": title.strip(), "body": body.strip(), "due_date": due.strip()}), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
+
+            run_bg(self, lambda: self._api_mutate("POST", "/api/me/workspace-items", payload, op_tag="workspace"), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
 
         def _toggle_ws() -> None:
             it = ws_list.currentItem()
             item = it.data(Qt.UserRole) if it else None
             if not isinstance(item, dict):
                 return
-            def _ok(res: dict) -> None:
-                self.workspace_items = list(res.get("items") or [])
-                _render_ws()
-            run_bg(self, lambda: self._api_json("POST", "/api/me/workspace-items", {
+            new_done = not bool(item.get("is_done"))
+            payload = {
                 "item_uid": item["item_uid"],
                 "kind": item.get("kind", "todo"),
                 "title": item.get("title", ""),
                 "body": item.get("body", ""),
-                "is_done": not bool(item.get("is_done")),
+                "is_done": new_done,
                 "due_date": item.get("due_date", ""),
-            }), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
+            }
+
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    item["is_done"] = new_done
+                    self._save_cached_state()
+                    _render_ws()
+                    self._update_sync_badge(online=False)
+                    return
+                self.workspace_items = list(res.get("items") or [])
+                self._save_cached_state()
+                _render_ws()
+
+            run_bg(self, lambda: self._api_mutate("POST", "/api/me/workspace-items", payload, op_tag="workspace"), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
 
         def _delete_ws() -> None:
             it = ws_list.currentItem()
             item = it.data(Qt.UserRole) if it else None
             if not isinstance(item, dict):
                 return
+
             def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    self.workspace_items = [w for w in self.workspace_items if w.get("item_uid") != item["item_uid"]]
+                    self._save_cached_state()
+                    _render_ws()
+                    self._update_sync_badge(online=False)
+                    return
                 self.workspace_items = list(res.get("items") or [])
+                self._save_cached_state()
                 _render_ws()
-            run_bg(self, lambda: self._api_json("DELETE", f"/api/me/workspace-items/{item['item_uid']}"), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
+
+            run_bg(self, lambda: self._api_mutate("DELETE", f"/api/me/workspace-items/{item['item_uid']}", op_tag="workspace"), _ok, lambda m: QMessageBox.warning(dlg, "Error", m))
 
         b_add_todo.clicked.connect(lambda: _add_ws("todo"))
         b_add_note.clicked.connect(lambda: _add_ws("note"))
@@ -1781,6 +2074,8 @@ class CustomerPortalWindow(QDialog):
         dlg.exec()
 
     def closeEvent(self, event) -> None:
+        if hasattr(self, "_sync_timer"):
+            self._sync_timer.stop()
         for th in list(getattr(self, "_bg_workers", [])):
             if th.isRunning():
                 th.wait(5000)

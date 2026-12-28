@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
-    from net_client import KeepAliveHttpClient, cache_base_dir, run_bg
+    from net_client import KeepAliveHttpClient, cache_base_dir, run_bg, validate_portal_url
     from ui_cloud_settings import CloudAndUpdaterDialog
     from ui_icons import svg_icon, svg_pixmap
     from ui_theme import (
@@ -35,7 +35,7 @@ try:
         try_apply_win_acrylic,
     )
 except ImportError:
-    from app.net_client import KeepAliveHttpClient, cache_base_dir, run_bg  # type: ignore[no-redef]
+    from app.net_client import KeepAliveHttpClient, cache_base_dir, run_bg, validate_portal_url  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
     from app.ui_icons import svg_icon, svg_pixmap  # type: ignore[no-redef]
     from app.ui_theme import (  # type: ignore[no-redef]
@@ -58,8 +58,10 @@ def load_saved_portal_url() -> str:
     p = _saved_url_file()
     if p.is_file():
         u = p.read_text(encoding="utf-8").strip()
-        if u.startswith(("http://", "https://")):
-            return u
+        try:
+            return validate_portal_url(u)
+        except Exception:
+            pass
     return DEFAULT_PORTAL_URL
 
 
@@ -320,6 +322,14 @@ class PortalLoginDialog(QDialog):
         btn_req.clicked.connect(_send)
         dlg.exec()
 
+    def _make_client(self, base: str) -> KeepAliveHttpClient | None:
+        try:
+            clean = validate_portal_url(base)
+            return KeepAliveHttpClient(clean)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Insecure or Invalid URL", str(exc))
+            return None
+
     def _do_signup(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
         uid = self.su_uid.text().strip()
@@ -328,10 +338,12 @@ class PortalLoginDialog(QDialog):
         if not base or not uid or not fname or len(pw) < 8:
             QMessageBox.warning(self, "Sign Up", "Enter User ID, Full Name, and a Password of at least 8 characters.")
             return
-        save_portal_url(base)
+        client = self._make_client(base)
+        if client is None:
+            return
+        save_portal_url(client.base_url)
         self.signup_btn.setEnabled(False)
         self.signup_btn.setText("Creating Account...")
-        client = KeepAliveHttpClient(base)
 
         def _work() -> dict:
             return client.request_json(
@@ -369,11 +381,13 @@ class PortalLoginDialog(QDialog):
         if not base or not uid or not pw:
             QMessageBox.warning(self, "Missing Info", "Please enter Server URL, User ID, and Password.")
             return
-        save_portal_url(base)
+        client = self._make_client(base)
+        if client is None:
+            return
+        save_portal_url(client.base_url)
 
         self.login_btn.setEnabled(False)
         self.login_btn.setText("Authenticating...")
-        client = KeepAliveHttpClient(base)
 
         def _auth_work() -> dict:
             for endpoint, body, mode in (

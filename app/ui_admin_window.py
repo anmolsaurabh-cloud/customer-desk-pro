@@ -19,6 +19,7 @@ try:
         scan_legacy_customers,
         sync_legacy_customer_to_cloud,
     )
+    from local_sync_queue import create_scoped_sync_queue
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
     from ui_cloud_settings import CloudAndUpdaterDialog
     from ui_customer_window import CustomerPortalWindow
@@ -29,6 +30,7 @@ try:
         GlowCard,
         apply_app_theme,
         paint_aurora_backdrop,
+        show_frosted_toast,
         try_apply_win_acrylic,
     )
 except ImportError:
@@ -38,6 +40,7 @@ except ImportError:
         scan_legacy_customers,
         sync_legacy_customer_to_cloud,
     )
+    from app.local_sync_queue import create_scoped_sync_queue  # type: ignore[no-redef]
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
     from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
@@ -48,10 +51,11 @@ except ImportError:
         GlowCard,
         apply_app_theme,
         paint_aurora_backdrop,
+        show_frosted_toast,
         try_apply_win_acrylic,
     )
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -115,6 +119,11 @@ class AdminPortalWindow(QDialog):
         self.tasks: list[dict] = []
         self._http = KeepAliveHttpClient(self.base_url)
         self._cache = DesktopDiskCache()
+        self._sync_queue = create_scoped_sync_queue(self._cache, self.base_url, f"admin:{self.admin_id or 'ADMIN'}")
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(15_000)
+        self._sync_timer.timeout.connect(self._auto_flush_offline_queue)
+        self._sync_timer.start()
         self._refresh_gen = 0
         self._had_cache = False
         self._theme_mode = apply_app_theme("frost-obsidian")
@@ -379,6 +388,51 @@ class AdminPortalWindow(QDialog):
     def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 25.0) -> dict:
         return self._http.request_json(method, path, body=body, token=self.token, timeout=timeout)
 
+    def _api_mutate(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        op_tag: str = "admin_sync",
+        timeout: float = 25.0,
+    ) -> dict:
+        return self._sync_queue.send_or_enqueue(
+            method,
+            path,
+            body,
+            token=self.token,
+            op_tag=op_tag,
+            timeout=timeout,
+        )
+
+    def _update_sync_badge(self, *, online: bool = True) -> None:
+        pending = self._sync_queue.pending_count()
+        if pending > 0:
+            self.sync_status_lbl.setText(f"🔒 Encrypted Queue ({pending} pending) • Auto-syncs")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+        elif online:
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.customers)} customers)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 10px;")
+        else:
+            self.sync_status_lbl.setText("⚠ Offline Encrypted Cache")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+
+    def _auto_flush_offline_queue(self) -> None:
+        if not self.token or self._sync_queue.pending_count() <= 0:
+            return
+
+        def _work() -> dict:
+            return self._sync_queue.flush_once(self.token)
+
+        def _done(res: dict) -> None:
+            if int(res.get("synced", 0)) > 0:
+                self.refresh_all(silent=True)
+            else:
+                self._update_sync_badge(online=not bool(res.get("pending")))
+
+        run_bg(self, _work, _done, lambda _m: None)
+
     def _bootstrap_cache_key(self) -> str:
         return f"admin_bootstrap_{self.admin_id or 'ADMIN'}"
 
@@ -446,14 +500,24 @@ class AdminPortalWindow(QDialog):
         name = self.ed_adm_cat.text().strip()
         if not name:
             return
+
+        def _ok(res: dict) -> None:
+            self.ed_adm_cat.clear()
+            if res.get("queued_offline"):
+                if name not in self.categories:
+                    self.categories.append(name)
+                if hasattr(self, "cb_sub_parent"):
+                    self.cb_sub_parent.addItem(name)
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, f"Category '{name}' encrypted & queued offline", "info")
+                return
+            self.categories = list(res.get("categories", self.categories))
+            self.refresh_all(silent=True)
+
         run_bg(
             self,
-            lambda: self._api("POST", "/api/admin/categories", {"name": name}),
-            lambda res: (
-                self.ed_adm_cat.clear(),
-                setattr(self, "categories", list(res.get("categories", self.categories))),
-                self.refresh_all(silent=True),
-            ),
+            lambda: self._api_mutate("POST", "/api/admin/categories", {"name": name}, op_tag="adm_cat"),
+            _ok,
             lambda msg: QMessageBox.warning(self, "Error", msg),
         )
 
@@ -463,14 +527,26 @@ class AdminPortalWindow(QDialog):
         names = [s.strip() for s in raw.split(",") if s.strip()]
         if not cat or not names:
             return
+
+        def _ok(res: dict) -> None:
+            self.ed_sub_name.clear()
+            if res.get("queued_offline"):
+                cur = list(self.sub_categories.get(cat) or [])
+                for nm in names:
+                    if nm not in cur:
+                        cur.append(nm)
+                self.sub_categories[cat] = cur
+                self._render_sub_cats()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Sub-categories queued offline", "info")
+                return
+            self.sub_categories = dict(res.get("sub_categories", {}))
+            self._render_sub_cats()
+
         run_bg(
             self,
-            lambda: self._api("POST", "/api/admin/subcategories", {"category": cat, "names": names}),
-            lambda res: (
-                self.ed_sub_name.clear(),
-                setattr(self, "sub_categories", dict(res.get("sub_categories", {}))),
-                self._render_sub_cats(),
-            ),
+            lambda: self._api_mutate("POST", "/api/admin/subcategories", {"category": cat, "names": names}, op_tag="adm_subcat"),
+            _ok,
             lambda msg: QMessageBox.warning(self, "Error", msg),
         )
 
@@ -481,13 +557,21 @@ class AdminPortalWindow(QDialog):
             QMessageBox.information(self, "Select Sub-Category", "Select a sub-category from the list first.")
             return
         cat, sub = data
+
+        def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.sub_categories[cat] = [s for s in (self.sub_categories.get(cat) or []) if s != sub]
+                self._render_sub_cats()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Sub-category delete queued offline", "info")
+                return
+            self.sub_categories = dict(res.get("sub_categories", {}))
+            self._render_sub_cats()
+
         run_bg(
             self,
-            lambda: self._api("POST", "/api/admin/subcategories/delete", {"category": cat, "name": sub}),
-            lambda res: (
-                setattr(self, "sub_categories", dict(res.get("sub_categories", {}))),
-                self._render_sub_cats(),
-            ),
+            lambda: self._api_mutate("POST", "/api/admin/subcategories/delete", {"category": cat, "name": sub}, op_tag="adm_subcat"),
+            _ok,
             lambda msg: QMessageBox.warning(self, "Error", msg),
         )
 
@@ -495,8 +579,11 @@ class AdminPortalWindow(QDialog):
         cached = self._cache.load_json(self._bootstrap_cache_key())
         if isinstance(cached, dict) and (cached.get("customers") is not None):
             self._apply_bootstrap_payload(cached, save_cache=False)
-            self.sync_status_lbl.setText(f"Cached ({len(self.customers)}) • Syncing...")
-            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+            if self._sync_queue.pending_count() > 0:
+                self._update_sync_badge(online=False)
+            else:
+                self.sync_status_lbl.setText(f"Cached ({len(self.customers)}) • Syncing...")
+                self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
 
     def refresh_all(self, _checked: bool = False, *, silent: bool = False) -> None:
         self._refresh_gen += 1
@@ -505,6 +592,8 @@ class AdminPortalWindow(QDialog):
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
 
         def _fetch() -> dict:
+            if self.token and self._sync_queue.pending_count() > 0:
+                self._sync_queue.flush_once(self.token)
             try:
                 res = self._api("GET", "/api/admin/bootstrap")
                 if isinstance(res, dict) and "customers" in res:
@@ -531,14 +620,12 @@ class AdminPortalWindow(QDialog):
             if gen != self._refresh_gen:
                 return
             self._apply_bootstrap_payload(res, save_cache=True)
-            self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
-            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 10px;")
+            self._update_sync_badge(online=True)
 
         def _err(msg: str) -> None:
             if gen != self._refresh_gen:
                 return
-            self.sync_status_lbl.setText("⚠ Offline / Sync delayed")
-            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 10px;")
+            self._update_sync_badge(online=False)
             if not silent and not self._had_cache:
                 QMessageBox.warning(self, "Sync Error", msg)
 
@@ -859,6 +946,8 @@ class AdminPortalWindow(QDialog):
         dlg.exec()
 
     def closeEvent(self, event) -> None:
+        if hasattr(self, "_sync_timer"):
+            self._sync_timer.stop()
         running = [w for w in self._sync_workers.values() if w.isRunning()]
         if running:
             ans = QMessageBox.question(
@@ -1040,10 +1129,20 @@ class AdminPortalWindow(QDialog):
             return
         if QMessageBox.question(self, "Move to Trash", f"Move '{cust.get('full_name', '')}' to Trash? Recoverable for 30 days.") != QMessageBox.Yes:
             return
+
+        def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.customers = [c for c in self.customers if c.get("id") != cust["id"]]
+                self._render_customers()
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Delete queued securely offline", "info")
+                return
+            self.refresh_all(silent=True)
+
         run_bg(
             self,
-            lambda: self._api("POST", f"/api/admin/customers/{cust['id']}/delete", {}),
-            lambda _res: self.refresh_all(silent=True),
+            lambda: self._api_mutate("POST", f"/api/admin/customers/{cust['id']}/delete", {}, op_tag="adm_del_cust"),
+            _ok,
             lambda msg: QMessageBox.warning(self, "Error", msg),
         )
 
@@ -1167,11 +1266,24 @@ class AdminPortalWindow(QDialog):
                 "blood_group": bg.text().strip(),
                 "new_password": pw.text(),
             }
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    cust.update({k: v for k, v in payload.items() if k != "new_password" and v})
+                    self._render_customers()
+                    self._update_sync_badge(online=False)
+                    QMessageBox.information(dlg, "Saved Offline (Encrypted)", "Customer update encrypted locally and queued for auto-sync.")
+                    dlg.accept()
+                    return
+                dlg.accept()
+                self.refresh_all(silent=True)
+
             btn.setEnabled(False)
             run_bg(
                 self,
-                lambda: self._api("PUT", f"/api/admin/customers/{cust['id']}", payload),
-                lambda _res: (dlg.accept(), self.refresh_all(silent=True)),
+                lambda: self._api_mutate("PUT", f"/api/admin/customers/{cust['id']}", payload, op_tag="adm_edit_cust")
+                if not payload.get("new_password")
+                else self._api("PUT", f"/api/admin/customers/{cust['id']}", payload),
+                _ok,
                 lambda msg: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", msg)),
             )
 
@@ -1202,7 +1314,19 @@ class AdminPortalWindow(QDialog):
         def _save() -> None:
             payload = {"customer_id": cb_cust.currentData(), "title": t.text().strip(), "due_date": d.text().strip(), "amount": amt.value(), "discount": disc.value(), "gst_pct": gst.value()}
             btn.setEnabled(False)
-            run_bg(self, lambda: self._api("POST", "/api/admin/tasks", payload), lambda _r: (dlg.accept(), self.refresh_all(silent=True)), lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
+
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    self.tasks.insert(0, {**payload, "id": 0, "status": "pending", "total_payable": amt.value()})
+                    self.task_list.insertItem(0, f"[PENDING-OFFLINE]  {payload['title']}  —  Due: {payload['due_date'] or '—'}  |  ₹{amt.value()}")
+                    self._update_sync_badge(online=False)
+                    dlg.accept()
+                    show_frosted_toast(self, "Task encrypted & queued offline", "info")
+                    return
+                dlg.accept()
+                self.refresh_all(silent=True)
+
+            run_bg(self, lambda: self._api_mutate("POST", "/api/admin/tasks", payload, op_tag="adm_task"), _ok, lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -1211,8 +1335,20 @@ class AdminPortalWindow(QDialog):
         idx = self.task_list.currentRow()
         if idx < 0 or idx >= len(self.tasks):
             return
-        tid = self.tasks[idx]["id"]
-        run_bg(self, lambda: self._api("POST", f"/api/admin/tasks/{tid}/complete", {}), lambda _r: self.refresh_all(silent=True), lambda m: QMessageBox.warning(self, "Error", m))
+        tid = self.tasks[idx].get("id")
+        if not tid:
+            QMessageBox.information(self, "Pending Sync", "Task is still waiting to sync online.")
+            return
+
+        def _ok(res: dict) -> None:
+            if res.get("queued_offline"):
+                self.tasks[idx]["status"] = "completed"
+                self._update_sync_badge(online=False)
+                show_frosted_toast(self, "Task completion queued offline", "info")
+                return
+            self.refresh_all(silent=True)
+
+        run_bg(self, lambda: self._api_mutate("POST", f"/api/admin/tasks/{tid}/complete", {}, op_tag="adm_task_done"), _ok, lambda m: QMessageBox.warning(self, "Error", m))
 
     def add_payment(self) -> None:
         dlg = QDialog(self)
@@ -1250,7 +1386,18 @@ class AdminPortalWindow(QDialog):
             final_note = f"[{t_label}] {note.text().strip()}".strip() if t_label else note.text().strip()
             payload = {"customer_id": cb_cust.currentData(), "amount": amt.value(), "paid_date": d.text().strip(), "note": final_note}
             btn.setEnabled(False)
-            run_bg(self, lambda: self._api("POST", "/api/admin/payments", payload), lambda _r: (dlg.accept(), self.refresh_all(silent=True)), lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
+
+            def _ok(res: dict) -> None:
+                if res.get("queued_offline"):
+                    self.pay_list.insertItem(0, f"₹{amt.value()}  •  {final_note or 'Payment'} [Offline Queue]")
+                    self._update_sync_badge(online=False)
+                    dlg.accept()
+                    show_frosted_toast(self, "Payment encrypted & queued offline", "info")
+                    return
+                dlg.accept()
+                self.refresh_all(silent=True)
+
+            run_bg(self, lambda: self._api_mutate("POST", "/api/admin/payments", payload, op_tag="adm_pay"), _ok, lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
 
         btn.clicked.connect(_save)
         dlg.exec()

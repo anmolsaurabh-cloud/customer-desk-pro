@@ -1,6 +1,6 @@
 # Project State: Customer Desk Pro (v4.1.0 Modular Frosted Studio Edition)
 
-Last updated: 2026-12-28 (v4.1.0 Release)
+Last updated: 2026-12-29 (v4.1.0 Security + Windows Installer Edition)
 Workspace: `/home/yuvarudransh/Projects/customer-desk`
 GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`)
 Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service ID: `srv-dcogglec6qcc73853k6g`)
@@ -10,7 +10,8 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 ## 1. Completed Milestones (v4.0.0 & v4.1.0)
 
 ### A. Security & Cryptographic Hardening (Backend + Desktop + Android)
-- **AES-256-GCM (`CDP2`) Vault & DB PII Encryption** across `portal/crypto_vault.py`, `portal/database.py`, `app/net_client.py` (`CDPC2`), and `android-app/.../CryptoVaultAndroid.kt` (backed by AndroidKeyStore).
+- **AES-256-GCM (`CDP2`) Vault & DB PII Encryption** across `portal/crypto_vault.py`, `portal/database.py`, `app/net_client.py` (`CDPC2`), `app/local_sync_queue.py` (`CDPSQ2`), and `android-app/.../CryptoVaultAndroid.kt` (backed by AndroidKeyStore).
+- **Zero-Compromise Desktop Key Protection & Offline Sync**: Windows DPAPI key wrapping (`CDP_DPAPI1:` via `CryptProtectData`/`CryptUnprotectData`), fail-closed `AESGCM` disk cache & HKDF-SHA256 subkeys, remote HTTPS + TLSv1.2+ enforcement, updater `SHA256SUMS` verification prior to launching `.exe` setup, and encrypted FIFO `LocalSyncQueue` wired across Customer & Admin Portal windows with 15s auto-flush + startup sync.
 - **Session Revocation & RBAC**: JTI revocation + `token_version` bump on password change, CSRF origin/Fetch-Site guards, strict `script-src 'self'` CSP, rate limiting on logins, `ADMIN-2` two-step password auth, constant profile fields (`Name`, `DOB`, `Address`, `Mobile`, `Photo`), `ADMIN-2`-only customer `user_id` reassignment.
 - **Customer & Admin Sub-Categories**:
   - `ADMIN-2` manages global sub-categories (`/api/admin/subcategories*`).
@@ -37,8 +38,9 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 ### D. Desktop PySide6 Application (`app/` & `CustomerDeskPro.spec`)
 - Modular UI components: `app/ui_icons.py`, `app/ui_doc_views.py` (`VaultDocGallery` Grid/Tile/List + Multi-Select + 3-Dots menu), `app/ui_theme.py` (4 frosted palettes + `GlowCard` + Aurora backdrop + Windows Acrylic helper + toasts), `app/ui_3d_card.py` (`CR80CardWidget` with guilloche waves & back-side QR via `qr_wifi_engine`), `app/ui_cloud_settings.py` (progress bar + Ed25519 hot-patch trigger), `app/updater.py` (`download_file_with_progress`).
 - Bundled fonts in `app/fonts/` and packaged inside `CustomerDeskPro.spec` & `dist/CustomerDeskPro-Linux-x64.tar.gz`.
-- **Installed locally on Fedora Linux**:
-  - `.venv` with `pypdf` & `pypdfium2` inheriting system PySide6/cryptography/Pillow
+- **Responsive Desktop UI & Proper Windows Installer (`v4.1.0`)**: `FlowLayout` wrapping toolbars, adaptive `VaultDocGallery`, aspect-ratio `CR80CardCanvas`, auto-stacking splitters, Inno Setup 6 installer (`installer/CustomerDeskPro.iss` producing `CustomerDeskPro-Windows-Setup.exe`) with Start Menu/Desktop shortcuts, multi-size icon (`installer/make_ico.py`), and uninstaller.
+- **PostgreSQL `ADMIN-1`/`ADMIN-2` 502 Fix**: Fixed `list_all_categories_union()` in `portal/database.py` (`dep-dcpb8ujbc2fs739hmueg` live on Render).
+- **Installed locally on Fedora Linux** (`e55d3d6` + latest):
   - `~/.local/bin/customer-desk-pro` launcher & `~/.local/share/applications/customer-desk-pro.desktop` (`v4.0`) + icon at `~/.local/share/icons/hicolor/scalable/apps/customer-desk-pro.svg`.
 
 ### E. Android Application (`android-app/`)
@@ -52,9 +54,9 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 
 ## 2. Verification Status
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
-- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 22/22 PASS (including `test_05_v41_perspective_replace_notes_todos_and_unified_recover`).
+- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 23/23 PASS (including `test_05_v41_perspective_replace_notes_todos_and_unified_recover` & `test_https_enforced_and_encrypted_offline_sync_queue`).
 - Static Kotlin audit across all 9 `.kt` files (`ANDROID_STATIC_AUDIT_CLEAN`): 0 missing drawables/fonts/symbols, 0 gray `MaterialAlertDialogBuilder` calls, balanced braces.
-- `v4.0.0` & `v4.1.0` GitHub Actions verified green across Linux, Windows, and persistently signed Android APK (`CustomerDeskPro.apk`, `CustomerDeskPro.exe`, `CustomerDeskPro-Windows-x64.zip`, `CustomerDeskPro-Linux-x64.tar.gz`).
+- `v4.0.0` & `v4.1.0` GitHub Actions verified green across Linux, Windows (`CustomerDeskPro-Windows-Setup.exe` & `CustomerDeskPro-Portable-Windows-x64.zip`), and persistently signed Android APK (`CustomerDeskPro.apk`).
 
 ---
 

@@ -1,8 +1,10 @@
-"""High-speed Keep-Alive HTTP Client, AES-256-GCM Encrypted Disk Cache, and Qt Worker."""
+"""High-speed Keep-Alive HTTPS Client, DPAPI-Backed AES-256-GCM Encrypted Disk Cache, and Qt Worker."""
 
 from __future__ import annotations
 
 import base64
+import ctypes
+import ctypes.wintypes
 import gzip
 import hashlib
 import http.client
@@ -13,6 +15,7 @@ import secrets
 import ssl
 import sys
 import threading
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
@@ -24,15 +27,53 @@ except ImportError:  # pragma: no cover - headless non-GUI usage
     Signal = lambda *_a, **_kw: None  # type: ignore[assignment]
 
 try:
+    from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
     _HAS_AES = True
 except ImportError:  # pragma: no cover
     AESGCM = None  # type: ignore[assignment]
+    HKDF = None  # type: ignore[assignment]
+    hashes = None  # type: ignore[assignment]
     _HAS_AES = False
 
-USER_AGENT = "CustomerDeskPro-Desktop/3.0"
+USER_AGENT = "CustomerDeskPro-Desktop/4.1"
 _CACHE_MAGIC = b"CDPC2"
+_DPAPI_PREFIX = "CDP_DPAPI1:"
+_DPAPI_ENTROPY = b"CustomerDeskPro-LocalKey-v2"
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class HttpStatusError(RuntimeError):
+    """HTTP error carrying status code so sync clients can separate transient vs permanent failures."""
+
+    def __init__(self, status: int, error: str) -> None:
+        self.status = int(status)
+        self.error = str(error or f"HTTP {status}")
+        super().__init__(self.error)
+
+
+def validate_portal_url(url: str, *, allow_insecure_loopback: bool = True) -> str:
+    """Validate server URL, requiring HTTPS for all non-loopback hosts."""
+    clean = (url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("https", "http") or not host:
+        raise ValueError("Enter a valid https:// portal URL.")
+    if scheme == "http" and not (allow_insecure_loopback and host in _LOOPBACK_HOSTS):
+        raise ValueError("Insecure http:// is blocked for remote servers. Use https:// instead.")
+    return clean
+
+
+def is_transient_sync_error(exc: Exception) -> bool:
+    """Return True if an exception represents an offline/transient network or 5xx error safe to retry."""
+    if isinstance(exc, (ssl.SSLCertVerificationError, ValueError)):
+        return False
+    if isinstance(exc, HttpStatusError):
+        return exc.status >= 500 or exc.status in (408, 429)
+    return isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError))
 
 
 def cache_base_dir() -> Path:
@@ -49,53 +90,144 @@ def cache_base_dir() -> Path:
     return p
 
 
+def harden_private_file(path: Path) -> None:
+    """Restrict local private file permissions where supported by the OS."""
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _dpapi_call(data: bytes, *, encrypt: bool) -> bytes:
+    """Protect or unprotect secret bytes with Windows DPAPI scoped to the active Windows user."""
+    if sys.platform != "win32":  # pragma: no cover - platform guard
+        raise RuntimeError("DPAPI is only available on Windows.")
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+    def _make_blob(raw: bytes) -> tuple[_DATA_BLOB, Any]:
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+        return blob, buf
+
+    in_blob, _in_buf = _make_blob(data)
+    ent_blob, _ent_buf = _make_blob(_DPAPI_ENTROPY)
+    out_blob = _DATA_BLOB()
+    fn = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
+    args = (
+        (ctypes.byref(in_blob), "CustomerDeskPro", ctypes.byref(ent_blob), None, None, 0x01, ctypes.byref(out_blob))
+        if encrypt
+        else (ctypes.byref(in_blob), None, ctypes.byref(ent_blob), None, None, 0x01, ctypes.byref(out_blob))
+    )
+    ok = fn(*args)
+    if not ok:
+        raise ctypes.WinError()  # type: ignore[attr-defined]
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def protect_local_key_bytes(raw: bytes) -> str:
+    """Encode a 32-byte local key, sealing it via Windows DPAPI when running on Windows."""
+    if sys.platform == "win32":
+        sealed = _dpapi_call(raw, encrypt=True)
+        return _DPAPI_PREFIX + base64.urlsafe_b64encode(sealed).decode("ascii")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def unprotect_local_key_text(text: str) -> tuple[bytes | None, bool]:
+    """Decode a stored local key string, returning `(key_bytes, needs_upgrade_to_dpapi)`."""
+    clean = (text or "").strip()
+    if not clean:
+        return None, False
+    if clean.startswith(_DPAPI_PREFIX):
+        if sys.platform != "win32":
+            return None, False
+        raw_sealed = base64.urlsafe_b64decode(clean[len(_DPAPI_PREFIX) :].encode("ascii"))
+        unsealed = _dpapi_call(raw_sealed, encrypt=False)
+        return (unsealed if len(unsealed) == 32 else None), False
+    raw = base64.urlsafe_b64decode(clean.encode("ascii"))
+    if len(raw) != 32:
+        return None, False
+    return raw, sys.platform == "win32"
+
+
+def load_or_create_sealed_key(key_path: Path) -> bytes:
+    """Load a 256-bit local encryption key (DPAPI-sealed on Windows) or generate one securely."""
+    key_path = Path(key_path)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    if key_path.is_file():
+        try:
+            raw, needs_upgrade = unprotect_local_key_text(key_path.read_text(encoding="utf-8"))
+            if raw is not None and len(raw) == 32:
+                if needs_upgrade:
+                    try:
+                        key_path.write_text(protect_local_key_bytes(raw), encoding="utf-8")
+                    except Exception:
+                        pass
+                harden_private_file(key_path)
+                return raw
+        except Exception:
+            pass
+    key = secrets.token_bytes(32)
+    try:
+        key_path.write_text(protect_local_key_bytes(key), encoding="utf-8")
+    except Exception:
+        # Only fall back to bare key encoding if Windows DPAPI is unavailable in restricted service context
+        key_path.write_text(base64.urlsafe_b64encode(key).decode("ascii"), encoding="utf-8")
+    harden_private_file(key_path)
+    return key
+
+
 class DesktopDiskCache:
-    """AES-256-GCM encrypted offline-first cache for JSON metadata & document bytes."""
+    """Fail-closed AES-256-GCM encrypted offline-first cache for JSON metadata & document bytes."""
 
     def __init__(self, root: Path | None = None) -> None:
+        if not _HAS_AES or AESGCM is None:
+            raise RuntimeError("AES-256-GCM cryptography backend is required for encrypted disk cache.")
         self.root = root or cache_base_dir()
         self.meta_dir = self.root / "meta"
         self.blob_dir = self.root / "blobs"
         self.meta_dir.mkdir(parents=True, exist_ok=True)
         self.blob_dir.mkdir(parents=True, exist_ok=True)
-        self._key = self._load_or_create_key()
+        self._key = load_or_create_sealed_key(self.root / ".cache_key")
 
-    def _load_or_create_key(self) -> bytes:
-        kf = self.root / ".cache_key"
-        if kf.is_file():
-            try:
-                raw = base64.urlsafe_b64decode(kf.read_text(encoding="utf-8").strip().encode("ascii"))
-                if len(raw) == 32:
-                    return raw
-            except Exception:
-                pass
-        key = secrets.token_bytes(32)
-        try:
-            kf.write_text(base64.urlsafe_b64encode(key).decode("ascii"), encoding="utf-8")
-            os.chmod(kf, 0o600)
-        except OSError:
-            pass
-        return key
+    def derive_subkey(self, purpose: bytes) -> bytes:
+        """Derive an isolated 256-bit purpose-specific key using HKDF-SHA256."""
+        if HKDF is not None and hashes is not None:
+            return HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=b"CustomerDeskPro-LocalSubkey-v2",
+                info=purpose,
+            ).derive(self._key)
+        return hashlib.sha256(self._key + b"|" + purpose).digest()
 
     def _seal(self, plain: bytes, aad: bytes) -> bytes:
         if not _HAS_AES or AESGCM is None:
-            return plain
+            raise RuntimeError("AES-256-GCM encryption unavailable.")
         nonce = secrets.token_bytes(12)
         ct = AESGCM(self._key).encrypt(nonce, plain, _CACHE_MAGIC + nonce + aad)
         return _CACHE_MAGIC + nonce + ct
 
     def _open(self, blob: bytes, aad: bytes) -> bytes | None:
-        if blob.startswith(_CACHE_MAGIC):
-            if not _HAS_AES or AESGCM is None or len(blob) < len(_CACHE_MAGIC) + 12 + 16:
-                return None
-            nonce = blob[len(_CACHE_MAGIC) : len(_CACHE_MAGIC) + 12]
-            ct = blob[len(_CACHE_MAGIC) + 12 :]
-            try:
-                return AESGCM(self._key).decrypt(nonce, ct, _CACHE_MAGIC + nonce + aad)
-            except Exception:
-                return None
-        # Transparently migrate/read legacy unencrypted cache files
-        return blob
+        if not blob.startswith(_CACHE_MAGIC):
+            # Reject untrusted / legacy plaintext cache blobs so only authenticated ciphertexts are trusted
+            return None
+        if not _HAS_AES or AESGCM is None or len(blob) < len(_CACHE_MAGIC) + 12 + 16:
+            return None
+        nonce = blob[len(_CACHE_MAGIC) : len(_CACHE_MAGIC) + 12]
+        ct = blob[len(_CACHE_MAGIC) + 12 :]
+        try:
+            return AESGCM(self._key).decrypt(nonce, ct, _CACHE_MAGIC + nonce + aad)
+        except Exception:
+            return None
 
     @staticmethod
     def _safe(key: str) -> str:
@@ -120,10 +252,7 @@ class DesktopDiskCache:
             f = self.meta_dir / f"{sk}.json"
             raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
             f.write_bytes(self._seal(raw, sk.encode("utf-8")))
-            try:
-                os.chmod(f, 0o600)
-            except OSError:
-                pass
+            harden_private_file(f)
         except Exception:
             pass
 
@@ -142,10 +271,7 @@ class DesktopDiskCache:
             sk = self._safe(key)
             f = self.blob_dir / sk
             f.write_bytes(self._seal(raw, sk.encode("utf-8")))
-            try:
-                os.chmod(f, 0o600)
-            except OSError:
-                pass
+            harden_private_file(f)
         except Exception:
             pass
 
@@ -160,10 +286,10 @@ class DesktopDiskCache:
 
 
 class KeepAliveHttpClient:
-    """Thread-safe HTTP/1.1 Keep-Alive + Gzip client (avoids repeated TLS handshakes)."""
+    """Thread-safe HTTP/1.1 Keep-Alive + Gzip client enforcing HTTPS/TLSv1.2+ on remote servers."""
 
     def __init__(self, base_url: str) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_portal_url(base_url)
         parsed = urllib.parse.urlparse(self.base_url)
         self.scheme = parsed.scheme or "https"
         self.host = parsed.hostname or "localhost"
@@ -171,7 +297,12 @@ class KeepAliveHttpClient:
         self.base_path = parsed.path.rstrip("/")
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
-        self._ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        if self.scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._ssl_ctx: ssl.SSLContext | None = ctx
+        else:
+            self._ssl_ctx = None
 
     def _new_conn(self, timeout: float) -> http.client.HTTPConnection:
         if self.scheme == "https":
@@ -220,6 +351,9 @@ class KeepAliveHttpClient:
                     if (resp.getheader("Connection") or "").lower() == "close":
                         self._close_conn()
                     return resp.status, raw
+                except ssl.SSLCertVerificationError:
+                    self._close_conn()
+                    raise
                 except (
                     http.client.HTTPException,
                     ConnectionResetError,
@@ -252,7 +386,7 @@ class KeepAliveHttpClient:
         except Exception:
             obj = {}
         if status < 200 or status >= 300 or obj.get("ok") is False:
-            raise RuntimeError(str(obj.get("error") or f"HTTP {status}"))
+            raise HttpStatusError(status, str(obj.get("error") or f"HTTP {status}"))
         return obj
 
 

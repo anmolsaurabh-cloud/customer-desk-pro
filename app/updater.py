@@ -78,13 +78,39 @@ def check_latest_release(
         (a for a in matches if "setup" in str(a.get("name") or "").lower() and str(a.get("name") or "").lower().endswith(".exe")),
         matches[0],
     )
+    asset_name = str(match.get("name") or "")
+    asset_url = str(match.get("browser_download_url") or "")
+    expected_sha = ""
+    sum_asset = next(
+        (
+            a
+            for a in assets
+            if str(a.get("name") or "").lower() in (f"sha256sums-{asset_keyword.lower()}.txt", "sha256sums.txt")
+        ),
+        None,
+    )
+    if sum_asset and str(sum_asset.get("browser_download_url") or "").startswith("https://"):
+        try:
+            sreq = urllib.request.Request(
+                str(sum_asset["browser_download_url"]),
+                headers={"User-Agent": "CustomerDeskPro-Updater/4.1"},
+            )
+            with urllib.request.urlopen(sreq, timeout=10) as sresp:
+                for line in sresp.read().decode("utf-8", errors="ignore").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[-1].lstrip("*").endswith(asset_name) and len(parts[0]) == 64:
+                        expected_sha = parts[0].lower()
+                        break
+        except Exception:
+            expected_sha = ""
 
     return ReleaseInfo(
         tag=tag,
         version=tag.lstrip("vV"),
         notes=clean_release_notes(str(data.get("body") or "")),
-        asset_name=str(match.get("name") or ""),
-        asset_url=str(match.get("browser_download_url") or ""),
+        asset_name=asset_name,
+        asset_url=asset_url,
+        sha256=expected_sha,
         size_bytes=int(match.get("size") or 0),
     )
 
@@ -108,6 +134,8 @@ def download_file_with_progress(
     cancel_check: Callable[[], bool] | None = None,
     timeout: float = 30.0,
 ) -> Path:
+    if not str(url or "").strip().lower().startswith("https://"):
+        raise ValueError("Blocked non-HTTPS update download URL.")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.1"})

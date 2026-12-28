@@ -62,7 +62,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path release_pkg | Out-Null
           Copy-Item dist\CustomerDeskPro.exe release_pkg\CustomerDeskPro.exe
           Copy-Item README.md release_pkg\README.md
-          Compress-Archive -Path release_pkg\* -DestinationPath CustomerDeskPro-Portable-Windows-x64.zip -Force
+          Compress-Archive -Path release_pkg\* -DestinationPath dist\CustomerDeskPro-Portable-Windows-x64.zip -Force
 
       - name: Upload Windows Installer & Portable ZIP artifact
         uses: actions/upload-artifact@v4
@@ -70,5 +70,5 @@ jobs:
           name: CustomerDeskPro-Windows-x64
           path: |
             dist/CustomerDeskPro-Windows-Setup.exe
-            CustomerDeskPro-Portable-Windows-x64.zip
+            dist/CustomerDeskPro-Portable-Windows-x64.zip
           retention-days: 30

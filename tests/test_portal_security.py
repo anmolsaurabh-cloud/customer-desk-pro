@@ -9,6 +9,7 @@ import importlib
 import io
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -136,6 +137,146 @@ class CryptoAndDesktopHardeningTests(unittest.TestCase):
             self.assertTrue(raw_blob.startswith(b"CDPC2"))
             self.assertNotIn(b"Top-secret", raw_blob)
             self.assertEqual(cache.get_bytes("doc_1"), blob_secret)
+
+            # Tampered or unencrypted plaintext file must NEVER be accepted by authenticated cache
+            (Path(tmp) / "meta" / "tampered.json").write_text('{"full_name":"Evil Plaintext"}', encoding="utf-8")
+            self.assertIsNone(cache.load_json("tampered"))
+
+            # HKDF purpose subkeys must differ from cache root key and across purposes
+            k1 = cache.derive_subkey(b"cdp-sync-queue-v2")
+            k2 = cache.derive_subkey(b"other-purpose")
+            self.assertEqual(len(k1), 32)
+            self.assertNotEqual(k1, k2)
+
+    def test_https_enforced_and_encrypted_offline_sync_queue(self) -> None:
+        from unittest import mock
+        import net_client
+        import local_sync_queue
+        import updater
+
+        # Remote non-HTTPS URLs must be rejected; HTTPS and loopback HTTP stay allowed
+        with self.assertRaises(ValueError):
+            net_client.validate_portal_url("http://customer-desk-pro.onrender.com")
+        self.assertEqual(net_client.validate_portal_url("https://customer-desk-pro.onrender.com/"), "https://customer-desk-pro.onrender.com")
+        self.assertEqual(net_client.validate_portal_url("http://127.0.0.1:8080/"), "http://127.0.0.1:8080")
+
+        with self.assertRaises(ValueError):
+            updater.download_file_with_progress("http://example.com/Setup.exe", Path("/tmp/nope.exe"))
+
+        # DPAPI wrapper test on mocked Windows platform
+        with mock.patch.object(net_client.sys, "platform", "win32"), mock.patch.object(
+            net_client, "_dpapi_call", side_effect=lambda b, encrypt: b"ENC:" + b if encrypt else b[4:]
+        ):
+            raw_k = b"A" * 32
+            sealed_txt = net_client.protect_local_key_bytes(raw_k)
+            self.assertTrue(sealed_txt.startswith("CDP_DPAPI1:"))
+            dec_k, upgrade = net_client.unprotect_local_key_text(sealed_txt)
+            self.assertEqual(dec_k, raw_k)
+            self.assertFalse(upgrade)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            db_path = tp / "offline_sync_queue.db"
+            cache = net_client.DesktopDiskCache(root=tp / "cache")
+            subkey = cache.derive_subkey(b"cdp-sync-queue-v2")
+
+            # Legacy plaintext SQLite migration test -> scrubs all plaintext on init
+            with contextlib.closing(sqlite3.connect(str(db_path))) as legacy_conn:
+                with legacy_conn:
+                    legacy_conn.execute(
+                        "CREATE TABLE sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, endpoint TEXT, payload_json TEXT, status TEXT, attempts INTEGER, last_error TEXT, created_at REAL)"
+                    )
+                    legacy_conn.execute(
+                        "INSERT INTO sync_queue (method, endpoint, payload_json, status, attempts, last_error, created_at) VALUES (?, ?, ?, 'pending', 0, '', 1.0)",
+                        ("POST", "/api/me/categories", '{"name":"LegacyPlaintextSecret"}'),
+                    )
+
+            # Reserve an unreachable localhost port briefly by closing a socket
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            dead_port = sock.getsockname()[1]
+            sock.close()
+
+            q = local_sync_queue.LocalSyncQueue(
+                db_path, f"http://127.0.0.1:{dead_port}", cipher_key=subkey, user_scope="cust:CUST-1"
+            )
+            self.assertEqual(q.pending_count(), 1)
+
+            # Enqueue encrypted offline note & document upload via send_or_enqueue when server is unreachable
+            r1 = q.send_or_enqueue(
+                "POST",
+                "/api/me/workspace-items",
+                {"item_uid": "WS-TEST1", "kind": "note", "title": "Secret Offline Note", "body": "Private Bank PIN"},
+                token="tok1",
+                op_tag="workspace",
+            )
+            self.assertTrue(r1.get("queued_offline"))
+            self.assertEqual(q.pending_count(), 2)
+
+            # Scope isolation check: different user sees 0 pending items
+            self.assertEqual(q.pending_count(user_scope="cust:CUST-999"), 0)
+
+            # Verify zero plaintext in SQLite file bytes
+            raw_db = db_path.read_bytes()
+            self.assertNotIn(b"LegacyPlaintextSecret", raw_db)
+            self.assertNotIn(b"Secret Offline Note", raw_db)
+            self.assertNotIn(b"Private Bank PIN", raw_db)
+            self.assertNotIn(b"/api/me/workspace-items", raw_db)
+
+            with contextlib.closing(sqlite3.connect(str(db_path))) as check_conn:
+                blobs = [r[0] for r in check_conn.execute("SELECT sealed_blob FROM sync_queue").fetchall()]
+                self.assertEqual(len(blobs), 2)
+                for b in blobs:
+                    self.assertTrue(bytes(b).startswith(b"CDPSQ2"))
+
+            # Now spin up a live local server and verify strict FIFO flush & cleanup
+            received: list[tuple[str, str]] = []
+
+            class _FlushHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads((self.rfile.read(ln) if ln else b"{}").decode("utf-8"))
+                    received.append((self.path, str(body.get("name") or body.get("title") or "")))
+                    if self.path == "/api/fail-perm":
+                        self.send_response(400)
+                        out = json.dumps({"ok": False, "error": "Bad item"}).encode("utf-8")
+                    else:
+                        self.send_response(200)
+                        out = json.dumps({"ok": True}).encode("utf-8")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlushHandler)
+            live_port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # Re-bind URL using same encrypted SQLite & scope
+                q_live = local_sync_queue.LocalSyncQueue(
+                    db_path, f"http://127.0.0.1:{dead_port}", cipher_key=subkey, user_scope="cust:CUST-1"
+                )
+                # Point client to live port cleanly for flush verification
+                q_live._client = net_client.KeepAliveHttpClient(f"http://127.0.0.1:{live_port}")
+                q_live.enqueue("POST", "/api/fail-perm", {"title": "Bad"}, op_tag="test")
+                res = q_live.flush_once("tok1")
+                self.assertEqual(res["synced"], 2)
+                self.assertEqual(res["failed"], 1)
+                self.assertEqual(q_live.pending_count(), 0)
+                self.assertEqual(q_live.failed_count(), 1)
+                self.assertEqual(
+                    received[:2],
+                    [
+                        ("/api/me/categories", "LegacyPlaintextSecret"),
+                        ("/api/me/workspace-items", "Secret Offline Note"),
+                    ],
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     def test_updater_zip_slip_blocked(self) -> None:
         import updater

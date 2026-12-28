@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -29,7 +26,7 @@ from PySide6.QtWidgets import (
 
 try:
     from hotpatch import fetch_and_apply_portal_hotpatch
-    from net_client import run_bg
+    from net_client import KeepAliveHttpClient, run_bg
     from ui_icons import svg_icon
     from updater import (
         CURRENT_VERSION,
@@ -37,10 +34,11 @@ try:
         apply_update_with_rollback,
         check_latest_release,
         download_file_with_progress,
+        sha256_file,
     )
 except ImportError:  # pragma: no cover
     from app.hotpatch import fetch_and_apply_portal_hotpatch  # type: ignore[no-redef]
-    from app.net_client import run_bg  # type: ignore[no-redef]
+    from app.net_client import KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
     from app.updater import (  # type: ignore[no-redef]
         CURRENT_VERSION,
@@ -48,6 +46,7 @@ except ImportError:  # pragma: no cover
         apply_update_with_rollback,
         check_latest_release,
         download_file_with_progress,
+        sha256_file,
     )
 
 
@@ -168,8 +167,7 @@ class CloudAndUpdaterDialog(QDialog):
             self.conn_status.setText("Enter a valid URL.")
             return
         try:
-            with urllib.request.urlopen(f"{base}/api/health", timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = KeepAliveHttpClient(base).request_json("GET", "/api/health", timeout=8.0)
             if data.get("ok"):
                 self.conn_status.setText(f"Online · v{data.get('version', '?')}")
                 self.conn_status.setStyleSheet("color: #34D399; font-weight: bold;")
@@ -182,25 +180,20 @@ class CloudAndUpdaterDialog(QDialog):
 
     def _recover_admin(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
-        payload = json.dumps({
-            "account_id": self.rec_admin_id.text().strip(),
-            "proof": self.rec_code.text().strip(),
-            "new_password": self.rec_new_pw.text(),
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/api/auth/unified-recover",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = KeepAliveHttpClient(base).request_json(
+                "POST",
+                "/api/auth/unified-recover",
+                {
+                    "account_id": self.rec_admin_id.text().strip(),
+                    "proof": self.rec_code.text().strip(),
+                    "new_password": self.rec_new_pw.text(),
+                },
+                timeout=10.0,
+            )
             QMessageBox.information(self, "Recovered", data.get("message", "Password reset!"))
-        except urllib.error.HTTPError as exc:
-            QMessageBox.warning(self, "Recovery Failed", exc.read().decode("utf-8", errors="ignore"))
         except Exception as exc:
-            QMessageBox.critical(self, "Error", str(exc))
+            QMessageBox.warning(self, "Recovery Failed", str(exc))
 
     def _check_hotpatch(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
@@ -273,6 +266,9 @@ class CloudAndUpdaterDialog(QDialog):
                     archive_path=dest_file,
                     expected_sha256=rel.sha256,
                 )
+            if rel.sha256 and sha256_file(dest_file) != rel.sha256.strip().lower():
+                dest_file.unlink(missing_ok=True)
+                raise ValueError("SHA256 checksum mismatch on downloaded installer; aborted safely.")
             return {"status": "downloaded", "file": str(dest_file)}
 
         def _ok(res: dict) -> None:
