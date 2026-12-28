@@ -1,14 +1,12 @@
-"""Customer Desk Pro — Secure Cloud Customer Portal Server.
+"""Customer Desk Pro — Hardened Cloud Customer Portal Server (v3.0.0).
 
-Zero external dependencies: runs directly with Python 3.10+ on Linux, Windows,
-Docker, Render, Railway, or any VPS.
-
-Supports:
-- Web Portal (HttpOnly cookie session)
-- Android App / API clients (Authorization: Bearer <token>)
-- Strict per-customer document isolation
-- PBKDF2-HMAC-SHA256 password hashing, HMAC-signed tokens, login rate limiting
-- Audit logging and Admin provisioning API (X-Admin-Key)
+Security Highlights:
+- AES-256-GCM (CDP2) encrypted document vault + encrypted customer PII columns
+- PBKDF2-HMAC-SHA256 (260k) password & recovery code hashing
+- Session token revocation (per-user/admin token_version + JTI logout blacklist)
+- Multi-key (IP + Account) rate limiting across login, P2, recovery, forgot, and signup
+- Strict CSP (`script-src 'self'`), CSRF origin verification, anti-SVG XSS, magic-byte validation
+- Per-customer Categories (add/delete) & Editable Profile w/ Custom Fields & Locked Core Fields
 """
 
 from __future__ import annotations
@@ -25,24 +23,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-# Allow running both as `python3 -m portal.server` and `python3 portal/server.py`
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from portal.crypto_vault import encryption_backend_info
 from portal.database import PortalDatabase
 from portal.doc_processor import process_image_document, render_pdf_page_png
-from portal.telegram_storage import HybridVaultStorage
 from portal.security import (
     CONTENT_TYPES,
     MAX_UPLOAD_BYTES,
     LoginRateLimiter,
+    SessionRevocationStore,
     create_session_token,
     load_or_create_secret,
+    sanitize_plain_text,
+    validate_file_magic,
     validate_password_strength,
+    validate_raster_data_url,
     validate_upload_extension,
-    verify_password,
     verify_session_token,
 )
+from portal.telegram_storage import HybridVaultStorage
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -52,26 +53,30 @@ STORAGE_DIR = DATA_DIR / "vault"
 
 SESSION_COOKIE = "cdp_session"
 ADMIN_SESSION_COOKIE = "cdp_admin_session"
-IS_SECURE_COOKIE = os.environ.get("PORTAL_SECURE_COOKIE", "0").strip() in ("1", "true", "yes")
+IS_SECURE_COOKIE = os.environ.get("PORTAL_SECURE_COOKIE", "0").strip().lower() in ("1", "true", "yes")
+ALLOW_PUBLIC_REGISTER = os.environ.get("PORTAL_ALLOW_PUBLIC_REGISTER", "0").strip().lower() in ("1", "true", "yes")
+TRUST_PROXY = os.environ.get("PORTAL_TRUST_PROXY", "0").strip().lower() in ("1", "true", "yes")
 
-PORTAL_DB = PortalDatabase(DB_PATH, STORAGE_DIR)
-SESSION_SECRET = (
-    os.environ.get("PORTAL_SECRET_KEY", "").strip()
-    or PORTAL_DB.get_or_create_setting("session_secret", lambda: load_or_create_secret("PORTAL_SECRET_KEY", DATA_DIR / ".session_secret"))
+# Keep env-provided keys out of portal_settings so a DB leak alone cannot expose them.
+_ENV_VAULT_KEY = os.environ.get("PORTAL_VAULT_KEY", "").strip()
+_ENV_SECRET_KEY = os.environ.get("PORTAL_SECRET_KEY", "").strip()
+
+VAULT_KEY = _ENV_VAULT_KEY or load_or_create_secret("PORTAL_VAULT_KEY", DATA_DIR / ".vault_key")
+PORTAL_DB = PortalDatabase(DB_PATH, STORAGE_DIR, pii_key=VAULT_KEY)
+SESSION_SECRET = _ENV_SECRET_KEY or PORTAL_DB.get_or_create_setting(
+    "session_secret", lambda: load_or_create_secret("PORTAL_SECRET_KEY", DATA_DIR / ".session_secret")
 )
 ADMIN_API_KEY = load_or_create_secret("PORTAL_ADMIN_KEY", DATA_DIR / ".admin_key")
-VAULT_KEY = (
-    os.environ.get("PORTAL_VAULT_KEY", "").strip()
-    or PORTAL_DB.get_or_create_setting("vault_key", lambda: load_or_create_secret("PORTAL_VAULT_KEY", DATA_DIR / ".vault_key"))
-)
 HYBRID_STORAGE = HybridVaultStorage(STORAGE_DIR, vault_key=VAULT_KEY)
 RATE_LIMITER = LoginRateLimiter(max_attempts=8, window_seconds=300)
+RECOVERY_LIMITER = LoginRateLimiter(max_attempts=5, window_seconds=600)
+REVOCATION_STORE = SessionRevocationStore()
 
 
 class PortalHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
-    server_version = "CustomerDeskPortal/2.7"
+    server_version = "CustomerDeskPortal/3.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("PORTAL_QUIET", "0") != "1":
@@ -80,16 +85,56 @@ class PortalHandler(BaseHTTPRequestHandler):
     # ── Helpers ─────────────────────────────────────────────────────────────
 
     def _client_ip(self) -> str:
-        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if fwd:
-            return fwd
+        if TRUST_PROXY:
+            fwd = self.headers.get("X-Forwarded-For", "").strip()
+            if fwd:
+                # Take the rightmost hop added by the trusted edge proxy, not client-spoofable leftmost value.
+                parts = [p.strip() for p in fwd.split(",") if p.strip()]
+                if parts:
+                    return parts[-1]
         return self.client_address[0] if self.client_address else "unknown"
 
-    def _send_security_headers(self) -> None:
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower().strip()
+        return IS_SECURE_COOKIE or proto == "https"
+
+    def _send_security_headers(self, *, sandbox_doc: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if sandbox_doc:
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+        else:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'",
+            )
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+    def _check_csrf(self) -> bool:
+        """Enforce same-origin check on cookie-authenticated mutations (Bearer/API-key clients exempt)."""
+        auth = self.headers.get("Authorization", "").strip()
+        adm_key = self.headers.get("X-Admin-Key", "").strip()
+        if auth.lower().startswith("bearer ") or adm_key:
+            return True
+        if not self.headers.get("Cookie", ""):
+            return True
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs == "cross-site":
+            self._send_json(403, {"ok": False, "error": "Blocked cross-site request (CSRF protection)."})
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and host:
+            parsed_o = urllib.parse.urlparse(origin)
+            if parsed_o.netloc.lower() != host:
+                self._send_json(403, {"ok": False, "error": "Origin mismatch (CSRF protection)."})
+                return False
+        return True
 
     def _send_json(
         self,
@@ -123,6 +168,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         *,
         disposition: str | None = None,
         cache: str = "no-store",
+        sandbox_doc: bool = False,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -130,7 +176,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         if disposition:
             self.send_header("Content-Disposition", disposition)
-        self._send_security_headers()
+        self._send_security_headers(sandbox_doc=sandbox_doc)
         self.end_headers()
         self.wfile.write(data)
 
@@ -141,7 +187,10 @@ class PortalHandler(BaseHTTPRequestHandler):
         if length > max_bytes:
             raise ValueError(f"Request body exceeds {max_bytes // (1024 * 1024)} MB limit")
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("JSON body must be an object.")
+        return obj
 
     def _extract_token(self, cookie_name: str = SESSION_COOKIE) -> str:
         auth = self.headers.get("Authorization", "").strip()
@@ -159,13 +208,15 @@ class PortalHandler(BaseHTTPRequestHandler):
     def _current_customer(self) -> dict[str, Any] | None:
         token = self._extract_token(SESSION_COOKIE)
         payload = verify_session_token(token, SESSION_SECRET)
-        if not payload:
+        if not payload or REVOCATION_STORE.is_revoked(str(payload.get("jti", ""))):
             return None
         cid = payload.get("cid")
         if cid is None:
             return None
         cust = PORTAL_DB.get_customer_public(int(cid))
         if not cust or not cust.get("is_active"):
+            return None
+        if int(payload.get("tv", 1)) != int(cust.get("token_version", 1)):
             return None
         return cust
 
@@ -179,12 +230,17 @@ class PortalHandler(BaseHTTPRequestHandler):
     def _current_admin(self) -> dict[str, Any] | None:
         provided = self.headers.get("X-Admin-Key", "").strip()
         if provided and hmac.compare_digest(provided, ADMIN_API_KEY):
-            return {"id": 0, "admin_id": "API-KEY", "display_name": "API Key", "role": "backup_admin", "is_owner": True}
+            return {"id": 0, "admin_id": "API-KEY", "display_name": "API Key", "role": "backup_admin", "is_owner": True, "token_version": 1}
         token = self._extract_token(ADMIN_SESSION_COOKIE)
         payload = verify_session_token(token, SESSION_SECRET)
         if not payload or payload.get("aid") is None or payload.get("stage") == "p2_pending":
             return None
-        return PORTAL_DB.get_admin_public(int(payload["aid"]))
+        if REVOCATION_STORE.is_revoked(str(payload.get("jti", ""))):
+            return None
+        adm = PORTAL_DB.get_admin_public(int(payload["aid"]))
+        if not adm or int(payload.get("tv", 1)) != int(adm.get("token_version", 1)):
+            return None
+        return adm
 
     def _require_admin(self) -> bool:
         if self._current_admin():
@@ -202,12 +258,12 @@ class PortalHandler(BaseHTTPRequestHandler):
             return None
         return adm
 
-    def _session_cookie_header(self, token: str, clear: bool = False, cookie_name: str = SESSION_COOKIE) -> tuple[str, str]:
+    def _session_cookie_header(self, token: str, clear: bool = False, cookie_name: str = SESSION_COOKIE, max_age: int = 604800) -> tuple[str, str]:
         if clear:
             val = f"{cookie_name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         else:
-            val = f"{cookie_name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
-        if IS_SECURE_COOKIE:
+            val = f"{cookie_name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={int(max_age)}"
+        if self._is_https_request():
             val += "; Secure"
         return ("Set-Cookie", val)
 
@@ -224,7 +280,27 @@ class PortalHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "service": "customer-desk-portal", "version": "2.7.0"})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "customer-desk-portal",
+                    "version": "3.0.0",
+                    "encryption": encryption_backend_info(),
+                },
+            )
+            return
+
+        if path == "/api/auth/config":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "public_register_enabled": ALLOW_PUBLIC_REGISTER,
+                    "version": "3.0.0",
+                    "encryption": encryption_backend_info(),
+                },
+            )
             return
 
         if path == "/api/customer/bootstrap":
@@ -236,7 +312,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Customer not found"})
                 return
             boot["ok"] = True
-            boot["version"] = "2.7.0"
+            boot["version"] = "3.0.0"
+            boot["encryption"] = encryption_backend_info()
             self._send_json(200, boot)
             return
 
@@ -245,15 +322,33 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             docs = PORTAL_DB.list_documents_for_customer(cust["id"])
-            logs = PORTAL_DB.list_audit_for_customer(cust["id"], limit=15)
+            logs = PORTAL_DB.list_audit_for_customer(cust["id"], limit=20)
+            cats = PORTAL_DB.list_customer_categories(cust["id"])
+            sub_cats = PORTAL_DB.list_sub_categories_map()
             self._send_json(
                 200,
                 {
                     "ok": True,
                     "customer": cust,
+                    "categories": cats,
+                    "sub_categories": sub_cats,
                     "doc_count": len(docs),
                     "total_bytes": sum(d["size_bytes"] for d in docs),
                     "recent_activity": logs,
+                },
+            )
+            return
+
+        if path == "/api/me/categories":
+            cust = self._require_customer()
+            if not cust:
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "categories": PORTAL_DB.list_customer_categories(cust["id"]),
+                    "sub_categories": PORTAL_DB.list_sub_categories_map(),
                 },
             )
             return
@@ -300,7 +395,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, png_bytes, "image/png", cache="private, max-age=3600")
                 return
             ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
-            self._send_bytes(200, raw, ctype, cache="private, max-age=3600")
+            self._send_bytes(200, raw, ctype, cache="private, max-age=3600", sandbox_doc=True)
             return
 
         if path.startswith("/api/documents/") and (path.endswith("/view") or path.endswith("/download")):
@@ -326,7 +421,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Stored file missing"})
                 return
             ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
-            safe_name = doc["original_name"].replace('"', "")
+            safe_name = doc["original_name"].replace('"', "").replace("\r", "").replace("\n", "")
             disp = f'inline; filename="{safe_name}"' if mode == "view" else f'attachment; filename="{safe_name}"'
             PORTAL_DB.log_audit(
                 customer_id=cust["id"],
@@ -335,7 +430,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 detail=f"{doc['doc_uid']} ({doc['original_name']})",
                 ip_addr=self._client_ip(),
             )
-            self._send_bytes(200, raw, ctype, disposition=disp)
+            self._send_bytes(200, raw, ctype, disposition=disp, sandbox_doc=(mode == "view" and doc["ext"].lower() == ".txt"))
             return
 
         if path == "/api/admin/me":
@@ -346,8 +441,29 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "admin": adm})
             return
 
+        if path == "/api/admin/security-status":
+            if not self._require_admin():
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "warnings": PORTAL_DB.get_admin_security_warnings(),
+                    "encryption": encryption_backend_info(),
+                    "public_register_enabled": ALLOW_PUBLIC_REGISTER,
+                    "vault_key_env": bool(_ENV_VAULT_KEY),
+                    "secret_key_env": bool(_ENV_SECRET_KEY),
+                },
+            )
+            return
+
         if path == "/api/categories":
-            self._send_json(200, {"ok": True, "categories": PORTAL_DB.list_categories()})
+            cust = self._current_customer()
+            if cust:
+                cats = PORTAL_DB.list_customer_categories(cust["id"])
+            else:
+                cats = PORTAL_DB.list_categories()
+            self._send_json(200, {"ok": True, "categories": cats, "sub_categories": PORTAL_DB.list_sub_categories_map()})
             return
 
         if path == "/api/me/ledger":
@@ -393,33 +509,52 @@ class PortalHandler(BaseHTTPRequestHandler):
             boot = PORTAL_DB.get_admin_bootstrap()
             boot["ok"] = True
             boot["storage"] = HYBRID_STORAGE.status()
+            boot["security_warnings"] = PORTAL_DB.get_admin_security_warnings()
             self._send_json(200, boot)
             return
 
         if path == "/api/admin/customers":
             if not self._require_admin():
                 return
-            self._send_json(200, {"ok": True, "customers": PORTAL_DB.list_customers(), "storage": HYBRID_STORAGE.status(), "categories": PORTAL_DB.list_categories()})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "customers": PORTAL_DB.list_customers(),
+                    "storage": HYBRID_STORAGE.status(),
+                    "categories": PORTAL_DB.list_all_categories_union(),
+                    "sub_categories": PORTAL_DB.list_sub_categories_map(),
+                    "security_warnings": PORTAL_DB.get_admin_security_warnings(),
+                },
+            )
             return
 
-        # Static web portal assets
         if path in ("/", "/index.html"):
             self._serve_static("index.html")
             return
         if path in ("/admin", "/admin/"):
             self._serve_static("admin.html")
             return
-        if path in ("/styles.css", "/app.js", "/logo.svg"):
+        if path in ("/styles.css", "/app.js", "/admin.js", "/logo.svg"):
             self._serve_static(path.lstrip("/"))
             return
 
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
     def do_POST(self) -> None:
+        if not self._check_csrf():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         if path == "/api/auth/register":
+            if not ALLOW_PUBLIC_REGISTER:
+                self._send_json(403, {"ok": False, "error": "Self-registration is disabled for security. Contact Admin (ADMIN-2) to assign your User ID and Password."})
+                return
+            ip = self._client_ip()
+            if not RECOVERY_LIMITER.is_allowed(f"reg:{ip}"):
+                self._send_json(429, {"ok": False, "error": "Too many registration attempts. Please try again later."})
+                return
             try:
                 body = self._read_json_body(max_bytes=16_384)
                 pw = str(body.get("password", ""))
@@ -435,12 +570,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                     blood_group=str(body.get("blood_group", "")),
                 )
             except ValueError as exc:
+                RECOVERY_LIMITER.record_failure(f"reg:{ip}")
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             except Exception as exc:
+                RECOVERY_LIMITER.record_failure(f"reg:{ip}")
                 self._send_json(409, {"ok": False, "error": f"Account already exists or invalid: {exc}"})
                 return
-            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"], "tv": cust["token_version"]}, SESSION_SECRET)
             self._send_json(
                 201,
                 {"ok": True, "token": token, "customer": cust},
@@ -449,38 +586,45 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/forgot":
+            ip = self._client_ip()
+            if not RECOVERY_LIMITER.is_allowed(f"fg:{ip}"):
+                self._send_json(429, {"ok": False, "error": "Too many reset requests. Please try again later."})
+                return
             try:
                 body = self._read_json_body(max_bytes=8192)
-                uid = str(body.get("user_id", "")).strip()
-                phone = str(body.get("phone", "")).strip()
+                uid = sanitize_plain_text(body.get("user_id", ""), max_len=40)
+                phone = sanitize_plain_text(body.get("phone", ""), max_len=40)
             except Exception:
                 self._send_json(400, {"ok": False, "error": "Invalid JSON"})
                 return
+            RECOVERY_LIMITER.record_failure(f"fg:{ip}")
             PORTAL_DB.log_audit(
                 customer_id=None,
                 user_id=uid or "unknown",
                 action="password_reset_request",
                 detail=f"Phone: {phone or 'N/A'}",
-                ip_addr=self._client_ip(),
+                ip_addr=ip,
             )
-            self._send_json(200, {"ok": True, "message": "Reset request sent to Admin. Contact support to receive your new password."})
+            self._send_json(200, {"ok": True, "message": "Reset request logged for Admin. Contact ADMIN-2 to reset your password."})
             return
 
         if path == "/api/auth/login":
             ip = self._client_ip()
-            if not RATE_LIMITER.is_allowed(ip):
-                self._send_json(429, {"ok": False, "error": "Too many failed login attempts. Try again in 5 minutes."})
-                return
             try:
                 body = self._read_json_body(max_bytes=16_384)
             except Exception:
                 self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
                 return
-            user_id = str(body.get("user_id", "")).strip()
+            user_id = sanitize_plain_text(body.get("user_id", ""), max_len=40)
             password = str(body.get("password", ""))
+            acct_key = f"cust:{user_id.upper()}" if user_id else ""
+            ip_key = f"ip:{ip}"
+            if not RATE_LIMITER.is_allowed(ip_key, acct_key):
+                self._send_json(429, {"ok": False, "error": "Too many failed login attempts. Try again in 5 minutes."})
+                return
             cust = PORTAL_DB.authenticate(user_id, password)
             if not cust:
-                RATE_LIMITER.record_failure(ip)
+                RATE_LIMITER.record_failure(ip_key, acct_key)
                 PORTAL_DB.log_audit(
                     customer_id=None,
                     user_id=user_id or "unknown",
@@ -490,8 +634,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(401, {"ok": False, "error": "Invalid User ID or Password."})
                 return
-            RATE_LIMITER.reset(ip)
-            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            RATE_LIMITER.reset(ip_key, acct_key)
+            token = create_session_token({"cid": cust["id"], "uid": cust["user_id"], "tv": cust["token_version"]}, SESSION_SECRET)
             PORTAL_DB.log_audit(
                 customer_id=cust["id"],
                 user_id=cust["user_id"],
@@ -507,7 +651,58 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/logout":
+            tok = self._extract_token(SESSION_COOKIE)
+            payload = verify_session_token(tok, SESSION_SECRET)
+            if payload:
+                REVOCATION_STORE.revoke(str(payload.get("jti", "")), payload.get("exp", 0))
             self._send_json(200, {"ok": True}, extra_headers=[self._session_cookie_header("", clear=True)])
+            return
+
+        if path == "/api/me/categories":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=4096)
+                cats = PORTAL_DB.add_customer_category(cust["id"], str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="category_add",
+                detail=sanitize_plain_text(body.get("name", ""), max_len=40),
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(
+                201,
+                {
+                    "ok": True,
+                    "categories": cats,
+                    "sub_categories": PORTAL_DB.list_sub_categories_map(),
+                },
+            )
+            return
+
+        if path == "/api/me/categories/delete":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=4096)
+                res = PORTAL_DB.delete_customer_category(cust["id"], str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="category_delete",
+                detail=f"{sanitize_plain_text(body.get('name', ''), max_len=40)} (moved {res['moved_docs']} docs to General)",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "sub_categories": PORTAL_DB.list_sub_categories_map(), **res})
             return
 
         if path == "/api/me/password":
@@ -528,15 +723,20 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not PORTAL_DB.authenticate(cust["user_id"], current_pw):
                 self._send_json(401, {"ok": False, "error": "Current password is incorrect."})
                 return
-            PORTAL_DB.update_password(cust["id"], new_pw)
+            new_tv = PORTAL_DB.update_password(cust["id"], new_pw)
+            new_tok = create_session_token({"cid": cust["id"], "uid": cust["user_id"], "tv": new_tv}, SESSION_SECRET)
             PORTAL_DB.log_audit(
                 customer_id=cust["id"],
                 user_id=cust["user_id"],
                 action="password_change",
-                detail="Customer updated portal password",
+                detail="Customer updated portal password (old sessions revoked)",
                 ip_addr=self._client_ip(),
             )
-            self._send_json(200, {"ok": True, "message": "Password updated successfully."})
+            self._send_json(
+                200,
+                {"ok": True, "token": new_tok, "message": "Password updated successfully. Old sessions signed out."},
+                extra_headers=[self._session_cookie_header(new_tok)],
+            )
             return
 
         if path == "/api/me/photo":
@@ -545,13 +745,18 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body(max_bytes=4 * 1024 * 1024)
-                photo_b64 = str(body.get("photo_base64", "")).strip()
-                if not photo_b64.startswith("data:image/"):
-                    raise ValueError("Invalid image data URL.")
+                photo_b64 = validate_raster_data_url(str(body.get("photo_base64", "")))
                 PORTAL_DB.set_customer_photo(cust["id"], photo_b64)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="photo_update",
+                detail="Updated ID Card photo",
+                ip_addr=self._client_ip(),
+            )
             self._send_json(200, {"ok": True, "photo_base64": photo_b64})
             return
 
@@ -668,10 +873,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     content_b64 = content_b64.split(",", 1)[1]
                 ext = validate_upload_extension(filename)
                 raw = base64.b64decode(content_b64, validate=True)
-                if not raw:
-                    raise ValueError("Uploaded file is empty.")
                 if len(raw) > MAX_UPLOAD_BYTES:
                     raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+                validate_file_magic(ext, raw)
                 doc = PORTAL_DB.add_document(
                     customer_id=cust["id"],
                     title=title,
@@ -684,6 +888,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     issue_date=str(body.get("issue_date", "")),
                     expiry_date=str(body.get("expiry_date", "")),
                 )
+
                 def _on_tg_done(f1: str, f2: str, duid: str = doc["doc_uid"]) -> None:
                     PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
                     _async_backup_db()
@@ -714,43 +919,63 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/admin/logout":
+            tok = self._extract_token(ADMIN_SESSION_COOKIE)
+            payload = verify_session_token(tok, SESSION_SECRET)
+            if payload:
+                REVOCATION_STORE.revoke(str(payload.get("jti", "")), payload.get("exp", 0))
             self._send_json(200, {"ok": True}, extra_headers=[self._session_cookie_header("", clear=True, cookie_name=ADMIN_SESSION_COOKIE)])
             return
 
         if path == "/api/admin/login":
             ip = self._client_ip()
-            if not RATE_LIMITER.is_allowed(ip):
-                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
-                return
             try:
                 body = self._read_json_body(max_bytes=16_384)
             except Exception:
                 self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
                 return
-            admin = PORTAL_DB.authenticate_admin(str(body.get("admin_id", "")), str(body.get("password", "")))
+            aid_raw = sanitize_plain_text(body.get("admin_id", ""), max_len=40)
+            ip_key = f"ip:{ip}"
+            adm_key = f"adm:{aid_raw.upper()}" if aid_raw else ""
+            if not RATE_LIMITER.is_allowed(ip_key, adm_key):
+                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
+                return
+            admin = PORTAL_DB.authenticate_admin(aid_raw, str(body.get("password", "")))
             if not admin:
-                RATE_LIMITER.record_failure(ip)
+                RATE_LIMITER.record_failure(ip_key, adm_key)
                 self._send_json(401, {"ok": False, "error": "Invalid Admin ID or Password."})
                 return
             if admin.get("is_owner"):
                 p2 = body.get("password2")
                 if p2 is not None and str(p2) != "":
                     if not PORTAL_DB.verify_admin_password2(admin["id"], str(p2)):
-                        RATE_LIMITER.record_failure(ip)
+                        RATE_LIMITER.record_failure(ip_key, adm_key)
                         self._send_json(401, {"ok": False, "error": "Invalid 2nd Master Password."})
                         return
                 else:
-                    RATE_LIMITER.reset(ip)
+                    RATE_LIMITER.reset(ip_key, adm_key)
                     preauth = create_session_token(
-                        {"aid": admin["id"], "admin_id": admin["admin_id"], "role": admin["role"], "is_owner": True, "stage": "p2_pending"},
+                        {
+                            "aid": admin["id"],
+                            "admin_id": admin["admin_id"],
+                            "role": admin["role"],
+                            "is_owner": True,
+                            "stage": "p2_pending",
+                            "tv": admin["token_version"],
+                        },
                         SESSION_SECRET,
                         ttl_seconds=300,
                     )
                     self._send_json(200, {"ok": True, "requires_password2": True, "preauth_token": preauth, "admin": admin})
                     return
-            RATE_LIMITER.reset(ip)
+            RATE_LIMITER.reset(ip_key, adm_key)
             token = create_session_token(
-                {"aid": admin["id"], "admin_id": admin["admin_id"], "role": admin["role"], "is_owner": bool(admin.get("is_owner"))},
+                {
+                    "aid": admin["id"],
+                    "admin_id": admin["admin_id"],
+                    "role": admin["role"],
+                    "is_owner": bool(admin.get("is_owner")),
+                    "tv": admin["token_version"],
+                },
                 SESSION_SECRET,
             )
             self._send_json(
@@ -762,9 +987,6 @@ class PortalHandler(BaseHTTPRequestHandler):
 
         if path == "/api/admin/verify-p2":
             ip = self._client_ip()
-            if not RATE_LIMITER.is_allowed(ip):
-                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
-                return
             try:
                 body = self._read_json_body(max_bytes=16_384)
             except Exception:
@@ -775,18 +997,29 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not payload or payload.get("aid") is None or payload.get("stage") != "p2_pending":
                 self._send_json(401, {"ok": False, "error": "Session expired. Please sign in again."})
                 return
+            ip_key = f"ip:{ip}"
+            adm_key = f"adm_p2:{payload['aid']}"
+            if not RATE_LIMITER.is_allowed(ip_key, adm_key):
+                self._send_json(429, {"ok": False, "error": "Too many failed attempts. Try again later."})
+                return
+            admin = PORTAL_DB.get_admin_public(int(payload["aid"]))
+            if not admin or int(payload.get("tv", 1)) != int(admin.get("token_version", 1)):
+                self._send_json(401, {"ok": False, "error": "Session invalidated. Sign in again."})
+                return
             pw2 = str(body.get("password2", ""))
             if not PORTAL_DB.verify_admin_password2(int(payload["aid"]), pw2):
-                RATE_LIMITER.record_failure(ip)
+                RATE_LIMITER.record_failure(ip_key, adm_key)
                 self._send_json(401, {"ok": False, "error": "Invalid 2nd Master Password."})
                 return
-            RATE_LIMITER.reset(ip)
-            admin = PORTAL_DB.get_admin_public(int(payload["aid"]))
-            if not admin:
-                self._send_json(404, {"ok": False, "error": "Admin account not found."})
-                return
+            RATE_LIMITER.reset(ip_key, adm_key)
             token = create_session_token(
-                {"aid": admin["id"], "admin_id": admin["admin_id"], "role": admin["role"], "is_owner": bool(admin.get("is_owner"))},
+                {
+                    "aid": admin["id"],
+                    "admin_id": admin["admin_id"],
+                    "role": admin["role"],
+                    "is_owner": bool(admin.get("is_owner")),
+                    "tv": admin["token_version"],
+                },
                 SESSION_SECRET,
             )
             self._send_json(
@@ -797,8 +1030,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/admin/recover":
+            ip = self._client_ip()
             try:
                 body = self._read_json_body(max_bytes=16_384)
+                aid_in = sanitize_plain_text(body.get("admin_id", ""), max_len=40)
+                ip_key = f"rec_ip:{ip}"
+                acct_key = f"rec_adm:{aid_in.upper()}" if aid_in else ""
+                if not RECOVERY_LIMITER.is_allowed(ip_key, acct_key):
+                    self._send_json(429, {"ok": False, "error": "Too many recovery attempts. Try again in 10 minutes."})
+                    return
                 new_pw = str(body.get("new_password", ""))
                 validate_password_strength(new_pw)
             except ValueError as exc:
@@ -808,14 +1048,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
                 return
             ok = PORTAL_DB.recover_admin_password(
-                str(body.get("admin_id", "")),
+                aid_in,
                 str(body.get("recovery_code", "")),
                 new_pw,
             )
             if not ok:
+                RECOVERY_LIMITER.record_failure(ip_key, acct_key)
                 self._send_json(401, {"ok": False, "error": "Invalid Admin ID or recovery code."})
                 return
-            self._send_json(200, {"ok": True, "message": "Admin password reset successfully."})
+            RECOVERY_LIMITER.reset(ip_key, acct_key)
+            self._send_json(200, {"ok": True, "message": "Admin password reset successfully. All old sessions revoked."})
             return
 
         if path == "/api/admin/backup-db":
@@ -833,6 +1075,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(max_bytes=16_384)
                 npw = str(body.get("new_password", "") or "")
                 npw2 = str(body.get("new_password2", "") or "")
+                nrec = str(body.get("new_recovery_code", "") or "")
                 if npw:
                     validate_password_strength(npw)
                 if npw2:
@@ -842,6 +1085,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     new_admin_id=body.get("new_admin_id"),
                     new_password=npw or None,
                     new_password2=npw2 or None,
+                    new_recovery_code=nrec or None,
                 )
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -866,11 +1110,23 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust or not cust.get("is_active"):
                 self._send_json(404, {"ok": False, "error": "Active customer not found"})
                 return
-            ctok = create_session_token({"cid": cust["id"], "uid": cust["user_id"]}, SESSION_SECRET)
+            # Short-lived 1-hour scoped token for admin impersonation
+            ctok = create_session_token(
+                {"cid": cust["id"], "uid": cust["user_id"], "tv": cust["token_version"], "imp": owner["admin_id"]},
+                SESSION_SECRET,
+                ttl_seconds=3600,
+            )
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="admin_impersonate",
+                detail=f"Vault opened by {owner['admin_id']}",
+                ip_addr=self._client_ip(),
+            )
             self._send_json(
                 200,
                 {"ok": True, "token": ctok, "customer": cust},
-                extra_headers=[self._session_cookie_header(ctok, cookie_name=SESSION_COOKIE)],
+                extra_headers=[self._session_cookie_header(ctok, cookie_name=SESSION_COOKIE, max_age=3600)],
             )
             return
 
@@ -932,7 +1188,50 @@ class PortalHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
-            self._send_json(201, {"ok": True, "category": cat, "categories": PORTAL_DB.list_categories()})
+            self._send_json(201, {"ok": True, "category": cat, "categories": PORTAL_DB.list_all_categories_union(), "sub_categories": PORTAL_DB.list_sub_categories_map()})
+            return
+
+        if path == "/api/admin/categories/delete":
+            if not self._require_owner():
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                PORTAL_DB.delete_category(str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "categories": PORTAL_DB.list_all_categories_union(), "sub_categories": PORTAL_DB.list_sub_categories_map()})
+            return
+
+        if path == "/api/admin/subcategories":
+            if not self._require_owner():
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+                cat_name = str(body.get("category", "")).strip()
+                raw_names = body.get("names")
+                sub_map: dict[str, list[str]] = {}
+                if isinstance(raw_names, list) and raw_names:
+                    for item in raw_names:
+                        sub_map = PORTAL_DB.add_sub_category(cat_name, str(item))
+                else:
+                    sub_map = PORTAL_DB.add_sub_category(cat_name, str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(201, {"ok": True, "sub_categories": sub_map, "categories": PORTAL_DB.list_all_categories_union()})
+            return
+
+        if path == "/api/admin/subcategories/delete":
+            if not self._require_owner():
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                sub_map = PORTAL_DB.delete_sub_category(str(body.get("category", "")), str(body.get("name", "")))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "sub_categories": sub_map, "categories": PORTAL_DB.list_all_categories_union()})
             return
 
         if path.startswith("/api/admin/customers/") and path.endswith("/photo"):
@@ -949,9 +1248,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body(max_bytes=4 * 1024 * 1024)
-                photo_b64 = str(body.get("photo_base64", "")).strip()
-                if not photo_b64.startswith("data:image/"):
-                    raise ValueError("Invalid image data URL.")
+                photo_b64 = validate_raster_data_url(str(body.get("photo_base64", "")))
                 PORTAL_DB.set_customer_photo(cid, photo_b64)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -981,10 +1278,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     content_b64 = content_b64.split(",", 1)[1]
                 ext = validate_upload_extension(filename)
                 raw = base64.b64decode(content_b64, validate=True)
-                if not raw:
-                    raise ValueError("Uploaded file is empty.")
                 if len(raw) > MAX_UPLOAD_BYTES:
                     raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+                validate_file_magic(ext, raw)
                 doc = PORTAL_DB.add_document(
                     customer_id=cid,
                     title=title,
@@ -997,6 +1293,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     issue_date=str(body.get("issue_date", "")),
                     expiry_date=str(body.get("expiry_date", "")),
                 )
+
                 def _on_tg_done(f1: str, f2: str, duid: str = doc["doc_uid"]) -> None:
                     PORTAL_DB.set_document_cloud_refs(duid, f1, f2)
                     _async_backup_db()
@@ -1043,6 +1340,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             boot = PORTAL_DB.get_admin_bootstrap()
             boot["ok"] = True
             boot["storage"] = HYBRID_STORAGE.status()
+            boot["security_warnings"] = PORTAL_DB.get_admin_security_warnings()
             self._send_json(200, boot)
             return
 
@@ -1063,6 +1361,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     dob=str(body.get("dob", "")),
                     blood_group=str(body.get("blood_group", "")),
                     tier=str(body.get("tier", "VERIFIED MEMBER")),
+                    custom_fields=body.get("custom_fields") if isinstance(body.get("custom_fields"), list) else None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1076,8 +1375,49 @@ class PortalHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
     def do_PUT(self) -> None:
+        if not self._check_csrf():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/me/profile":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=32_768)
+                if "user_id" in body and str(body.get("user_id", "")).strip().upper() != cust["user_id"].upper():
+                    self._send_json(403, {"ok": False, "error": "Username cannot be changed by customer. Only ADMIN-2 can assign or change User ID."})
+                    return
+                if "username" in body and str(body.get("username", "")).strip().upper() != cust["user_id"].upper():
+                    self._send_json(403, {"ok": False, "error": "Username cannot be changed by customer. Only ADMIN-2 can assign or change User ID."})
+                    return
+                updated = PORTAL_DB.update_customer_profile_self(
+                    cust["id"],
+                    full_name=body.get("full_name"),
+                    phone=body.get("phone"),
+                    email=body.get("email"),
+                    address=body.get("address"),
+                    dob=body.get("dob"),
+                    blood_group=body.get("blood_group"),
+                    custom_fields=body.get("custom_fields") if "custom_fields" in body else None,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Profile update failed: {exc}"})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="profile_update",
+                detail="Updated profile details & custom fields",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "customer": updated})
+            return
+
         if path.startswith("/api/documents/"):
             cust = self._require_customer()
             if not cust:
@@ -1102,6 +1442,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "document": updated})
             return
+
         if path.startswith("/api/admin/customers/"):
             if not self._require_owner():
                 return
@@ -1125,6 +1466,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     dob=body.get("dob"),
                     blood_group=body.get("blood_group"),
                     tier=body.get("tier"),
+                    custom_fields=body.get("custom_fields") if "custom_fields" in body else None,
                     new_password=new_pw or None,
                 )
             except ValueError as exc:
@@ -1138,11 +1480,35 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "customer": updated})
             return
+
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
     def do_DELETE(self) -> None:
+        if not self._check_csrf():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path.startswith("/api/me/categories/"):
+            cust = self._require_customer()
+            if not cust:
+                return
+            raw_name = urllib.parse.unquote(path[len("/api/me/categories/") :])
+            try:
+                res = PORTAL_DB.delete_customer_category(cust["id"], raw_name)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="category_delete",
+                detail=f"{sanitize_plain_text(raw_name, max_len=40)} (moved {res['moved_docs']} docs to General)",
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, **res})
+            return
+
         if path.startswith("/api/documents/"):
             cust = self._require_customer()
             if not cust:
@@ -1161,6 +1527,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, {"ok": True, "deleted": doc_uid})
             return
+
         self._send_json(404, {"ok": False, "error": "Endpoint not found"})
 
     def _serve_static(self, filename: str) -> None:
@@ -1186,23 +1553,24 @@ class PortalHandler(BaseHTTPRequestHandler):
 
 
 def _async_backup_db() -> None:
-    """Best-effort encrypted portal.db snapshot upload to both Telegram channels."""
     import threading
+
     threading.Thread(target=lambda: HYBRID_STORAGE.backup_database_file(DB_PATH), daemon=True).start()
 
 
 def main() -> None:
     admins = PORTAL_DB.ensure_default_admins()
+    enc = encryption_backend_info()
     print(f"[portal] Dual Admin IDs ready: {', '.join(a['admin_id'] for a in admins)}", flush=True)
+    print(f"[portal] Vault Crypto: {enc['cipher']} ({enc['key_bits']}-bit, {enc['format']})", flush=True)
     print(f"[portal] Storage status: {HYBRID_STORAGE.status()}", flush=True)
-    if os.environ.get("PORTAL_SEED_DEMO", "1") == "1":
+    if os.environ.get("PORTAL_SEED_DEMO", "0") == "1":
         demo = PORTAL_DB.ensure_demo_customer()
         if demo:
-            print(f"[portal] Demo account ready -> User ID: {demo['user_id']} | Password: demo1234")
+            print(f"[portal] Demo account ready -> User ID: {demo['user_id']}")
     host = os.environ.get("PORTAL_HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", os.environ.get("PORTAL_PORT", "8080")))
-    print(f"[portal] Admin API Key stored in {DATA_DIR / '.admin_key'}")
-    print(f"[portal] Serving Customer Desk Pro Cloud Portal on http://{host}:{port}")
+    print(f"[portal] Serving Customer Desk Pro Cloud Portal v3.0 on http://{host}:{port}")
     server = ThreadingHTTPServer((host, port), PortalHandler)
     try:
         server.serve_forever()

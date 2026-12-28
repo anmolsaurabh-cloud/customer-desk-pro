@@ -1,26 +1,49 @@
-"""Native PySide6 Admin Console Window (ADMIN-1 Support & ADMIN-2 Full Owner).
+"""Native PySide6 Admin Console Window (ADMIN-1 Support & ADMIN-2 Master Owner, v3.0).
 
-Synced live with the shared `portal/` backend (zero webview).
-- ADMIN-1: Customer list + password-gated Unlock -> opens full CustomerPortalWindow, Tasks/Calendar, Payments & History.
-- ADMIN-2: All of the above PLUS +New Customer, Edit / Reset Password, direct Open Vault (no password), and Categories.
+Features:
+- Full resizable desktop window with Dark/Light theme, Security Health Warnings, and Sign Out
+- ADMIN-1: +New Customer, Password-Gated Unlock Vault, Tasks/Calendar, Payments, Trash 30-Day Recovery
+- ADMIN-2: All of ADMIN-1 PLUS Assign/Change Customer Username & Password, Direct Open Vault,
+           Manage Admins (Username, PW1, PW2, Recovery Code), Global Categories & Unlimited Sub-Categories!
 """
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 
 try:
+    from local_legacy_migrator import (
+        find_default_legacy_db,
+        load_migrated_registry,
+        scan_legacy_customers,
+        sync_legacy_customer_to_cloud,
+    )
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
+    from ui_cloud_settings import CloudAndUpdaterDialog
+    from ui_customer_window import CustomerPortalWindow
+    from ui_theme import apply_app_theme
 except ImportError:
+    from app.local_legacy_migrator import (  # type: ignore[no-redef]
+        find_default_legacy_db,
+        load_migrated_registry,
+        scan_legacy_customers,
+        sync_legacy_customer_to_cloud,
+    )
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
+    from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
+    from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
+    from app.ui_theme import apply_app_theme  # type: ignore[no-redef]
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,25 +55,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-try:
-    from local_legacy_migrator import (
-        find_default_legacy_db,
-        load_migrated_registry,
-        scan_legacy_customers,
-        sync_legacy_customer_to_cloud,
-    )
-    from ui_customer_window import CustomerPortalWindow
-    from ui_theme import STUDIO_QSS
-except ImportError:
-    from app.local_legacy_migrator import (  # type: ignore[no-redef]
-        find_default_legacy_db,
-        load_migrated_registry,
-        scan_legacy_customers,
-        sync_legacy_customer_to_cloud,
-    )
-    from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
-    from app.ui_theme import STUDIO_QSS  # type: ignore[no-redef]
 
 
 class _LegacySyncWorker(QThread):
@@ -77,8 +81,10 @@ class _LegacySyncWorker(QThread):
 class AdminPortalWindow(QDialog):
     def __init__(self, base_url: str, token: str, admin_info: dict, parent=None) -> None:
         super().__init__(parent)
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.sign_out_requested = False
         self.admin_info = dict(admin_info or {})
         self.admin_id = str(self.admin_info.get("admin_id", "")).upper()
         self.is_owner = bool(
@@ -87,11 +93,14 @@ class AdminPortalWindow(QDialog):
             or self.admin_id == "ADMIN-2"
         )
         self.customers: list[dict] = []
+        self.categories: list[str] = ["ID Proof", "Education", "Finance", "General"]
+        self.sub_categories: dict[str, list[str]] = {}
         self.tasks: list[dict] = []
         self._http = KeepAliveHttpClient(self.base_url)
         self._cache = DesktopDiskCache()
         self._refresh_gen = 0
         self._had_cache = False
+        self._theme_mode = "dark"
         self.legacy_db_path: Path | None = find_default_legacy_db()
         self.legacy_customers: list[dict] = []
         self._sync_workers: dict[str, _LegacySyncWorker] = {}
@@ -100,22 +109,60 @@ class AdminPortalWindow(QDialog):
 
         role_lbl = "Full Owner Access" if self.is_owner else "Support Mode"
         self.setWindowTitle(f"Customer Desk Pro — {self.admin_id} ({role_lbl})")
-        self.resize(1120, 680)
-        self.setStyleSheet(STUDIO_QSS)
+        self.resize(1220, 760)
 
         root = QVBoxLayout(self)
-        hdr = QHBoxLayout()
-        title = QLabel(f"<b>{self.admin_info.get('display_name', self.admin_id)}</b> &nbsp; [{role_lbl}]")
-        title.setStyleSheet("font-size:15px;")
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        hdr_frame = QFrame()
+        hdr_frame.setStyleSheet(
+            "QFrame { background:#0F172A; border:1px solid #263B63; border-radius:12px; }"
+            "QLabel { border:none; background:transparent; }"
+        )
+        hdr = QHBoxLayout(hdr_frame)
+        hdr.setContentsMargins(14, 9, 14, 9)
+        hdr.setSpacing(8)
+        title = QLabel(
+            f"<b style='font-size:15px;color:#F8FAFC'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
+            f" &nbsp; <span style='color:#7DD3FC'>[{html.escape(role_lbl)}]</span>"
+        )
         hdr.addWidget(title)
+
+        sec_badge = QLabel("AES-256-GCM")
+        sec_badge.setStyleSheet(
+            "background:rgba(52,211,153,0.14); color:#6EE7B7; border:1px solid #10B981; "
+            "border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;"
+        )
+        hdr.addWidget(sec_badge)
+
         self.sync_status_lbl = QLabel("Loading...")
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
-        hdr.addWidget(self.sync_status_lbl)
-        hdr.addStretch()
+        hdr.addWidget(self.sync_status_lbl, 1)
+
+        self.btn_theme = QPushButton("Light Theme")
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        btn_upd = QPushButton("Updates")
+        btn_upd.clicked.connect(lambda: CloudAndUpdaterDialog(self, default_portal_url=self.base_url).exec())
         btn_ref = QPushButton("Refresh All")
+        btn_ref.setProperty("accent", "cyan")
         btn_ref.clicked.connect(lambda _c=False: self.refresh_all(silent=False))
-        hdr.addWidget(btn_ref)
-        root.addLayout(hdr)
+        btn_out = QPushButton("Sign Out")
+        btn_out.setProperty("accent", "danger")
+        btn_out.clicked.connect(self._handle_sign_out)
+
+        for b in (self.btn_theme, btn_upd, btn_ref, btn_out):
+            hdr.addWidget(b)
+        root.addWidget(hdr_frame)
+
+        self.warn_banner = QLabel("")
+        self.warn_banner.setWordWrap(True)
+        self.warn_banner.setVisible(False)
+        self.warn_banner.setStyleSheet(
+            "background:rgba(251,191,36,0.14); border:1px solid #F59E0B; border-radius:10px; "
+            "color:#FDE68A; padding:8px 12px; font-size:12px;"
+        )
+        root.addWidget(self.warn_banner)
 
         tabs = QTabWidget()
 
@@ -123,7 +170,7 @@ class AdminPortalWindow(QDialog):
         cust_tab = QWidget()
         cl = QVBoxLayout(cust_tab)
         self.cust_search = QLineEdit()
-        self.cust_search.setPlaceholderText("Search customers by name, ID, or phone...")
+        self.cust_search.setPlaceholderText("🔍 Search customers by name, User ID, or mobile...")
         self.cust_search.textChanged.connect(self._render_customers)
         cl.addWidget(self.cust_search)
         self.cust_list = QListWidget()
@@ -138,31 +185,21 @@ class AdminPortalWindow(QDialog):
         cl.addWidget(self.cust_list, 1)
         c_btns = QHBoxLayout()
         if self.is_owner:
-            b_new = QPushButton("+ New Customer")
-            b_new.clicked.connect(self.new_customer)
-            b_edit = QPushButton("Edit / Reset PW")
-            b_edit.clicked.connect(self.edit_customer)
-            b_open = QPushButton("Open Vault (Direct)")
-            b_open.clicked.connect(self.open_vault_direct)
-            b_adm = QPushButton("Manage Admins (ADMIN-1 / ADMIN-2)")
-            b_adm.clicked.connect(self.open_manage_admins)
-            c_btns.addWidget(b_new)
-            c_btns.addWidget(b_edit)
-            c_btns.addWidget(b_open)
-            c_btns.addWidget(b_adm)
+            b_new = QPushButton("+ New Customer"); b_new.setProperty("accent", "emerald"); b_new.clicked.connect(self.new_customer)
+            b_edit = QPushButton("Edit / Assign Username & PW"); b_edit.setProperty("accent", "primary"); b_edit.clicked.connect(self.edit_customer)
+            b_open = QPushButton("Open Vault (Direct)"); b_open.setProperty("accent", "cyan"); b_open.clicked.connect(self.open_vault_direct)
+            b_del = QPushButton("Trash"); b_del.setProperty("accent", "danger"); b_del.clicked.connect(self.delete_customer)
+            b_trash = QPushButton("Trash / Recover"); b_trash.clicked.connect(self.open_trash_dialog)
+            b_adm = QPushButton("Manage Admins"); b_adm.clicked.connect(self.open_manage_admins)
+            for b in (b_new, b_edit, b_open, b_del, b_trash, b_adm):
+                c_btns.addWidget(b)
         else:
-            b_new1 = QPushButton("+ New Customer")
-            b_new1.clicked.connect(self.new_customer)
-            b_unlock = QPushButton("Unlock Customer Vault (Password)")
-            b_unlock.clicked.connect(self.unlock_customer)
-            b_del = QPushButton("Delete (Move to Trash)")
-            b_del.clicked.connect(self.delete_customer)
-            b_trash = QPushButton("Trash / Recover (30 Days)")
-            b_trash.clicked.connect(self.open_trash_dialog)
-            c_btns.addWidget(b_new1)
-            c_btns.addWidget(b_unlock)
-            c_btns.addWidget(b_del)
-            c_btns.addWidget(b_trash)
+            b_new1 = QPushButton("+ New Customer"); b_new1.setProperty("accent", "emerald"); b_new1.clicked.connect(self.new_customer)
+            b_unlock = QPushButton("Unlock Vault (Password)"); b_unlock.setProperty("accent", "cyan"); b_unlock.clicked.connect(self.unlock_customer)
+            b_del = QPushButton("Trash"); b_del.setProperty("accent", "danger"); b_del.clicked.connect(self.delete_customer)
+            b_trash = QPushButton("Trash / Recover"); b_trash.clicked.connect(self.open_trash_dialog)
+            for b in (b_new1, b_unlock, b_del, b_trash):
+                c_btns.addWidget(b)
         c_btns.addStretch()
         cl.addLayout(c_btns)
         tabs.addTab(cust_tab, "Customers")
@@ -174,8 +211,10 @@ class AdminPortalWindow(QDialog):
         tl.addWidget(self.task_list, 1)
         t_btns = QHBoxLayout()
         b_add_t = QPushButton("+ Add Task (Calendar / GST / Discount)")
+        b_add_t.setProperty("accent", "cyan")
         b_add_t.clicked.connect(self.add_task)
         b_done_t = QPushButton("Mark Selected Completed")
+        b_done_t.setProperty("accent", "emerald")
         b_done_t.clicked.connect(self.complete_selected_task)
         t_btns.addWidget(b_add_t)
         t_btns.addWidget(b_done_t)
@@ -192,11 +231,58 @@ class AdminPortalWindow(QDialog):
         self.pay_list = QListWidget()
         pl.addWidget(self.pay_list, 1)
         b_add_p = QPushButton("+ Record Payment")
+        b_add_p.setProperty("accent", "emerald")
         b_add_p.clicked.connect(self.add_payment)
         pl.addWidget(b_add_p)
         tabs.addTab(pay_tab, "Payments & History")
 
-        # ── Tab 4: Old Local Customers (Assign ID/PW & Sync to Cloud) ───────
+        # ── Tab 4: Categories & Sub-Categories (ADMIN-2 ONLY) ───────────────
+        if self.is_owner:
+            cat_tab = QWidget()
+            cat_lay = QVBoxLayout(cat_tab)
+            cat_hdr = QLabel(
+                "<b>Categories &amp; Unlimited Sub-Categories (ADMIN-2 Only)</b><br>"
+                "<span style='color:#94A3B8;font-size:12px'>Customers can add/delete top-level categories in their own vault, "
+                "while ONLY ADMIN-2 can add or remove sub-categories inside any category.</span>"
+            )
+            cat_hdr.setWordWrap(True)
+            cat_lay.addWidget(cat_hdr)
+
+            g_row = QHBoxLayout()
+            self.ed_adm_cat = QLineEdit()
+            self.ed_adm_cat.setPlaceholderText("New global category (e.g. PAN Card)")
+            b_add_gcat = QPushButton("+ Add Global Category")
+            b_add_gcat.setProperty("accent", "primary")
+            b_add_gcat.clicked.connect(self._admin_add_category)
+            g_row.addWidget(self.ed_adm_cat, 1)
+            g_row.addWidget(b_add_gcat)
+            cat_lay.addLayout(g_row)
+
+            sub_row = QHBoxLayout()
+            self.cb_sub_parent = QComboBox()
+            self.cb_sub_parent.currentTextChanged.connect(lambda _t: self._render_sub_cats())
+            self.ed_sub_name = QLineEdit()
+            self.ed_sub_name.setPlaceholderText("Add sub-category inside selected category (comma-separated allowed)")
+            b_add_sub = QPushButton("+ Add Sub-Category")
+            b_add_sub.setProperty("accent", "emerald")
+            b_add_sub.clicked.connect(self._admin_add_sub_category)
+            sub_row.addWidget(QLabel("Parent Category:"))
+            sub_row.addWidget(self.cb_sub_parent, 1)
+            sub_row.addWidget(self.ed_sub_name, 2)
+            sub_row.addWidget(b_add_sub)
+            cat_lay.addLayout(sub_row)
+
+            self.sub_list = QListWidget()
+            cat_lay.addWidget(self.sub_list, 1)
+
+            b_del_sub = QPushButton("Delete Selected Sub-Category")
+            b_del_sub.setProperty("accent", "danger")
+            b_del_sub.clicked.connect(self._admin_delete_sub_category)
+            cat_lay.addWidget(b_del_sub)
+
+            tabs.addTab(cat_tab, "Sub-Categories (ADMIN-2)")
+
+        # ── Tab 5: Old Local Customers (Assign ID/PW & Sync to Cloud) ───────
         old_tab = QWidget()
         ol = QVBoxLayout(old_tab)
         db_hdr = QHBoxLayout()
@@ -208,6 +294,7 @@ class AdminPortalWindow(QDialog):
         b_ref_old = QPushButton("Rescan Local")
         b_ref_old.clicked.connect(self._refresh_legacy_customers)
         b_bkp_now = QPushButton("Backup DB to Cloud Now")
+        b_bkp_now.setProperty("accent", "emerald")
         b_bkp_now.clicked.connect(self.backup_cloud_db_now)
         db_hdr.addWidget(b_pick_db)
         db_hdr.addWidget(b_ref_old)
@@ -219,8 +306,12 @@ class AdminPortalWindow(QDialog):
         self.legacy_search.textChanged.connect(self._render_legacy_customers)
         ol.addWidget(self.legacy_search)
 
-        self.legacy_live_banner = QLabel("Select an old customer and click 'Assign ID / Password' — popup closes immediately while files back up in background.")
-        self.legacy_live_banner.setStyleSheet("color:#7dd3fc;background:#0b1222;border:1px solid #1e2d4a;border-radius:8px;padding:7px 10px;font-size:12px;")
+        self.legacy_live_banner = QLabel(
+            "Select an old customer and click 'Assign ID / Password' — popup closes immediately while files back up in background."
+        )
+        self.legacy_live_banner.setStyleSheet(
+            "color:#7dd3fc;background:#0b1222;border:1px solid #1e2d4a;border-radius:8px;padding:7px 10px;font-size:12px;"
+        )
         ol.addWidget(self.legacy_live_banner)
 
         self.legacy_list = QListWidget()
@@ -234,6 +325,7 @@ class AdminPortalWindow(QDialog):
 
         old_btns = QHBoxLayout()
         b_assign = QPushButton("Assign ID / Password && Sync to Cloud")
+        b_assign.setProperty("accent", "cyan")
         b_assign.clicked.connect(self.assign_and_sync_legacy_customer)
         old_btns.addWidget(b_assign)
         old_btns.addStretch()
@@ -247,27 +339,46 @@ class AdminPortalWindow(QDialog):
         self._refresh_legacy_customers()
         self.refresh_all(silent=True)
 
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.7",
-        }
+    def _toggle_theme(self) -> None:
+        next_mode = "light" if self._theme_mode == "dark" else "dark"
+        self._theme_mode = apply_app_theme(next_mode)
+        self.btn_theme.setText("Dark Theme" if self._theme_mode == "light" else "Light Theme")
+
+    def _handle_sign_out(self) -> None:
+        try:
+            self._api("POST", "/api/admin/logout", {}, timeout=6.0)
+        except Exception:
+            pass
+        self.sign_out_requested = True
+        self.accept()
 
     def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 25.0) -> dict:
-        return self._http.request_json(
-            method,
-            path,
-            body=body,
-            token=self.token,
-            timeout=timeout,
-        )
+        return self._http.request_json(method, path, body=body, token=self.token, timeout=timeout)
 
     def _bootstrap_cache_key(self) -> str:
         return f"admin_bootstrap_{self.admin_id or 'ADMIN'}"
 
     def _apply_bootstrap_payload(self, payload: dict, *, save_cache: bool) -> None:
         self.customers = list(payload.get("customers", []) or [])
+        if isinstance(payload.get("categories"), list) and payload["categories"]:
+            self.categories = list(payload["categories"])
+        if isinstance(payload.get("sub_categories"), dict):
+            self.sub_categories = dict(payload["sub_categories"])
+        warns = payload.get("security_warnings") or []
+        if warns:
+            self.warn_banner.setText("⚠ Security Action Recommended: " + " • ".join(str(w) for w in warns))
+            self.warn_banner.setVisible(True)
+        else:
+            self.warn_banner.setVisible(False)
+        if hasattr(self, "cb_sub_parent"):
+            cur = self.cb_sub_parent.currentText()
+            self.cb_sub_parent.blockSignals(True)
+            self.cb_sub_parent.clear()
+            self.cb_sub_parent.addItems(self.categories)
+            if cur in self.categories:
+                self.cb_sub_parent.setCurrentText(cur)
+            self.cb_sub_parent.blockSignals(False)
+            self._render_sub_cats()
         self._render_customers()
 
         self.tasks = list(payload.get("tasks", []) or [])
@@ -288,6 +399,73 @@ class AdminPortalWindow(QDialog):
         self._had_cache = True
         if hasattr(self, "legacy_customers"):
             self._render_legacy_customers()
+
+    def _render_sub_cats(self) -> None:
+        if not hasattr(self, "sub_list"):
+            return
+        self.sub_list.clear()
+        parent_cat = self.cb_sub_parent.currentText()
+        subs = []
+        for k, vals in (self.sub_categories or {}).items():
+            if k.lower() == parent_cat.lower():
+                subs = list(vals)
+                break
+        if not subs:
+            self.sub_list.addItem(f"No sub-categories inside '{parent_cat}' yet — add unlimited sub-categories above.")
+            return
+        for s in subs:
+            it = QListWidgetItem(f"{parent_cat}  ›  {s}")
+            it.setData(Qt.UserRole, (parent_cat, s))
+            self.sub_list.addItem(it)
+
+    def _admin_add_category(self) -> None:
+        name = self.ed_adm_cat.text().strip()
+        if not name:
+            return
+        run_bg(
+            self,
+            lambda: self._api("POST", "/api/admin/categories", {"name": name}),
+            lambda res: (
+                self.ed_adm_cat.clear(),
+                setattr(self, "categories", list(res.get("categories", self.categories))),
+                self.refresh_all(silent=True),
+            ),
+            lambda msg: QMessageBox.warning(self, "Error", msg),
+        )
+
+    def _admin_add_sub_category(self) -> None:
+        cat = self.cb_sub_parent.currentText().strip()
+        raw = self.ed_sub_name.text().strip()
+        names = [s.strip() for s in raw.split(",") if s.strip()]
+        if not cat or not names:
+            return
+        run_bg(
+            self,
+            lambda: self._api("POST", "/api/admin/subcategories", {"category": cat, "names": names}),
+            lambda res: (
+                self.ed_sub_name.clear(),
+                setattr(self, "sub_categories", dict(res.get("sub_categories", {}))),
+                self._render_sub_cats(),
+            ),
+            lambda msg: QMessageBox.warning(self, "Error", msg),
+        )
+
+    def _admin_delete_sub_category(self) -> None:
+        it = self.sub_list.currentItem()
+        data = it.data(Qt.UserRole) if it else None
+        if not isinstance(data, tuple) or len(data) != 2:
+            QMessageBox.information(self, "Select Sub-Category", "Select a sub-category from the list first.")
+            return
+        cat, sub = data
+        run_bg(
+            self,
+            lambda: self._api("POST", "/api/admin/subcategories/delete", {"category": cat, "name": sub}),
+            lambda res: (
+                setattr(self, "sub_categories", dict(res.get("sub_categories", {}))),
+                self._render_sub_cats(),
+            ),
+            lambda msg: QMessageBox.warning(self, "Error", msg),
+        )
 
     def _load_cached_first(self) -> None:
         cached = self._cache.load_json(self._bootstrap_cache_key())
@@ -318,6 +496,8 @@ class AdminPortalWindow(QDialog):
                 "ok": True,
                 "customers": cres.get("customers", []),
                 "categories": cres.get("categories", []),
+                "sub_categories": cres.get("sub_categories", {}),
+                "security_warnings": cres.get("security_warnings", []),
                 "tasks": tres.get("tasks", []),
                 "payments": pres.get("payments", []),
                 "total_amount": pres.get("total_amount", 0),
@@ -369,6 +549,7 @@ class AdminPortalWindow(QDialog):
         docs_n = len(c.get("documents", []))
         tasks_n = len(c.get("tasks", []))
         pays_n = len(c.get("payments", []))
+        esc = html.escape
 
         live = self._sync_states.get(src_key)
         migrated = reg.get(src_key)
@@ -380,10 +561,10 @@ class AdminPortalWindow(QDialog):
 
         is_pending = False
         if live and live.get("state") in ("assigned", "syncing"):
-            uid_s = live.get("uid", old_uid)
+            uid_s = esc(str(live.get("uid", old_uid)))
             d_done = int(live.get("docs_done", 0))
             d_tot = int(live.get("docs_total", docs_n))
-            msg = live.get("text", f"Backing up {d_done}/{d_tot} files...")
+            msg = esc(str(live.get("text", f"Backing up {d_done}/{d_tot} files...")))
             status_html = (
                 f"<span style='color:#38bdf8;font-weight:bold'>ASSIGNED ✓ [{uid_s}]</span>"
                 f" &nbsp; <span style='color:#fbbf24;font-weight:bold'>⏳ Files Backed Up: {d_done}/{d_tot}</span>"
@@ -391,37 +572,37 @@ class AdminPortalWindow(QDialog):
             sub_line = f"{msg}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
         elif live and live.get("state") == "error":
             is_pending = True
-            status_html = f"<span style='color:#fb7185;font-weight:bold'>SYNC FAILED — {live.get('error', 'Retry')}</span>"
-            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Click to retry"
+            status_html = f"<span style='color:#fb7185;font-weight:bold'>SYNC FAILED — {esc(str(live.get('error', 'Retry')))}</span>"
+            sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Click to retry"
         elif migrated:
             d_done = int(migrated.get("docs_uploaded", 0))
             d_tot = int(migrated.get("docs_total", docs_n))
-            uid_s = str(migrated.get("cloud_user_id") or matched_cloud or old_uid)
+            uid_s = esc(str(migrated.get("cloud_user_id") or matched_cloud or old_uid))
             status_html = (
                 f"<span style='color:#34d399;font-weight:bold'>ASSIGNED &amp; BACKED UP ✓ [{uid_s}]</span>"
                 f" &nbsp; <span style='color:#a7f3d0;font-weight:bold'>📦 Files: {d_done}/{d_tot} Synced</span>"
             )
             sub_line = (
-                f"{c.get('phone', 'No phone') or 'No phone'}  •  "
+                f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  "
                 f"Tasks: {migrated.get('tasks_synced', tasks_n)}  •  Payments: {migrated.get('pays_synced', pays_n)}  •  Cloud ✓"
             )
         elif matched_cloud:
-            status_html = f"<span style='color:#34d399;font-weight:bold'>ASSIGNED ✓ [{matched_cloud}]</span>"
-            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+            status_html = f"<span style='color:#34d399;font-weight:bold'>ASSIGNED ✓ [{esc(matched_cloud)}]</span>"
+            sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
         else:
             is_pending = True
             status_html = "<span style='color:#fbbf24;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
-            sub_line = f"{c.get('phone', 'No phone') or 'No phone'}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
+            sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
 
-        html = (
+        h = (
             f"<div style='line-height:1.48'>"
-            f"<b style='color:#f8fafc;font-size:13px'>{c.get('full_name', '')}</b>"
-            f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {old_uid}]</span>"
+            f"<b style='color:#f8fafc;font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
+            f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {esc(old_uid)}]</span>"
             f" &nbsp;&nbsp; {status_html}<br>"
             f"<span style='color:#cbd5e1;font-size:11px'>{sub_line}</span>"
             f"</div>"
         )
-        return html, matched_cloud, is_pending
+        return h, matched_cloud, is_pending
 
     def _update_legacy_banner_and_tab(self, pending_cnt: int) -> None:
         if hasattr(self, "tabs"):
@@ -436,7 +617,7 @@ class AdminPortalWindow(QDialog):
             running_n = sum(1 for s in self._sync_states.values() if s.get("state") in ("assigned", "syncing"))
             if running_n:
                 self.legacy_live_banner.setText(
-                    f"⚡ {running_n} customer backup(s) uploading in background — you can freely assign ID/Password to the next customer now!"
+                    f"⚡ {running_n} customer backup(s) uploading in background — you can assign ID/Password to the next customer now!"
                 )
             else:
                 self.legacy_live_banner.setText(
@@ -458,7 +639,7 @@ class AdminPortalWindow(QDialog):
         for c in self.legacy_customers:
             src_key = str(c.get("source_key", ""))
             old_uid = str(c.get("old_user_id", "")).upper()
-            html, matched_cloud, is_pending = self._build_legacy_tile_html(c, reg, cloud_uids)
+            tile_html, matched_cloud, is_pending = self._build_legacy_tile_html(c, reg, cloud_uids)
             if is_pending:
                 pending_cnt += 1
             if q and (
@@ -473,7 +654,7 @@ class AdminPortalWindow(QDialog):
             self.filtered_legacy.append(item_data)
 
             it = QListWidgetItem(self.legacy_list)
-            card = QLabel(html)
+            card = QLabel(tile_html)
             card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
             card.setMinimumHeight(64)
             sh = card.sizeHint()
@@ -491,37 +672,33 @@ class AdminPortalWindow(QDialog):
         reg = load_migrated_registry()
         cloud_uids = {str(x.get("user_id", "")).upper(): x for x in self.customers}
         if lbl is not None and c is not None:
-            html, _, _ = self._build_legacy_tile_html(c, reg, cloud_uids)
-            lbl.setText(html)
-        pending_cnt = 0
-        for item in self.legacy_customers:
-            _, _, pnd = self._build_legacy_tile_html(item, reg, cloud_uids)
-            if pnd:
-                pending_cnt += 1
+            tile_html, _, _ = self._build_legacy_tile_html(c, reg, cloud_uids)
+            lbl.setText(tile_html)
+        pending_cnt = sum(1 for item in self.legacy_customers if self._build_legacy_tile_html(item, reg, cloud_uids)[2])
         self._update_legacy_banner_and_tab(pending_cnt)
 
     def _refresh_cloud_customers_quiet(self) -> None:
-        def _ok(cres: dict) -> None:
-            self.customers = list(cres.get("customers", []) or [])
-            self._render_customers()
-            self._render_legacy_customers()
-
-        run_bg(self, lambda: self._api("GET", "/api/admin/customers"), _ok)
+        run_bg(
+            self,
+            lambda: self._api("GET", "/api/admin/customers"),
+            lambda cres: (
+                setattr(self, "customers", list(cres.get("customers", []) or [])),
+                self._render_customers(),
+                self._render_legacy_customers(),
+            ),
+        )
 
     def backup_cloud_db_now(self) -> None:
         self.sync_status_lbl.setText("⏳ Backing up DB...")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;")
-
-        def _ok(_res: dict) -> None:
-            self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
-            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 10px;")
-            QMessageBox.information(self, "Backup Complete", "Encrypted database snapshot backed up to Dual Telegram!")
-
-        def _err(msg: str) -> None:
-            self.sync_status_lbl.setText("Backup error")
-            QMessageBox.warning(self, "Backup Error", msg)
-
-        run_bg(self, lambda: self._api("POST", "/api/admin/backup-db", {}, timeout=60.0), _ok, _err)
+        run_bg(
+            self,
+            lambda: self._api("POST", "/api/admin/backup-db", {}, timeout=60.0),
+            lambda _res: (
+                self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)"),
+                QMessageBox.information(self, "Backup Complete", "AES-256-GCM encrypted database snapshot backed up to Dual Telegram!"),
+            ),
+            lambda msg: QMessageBox.warning(self, "Backup Error", msg),
+        )
 
     def assign_and_sync_legacy_customer(self) -> None:
         items = getattr(self, "filtered_legacy", [])
@@ -536,14 +713,13 @@ class AdminPortalWindow(QDialog):
             QMessageBox.information(
                 self,
                 "Backup Running",
-                f"'{lc.get('full_name', '')}' is already assigned [{cur_state.get('uid', '')}] and backing up in background.\nYou can assign another customer right now!",
+                f"'{lc.get('full_name', '')}' is already assigned [{cur_state.get('uid', '')}] and backing up in background.",
             )
             return
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Assign Cloud ID & Password — {lc.get('full_name', '')}")
         dlg.setMinimumWidth(480)
-        dlg.setStyleSheet(STUDIO_QSS)
         lay = QVBoxLayout(dlg)
         form = QFormLayout()
 
@@ -552,14 +728,10 @@ class AdminPortalWindow(QDialog):
         ed_phone = QLineEdit(str(lc.get("phone", "")))
         ed_email = QLineEdit(str(lc.get("email", "")))
         ed_addr = QLineEdit(str(lc.get("address", "")))
-        ed_pw = QLineEdit()
-        ed_pw.setEchoMode(QLineEdit.Password)
-        ed_pw.setPlaceholderText("Assign Cloud Password (min 6 chars)")
-        ed_pw2 = QLineEdit()
-        ed_pw2.setEchoMode(QLineEdit.Password)
-        ed_pw2.setPlaceholderText("Confirm Password")
+        ed_pw = QLineEdit(); ed_pw.setEchoMode(QLineEdit.Password); ed_pw.setPlaceholderText("Min 8 chars (letters + numbers)")
+        ed_pw2 = QLineEdit(); ed_pw2.setEchoMode(QLineEdit.Password); ed_pw2.setPlaceholderText("Confirm Password")
 
-        chk_docs = QCheckBox(f"Sync Documents & Versions ({len(lc.get('documents', []))} files -> Encrypted + Dual Telegram)")
+        chk_docs = QCheckBox(f"Sync Documents ({len(lc.get('documents', []))} files -> AES-256-GCM + Dual Telegram)")
         chk_docs.setChecked(True)
         chk_photo = QCheckBox("Sync ID Card Photo")
         chk_photo.setChecked(True)
@@ -582,6 +754,7 @@ class AdminPortalWindow(QDialog):
         lay.addWidget(chk_backup)
 
         btn_go = QPushButton("Assign ID/Password && Start Background Backup")
+        btn_go.setProperty("accent", "cyan")
         lay.addWidget(btn_go)
 
         def _start() -> None:
@@ -593,25 +766,17 @@ class AdminPortalWindow(QDialog):
             if not uid:
                 QMessageBox.warning(dlg, "Missing User ID", "Please enter a Cloud User ID.")
                 return
-            if not existing_match and len(pw) < 6:
-                QMessageBox.warning(dlg, "Password Required", "Password must be at least 6 characters long.")
+            if not existing_match and len(pw) < 8:
+                QMessageBox.warning(dlg, "Weak Password", "Password must be at least 8 characters long (mix letters & numbers).")
                 return
             if pw and pw != pw2:
                 QMessageBox.warning(dlg, "Mismatch", "Password and Confirm Password do not match.")
                 return
             if existing_match and pw and not self.is_owner:
-                QMessageBox.warning(
-                    dlg,
-                    "Existing Cloud ID",
-                    f"'{uid}' already exists on Cloud. Pick a unique new User ID (or sign in as ADMIN-2 to reset its password).",
-                )
+                QMessageBox.warning(dlg, "Existing Cloud ID", f"'{uid}' already exists on Cloud. Only ADMIN-2 can reset its password.")
                 return
 
-            docs_total = (
-                len([d for d in lc.get("documents", []) if Path(str(d.get("file_path") or "")).is_file()])
-                if chk_docs.isChecked()
-                else 0
-            )
+            docs_total = len([d for d in lc.get("documents", []) if Path(str(d.get("file_path") or "")).is_file()]) if chk_docs.isChecked() else 0
             self._sync_states[src_key] = {
                 "state": "assigned",
                 "uid": uid,
@@ -646,34 +811,18 @@ class AdminPortalWindow(QDialog):
 
             def _on_progress(skey: str, info: dict) -> None:
                 st = self._sync_states.get(skey, {})
-                st.update({
-                    "state": "syncing",
-                    "uid": uid,
-                    "docs_done": info.get("docs_done", 0),
-                    "docs_total": info.get("docs_total", docs_total),
-                    "text": info.get("message", "Backing up..."),
-                })
+                st.update({"state": "syncing", "uid": uid, "docs_done": info.get("docs_done", 0), "docs_total": info.get("docs_total", docs_total), "text": info.get("message", "Backing up...")})
                 self._sync_states[skey] = st
                 self._refresh_single_legacy_tile(skey)
 
             def _on_done(skey: str, res: dict) -> None:
-                self._sync_states[skey] = {
-                    "state": "done",
-                    "uid": str(res.get("cloud_user_id") or uid),
-                    "docs_done": int(res.get("docs_uploaded", 0)),
-                    "docs_total": int(res.get("docs_total", docs_total)),
-                    "text": f"Assigned & Backed up {res.get('docs_uploaded', 0)}/{res.get('docs_total', docs_total)} files ✓",
-                }
+                self._sync_states[skey] = {"state": "done", "uid": str(res.get("cloud_user_id") or uid), "docs_done": int(res.get("docs_uploaded", 0)), "docs_total": int(res.get("docs_total", docs_total))}
                 self._sync_workers.pop(skey, None)
                 self._refresh_cloud_customers_quiet()
                 self._refresh_single_legacy_tile(skey)
 
             def _on_fail(skey: str, msg: str) -> None:
-                self._sync_states[skey] = {
-                    "state": "error",
-                    "uid": uid,
-                    "error": msg,
-                }
+                self._sync_states[skey] = {"state": "error", "uid": uid, "error": msg}
                 self._sync_workers.pop(skey, None)
                 self._refresh_single_legacy_tile(skey)
 
@@ -691,8 +840,7 @@ class AdminPortalWindow(QDialog):
             ans = QMessageBox.question(
                 self,
                 "Backup Running",
-                f"{len(running)} customer file backup(s) are still uploading to Cloud.\n"
-                "Close anyway? (Better to wait a few seconds until the tile shows Backed Up ✓)",
+                f"{len(running)} customer file backup(s) are still uploading to Cloud.\nClose anyway?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -704,7 +852,6 @@ class AdminPortalWindow(QDialog):
         super().closeEvent(event)
 
     def _render_customers(self) -> None:
-        from PySide6.QtWidgets import QListWidgetItem
         q = self.cust_search.text().strip().lower() if hasattr(self, "cust_search") else ""
         self.filtered_customers = [
             c for c in self.customers
@@ -714,13 +861,14 @@ class AdminPortalWindow(QDialog):
             or q in str(c.get("phone", "")).lower()
         ]
         self.cust_list.clear()
+        esc = html.escape
         for c in self.filtered_customers:
             it = QListWidgetItem(self.cust_list)
             card = QLabel(
                 f"<div style='line-height:1.45'>"
-                f"<b style='color:#f8fafc;font-size:13px'>{c.get('full_name', '')}</b>"
-                f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[{c.get('user_id', '')}]</span><br>"
-                f"<span style='color:#94a3b8;font-size:11px'>{c.get('phone', 'No phone') or 'No phone'}  •  {c.get('doc_count', 0)} docs</span>"
+                f"<b style='color:#f8fafc;font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
+                f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[{esc(str(c.get('user_id', '')))}]</span><br>"
+                f"<span style='color:#94a3b8;font-size:11px'>{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  {c.get('doc_count', 0)} docs</span>"
                 f"</div>"
             )
             card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
@@ -746,10 +894,10 @@ class AdminPortalWindow(QDialog):
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Unlock {cust.get('full_name', '')} ({cust.get('user_id', '')})")
         form = QFormLayout(dlg)
-        ed_pw = QLineEdit()
-        ed_pw.setEchoMode(QLineEdit.Password)
+        ed_pw = QLineEdit(); ed_pw.setEchoMode(QLineEdit.Password)
         form.addRow("Customer Password:", ed_pw)
         btn = QPushButton("Verify & Open Vault")
+        btn.setProperty("accent", "cyan")
         form.addRow("", btn)
 
         def _go() -> None:
@@ -759,7 +907,7 @@ class AdminPortalWindow(QDialog):
 
             def _ok(res: dict) -> None:
                 dlg.accept()
-                CustomerPortalWindow(self.base_url, res["token"], res["customer"], self).exec()
+                CustomerPortalWindow(self.base_url, res["token"], res["customer"], self, embedded_admin=True).exec()
 
             def _err(msg: str) -> None:
                 btn.setEnabled(True)
@@ -779,7 +927,7 @@ class AdminPortalWindow(QDialog):
 
         def _ok(res: dict) -> None:
             self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
-            CustomerPortalWindow(self.base_url, res["token"], res["customer"], self).exec()
+            CustomerPortalWindow(self.base_url, res["token"], res["customer"], self, embedded_admin=True).exec()
 
         def _err(msg: str) -> None:
             self.sync_status_lbl.setText("Error")
@@ -788,34 +936,28 @@ class AdminPortalWindow(QDialog):
         run_bg(self, lambda: self._api("POST", "/api/admin/impersonate", {"customer_id": cust["id"]}), _ok, _err)
 
     def open_manage_admins(self) -> None:
-        from PySide6.QtWidgets import QCheckBox, QComboBox
         dlg = QDialog(self)
         dlg.setWindowTitle("Master Admin — Manage ADMIN-1 / ADMIN-2")
-        dlg.setMinimumWidth(440)
-        dlg.setStyleSheet(STUDIO_QSS)
+        dlg.setMinimumWidth(460)
         form = QFormLayout(dlg)
         cb_target = QComboBox()
         cb_target.addItems(["ADMIN-1", "ADMIN-2"])
 
-        chk_u = QCheckBox("Change Username")
-        ed_uid = QLineEdit()
-        ed_uid.setPlaceholderText("New Admin Username")
-        ed_uid.setEnabled(False)
+        chk_u = QCheckBox("Change Admin Username")
+        ed_uid = QLineEdit(); ed_uid.setPlaceholderText("New Admin Username"); ed_uid.setEnabled(False)
         chk_u.toggled.connect(ed_uid.setEnabled)
 
-        chk_p1 = QCheckBox("Change Password 1")
-        ed_p1 = QLineEdit()
-        ed_p1.setEchoMode(QLineEdit.Password)
-        ed_p1.setPlaceholderText("New Password 1")
-        ed_p1.setEnabled(False)
+        chk_p1 = QCheckBox("Change Password 1 (min 8 chars)")
+        ed_p1 = QLineEdit(); ed_p1.setEchoMode(QLineEdit.Password); ed_p1.setEnabled(False)
         chk_p1.toggled.connect(ed_p1.setEnabled)
 
         chk_p2 = QCheckBox("Change Password 2 (Master Key)")
-        ed_p2 = QLineEdit()
-        ed_p2.setEchoMode(QLineEdit.Password)
-        ed_p2.setPlaceholderText("New Password 2")
-        ed_p2.setEnabled(False)
+        ed_p2 = QLineEdit(); ed_p2.setEchoMode(QLineEdit.Password); ed_p2.setEnabled(False)
         chk_p2.toggled.connect(ed_p2.setEnabled)
+
+        chk_rec = QCheckBox("Rotate Private Recovery Code (min 8 chars)")
+        ed_rec = QLineEdit(); ed_rec.setPlaceholderText("New private recovery code"); ed_rec.setEnabled(False)
+        chk_rec.toggled.connect(ed_rec.setEnabled)
 
         def _sync_target(t: str) -> None:
             is_a2 = t == "ADMIN-2"
@@ -831,7 +973,9 @@ class AdminPortalWindow(QDialog):
         form.addRow(chk_u, ed_uid)
         form.addRow(chk_p1, ed_p1)
         form.addRow(chk_p2, ed_p2)
+        form.addRow(chk_rec, ed_rec)
         btn = QPushButton("Save Selected Changes")
+        btn.setProperty("accent", "emerald")
         form.addRow("", btn)
 
         def _save() -> None:
@@ -840,16 +984,18 @@ class AdminPortalWindow(QDialog):
                 "new_admin_id": ed_uid.text().strip() if chk_u.isChecked() and ed_uid.text().strip() else None,
                 "new_password": ed_p1.text() if chk_p1.isChecked() and ed_p1.text() else None,
                 "new_password2": ed_p2.text() if chk_p2.isChecked() and ed_p2.text() else None,
+                "new_recovery_code": ed_rec.text().strip() if chk_rec.isChecked() and ed_rec.text().strip() else None,
             }
-            if not any((payload["new_admin_id"], payload["new_password"], payload["new_password2"])):
+            if not any(v for k, v in payload.items() if k != "target_admin_id"):
                 QMessageBox.information(dlg, "Nothing Selected", "Check at least one field to update.")
                 return
             btn.setEnabled(False)
             btn.setText("Saving...")
 
             def _ok(_res: dict) -> None:
-                QMessageBox.information(dlg, "Updated", f"{cb_target.currentText()} updated successfully!")
+                QMessageBox.information(dlg, "Updated", f"{cb_target.currentText()} credentials updated!")
                 dlg.accept()
+                self.refresh_all(silent=True)
 
             def _err(msg: str) -> None:
                 btn.setEnabled(True)
@@ -867,27 +1013,22 @@ class AdminPortalWindow(QDialog):
             return
         if QMessageBox.question(self, "Move to Trash", f"Move '{cust.get('full_name', '')}' to Trash? Recoverable for 30 days.") != QMessageBox.Yes:
             return
-        self.sync_status_lbl.setText("⏳ Moving to Trash...")
-
-        def _ok(_res: dict) -> None:
-            self.refresh_all(silent=True)
-
-        def _err(msg: str) -> None:
-            self.sync_status_lbl.setText("Error")
-            QMessageBox.warning(self, "Error", msg)
-
-        run_bg(self, lambda: self._api("POST", f"/api/admin/customers/{cust['id']}/delete", {}), _ok, _err)
+        run_bg(
+            self,
+            lambda: self._api("POST", f"/api/admin/customers/{cust['id']}/delete", {}),
+            lambda _res: self.refresh_all(silent=True),
+            lambda msg: QMessageBox.warning(self, "Error", msg),
+        )
 
     def open_trash_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Trash — Recover Deleted Customers (30 Days)")
         dlg.resize(620, 420)
-        dlg.setStyleSheet(STUDIO_QSS)
         lay = QVBoxLayout(dlg)
-        lst = QListWidget()
-        lst.addItem("Loading trash items...")
+        lst = QListWidget(); lst.addItem("Loading trash items...")
         lay.addWidget(lst, 1)
         btn = QPushButton("Restore Selected Customer")
+        btn.setProperty("accent", "emerald")
         btn.setEnabled(False)
         lay.addWidget(btn)
         deleted_ref: list[dict] = []
@@ -899,11 +1040,7 @@ class AdminPortalWindow(QDialog):
                 lst.addItem(f"{c.get('full_name', '')}  [{c.get('user_id', '')}]  —  Deleted: {c.get('deleted_at', '')}")
             btn.setEnabled(bool(deleted_ref))
 
-        def _load_err(msg: str) -> None:
-            lst.clear()
-            lst.addItem(f"Failed to load trash: {msg}")
-
-        run_bg(self, lambda: self._api("GET", "/api/admin/customers/trash"), _loaded, _load_err)
+        run_bg(self, lambda: self._api("GET", "/api/admin/customers/trash"), _loaded, lambda m: (lst.clear(), lst.addItem(m)))
 
         def _restore() -> None:
             idx = lst.currentRow()
@@ -911,19 +1048,12 @@ class AdminPortalWindow(QDialog):
                 return
             cid = deleted_ref[idx]["id"]
             btn.setEnabled(False)
-            btn.setText("Restoring...")
-
-            def _ok(_res: dict) -> None:
-                QMessageBox.information(dlg, "Restored", "Customer restored successfully!")
-                dlg.accept()
-                self.refresh_all(silent=True)
-
-            def _err(msg: str) -> None:
-                btn.setEnabled(True)
-                btn.setText("Restore Selected Customer")
-                QMessageBox.warning(dlg, "Error", msg)
-
-            run_bg(self, lambda: self._api("POST", f"/api/admin/customers/{cid}/restore", {}), _ok, _err)
+            run_bg(
+                self,
+                lambda: self._api("POST", f"/api/admin/customers/{cid}/restore", {}),
+                lambda _res: (QMessageBox.information(dlg, "Restored", "Customer restored!"), dlg.accept(), self.refresh_all(silent=True)),
+                lambda msg: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", msg)),
+            )
 
         btn.clicked.connect(_restore)
         dlg.exec()
@@ -931,17 +1061,22 @@ class AdminPortalWindow(QDialog):
     def new_customer(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Create New Customer")
-        dlg.setStyleSheet(STUDIO_QSS)
+        dlg.setMinimumWidth(420)
         form = QFormLayout(dlg)
-        u, n, ph, em, addr, pw = QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
+        u, n, ph, em, addr, dob, bg, pw = (QLineEdit() for _ in range(8))
+        dob.setPlaceholderText("YYYY-MM-DD")
         pw.setEchoMode(QLineEdit.Password)
-        form.addRow("User ID:", u)
-        form.addRow("Full Name:", n)
-        form.addRow("Phone:", ph)
+        pw.setPlaceholderText("Min 8 chars (letters + numbers)")
+        form.addRow("Assign User ID:", u)
+        form.addRow("Full Name *:", n)
+        form.addRow("Mobile:", ph)
+        form.addRow("DOB:", dob)
         form.addRow("Email:", em)
         form.addRow("Address:", addr)
-        form.addRow("Password:", pw)
-        btn = QPushButton("Create")
+        form.addRow("Blood Group:", bg)
+        form.addRow("Password *:", pw)
+        btn = QPushButton("Create Customer")
+        btn.setProperty("accent", "emerald")
         form.addRow("", btn)
 
         def _save() -> None:
@@ -949,23 +1084,19 @@ class AdminPortalWindow(QDialog):
                 "user_id": u.text().strip(),
                 "full_name": n.text().strip(),
                 "phone": ph.text().strip(),
+                "dob": dob.text().strip(),
                 "email": em.text().strip(),
                 "address": addr.text().strip(),
+                "blood_group": bg.text().strip(),
                 "password": pw.text(),
             }
             btn.setEnabled(False)
-            btn.setText("Creating...")
-
-            def _ok(_res: dict) -> None:
-                dlg.accept()
-                self.refresh_all(silent=True)
-
-            def _err(msg: str) -> None:
-                btn.setEnabled(True)
-                btn.setText("Create")
-                QMessageBox.warning(dlg, "Error", msg)
-
-            run_bg(self, lambda: self._api("POST", "/api/admin/customers", payload), _ok, _err)
+            run_bg(
+                self,
+                lambda: self._api("POST", "/api/admin/customers", payload),
+                lambda _res: (dlg.accept(), self.refresh_all(silent=True)),
+                lambda msg: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", msg)),
+            )
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -975,24 +1106,27 @@ class AdminPortalWindow(QDialog):
         if not cust:
             return
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"Edit {cust.get('user_id', '')}")
-        dlg.setStyleSheet(STUDIO_QSS)
+        dlg.setWindowTitle(f"Edit / Assign Username & PW — {cust.get('user_id', '')}")
+        dlg.setMinimumWidth(440)
         form = QFormLayout(dlg)
         u = QLineEdit(str(cust.get("user_id", "")))
         n = QLineEdit(str(cust.get("full_name", "")))
         ph = QLineEdit(str(cust.get("phone", "")))
+        dob = QLineEdit(str(cust.get("dob", "")))
         em = QLineEdit(str(cust.get("email", "")))
         addr = QLineEdit(str(cust.get("address", "")))
-        pw = QLineEdit()
-        pw.setEchoMode(QLineEdit.Password)
-        pw.setPlaceholderText("Leave blank to keep current")
-        form.addRow("User ID:", u)
-        form.addRow("Full Name:", n)
-        form.addRow("Phone:", ph)
+        bg = QLineEdit(str(cust.get("blood_group", "")))
+        pw = QLineEdit(); pw.setEchoMode(QLineEdit.Password); pw.setPlaceholderText("Leave blank to keep current (min 8 chars)")
+        form.addRow("Username (ADMIN-2):", u)
+        form.addRow("Full Name (Constant):", n)
+        form.addRow("Mobile (Constant):", ph)
+        form.addRow("DOB (Constant):", dob)
+        form.addRow("Address (Constant):", addr)
         form.addRow("Email:", em)
-        form.addRow("Address:", addr)
+        form.addRow("Blood Group:", bg)
         form.addRow("New Password:", pw)
         btn = QPushButton("Save Changes")
+        btn.setProperty("accent", "cyan")
         form.addRow("", btn)
 
         def _save() -> None:
@@ -1000,39 +1134,31 @@ class AdminPortalWindow(QDialog):
                 "user_id": u.text().strip(),
                 "full_name": n.text().strip(),
                 "phone": ph.text().strip(),
+                "dob": dob.text().strip(),
                 "email": em.text().strip(),
                 "address": addr.text().strip(),
+                "blood_group": bg.text().strip(),
                 "new_password": pw.text(),
             }
             btn.setEnabled(False)
-            btn.setText("Saving...")
-
-            def _ok(_res: dict) -> None:
-                dlg.accept()
-                self.refresh_all(silent=True)
-
-            def _err(msg: str) -> None:
-                btn.setEnabled(True)
-                btn.setText("Save Changes")
-                QMessageBox.warning(dlg, "Error", msg)
-
-            run_bg(self, lambda: self._api("PUT", f"/api/admin/customers/{cust['id']}", payload), _ok, _err)
+            run_bg(
+                self,
+                lambda: self._api("PUT", f"/api/admin/customers/{cust['id']}", payload),
+                lambda _res: (dlg.accept(), self.refresh_all(silent=True)),
+                lambda msg: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", msg)),
+            )
 
         btn.clicked.connect(_save)
         dlg.exec()
 
     def add_task(self) -> None:
-        from PySide6.QtWidgets import QComboBox
         dlg = QDialog(self)
         dlg.setWindowTitle("Add Task (Linked to Customer)")
-        dlg.setStyleSheet(STUDIO_QSS)
         form = QFormLayout(dlg)
         cb_cust = QComboBox()
         for c in self.customers:
             cb_cust.addItem(f"{c.get('full_name', '')} [{c.get('user_id', '')}]", c.get("id"))
-        t = QLineEdit()
-        d = QLineEdit()
-        d.setPlaceholderText("YYYY-MM-DD")
+        t = QLineEdit(); d = QLineEdit(); d.setPlaceholderText("YYYY-MM-DD")
         amt = QDoubleSpinBox(); amt.setMaximum(999999)
         disc = QDoubleSpinBox(); disc.setMaximum(999999)
         gst = QDoubleSpinBox(); gst.setMaximum(100)
@@ -1043,30 +1169,13 @@ class AdminPortalWindow(QDialog):
         form.addRow("Discount ₹:", disc)
         form.addRow("GST %:", gst)
         btn = QPushButton("Save Task")
+        btn.setProperty("accent", "cyan")
         form.addRow("", btn)
 
         def _save() -> None:
-            payload = {
-                "customer_id": cb_cust.currentData(),
-                "title": t.text().strip(),
-                "due_date": d.text().strip(),
-                "amount": amt.value(),
-                "discount": disc.value(),
-                "gst_pct": gst.value(),
-            }
+            payload = {"customer_id": cb_cust.currentData(), "title": t.text().strip(), "due_date": d.text().strip(), "amount": amt.value(), "discount": disc.value(), "gst_pct": gst.value()}
             btn.setEnabled(False)
-            btn.setText("Saving...")
-
-            def _ok(_res: dict) -> None:
-                dlg.accept()
-                self.refresh_all(silent=True)
-
-            def _err(msg: str) -> None:
-                btn.setEnabled(True)
-                btn.setText("Save Task")
-                QMessageBox.warning(dlg, "Error", msg)
-
-            run_bg(self, lambda: self._api("POST", "/api/admin/tasks", payload), _ok, _err)
+            run_bg(self, lambda: self._api("POST", "/api/admin/tasks", payload), lambda _r: (dlg.accept(), self.refresh_all(silent=True)), lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
 
         btn.clicked.connect(_save)
         dlg.exec()
@@ -1076,22 +1185,11 @@ class AdminPortalWindow(QDialog):
         if idx < 0 or idx >= len(self.tasks):
             return
         tid = self.tasks[idx]["id"]
-        self.sync_status_lbl.setText("⏳ Completing task...")
-
-        def _ok(_res: dict) -> None:
-            self.refresh_all(silent=True)
-
-        def _err(msg: str) -> None:
-            self.sync_status_lbl.setText("Error")
-            QMessageBox.warning(self, "Error", msg)
-
-        run_bg(self, lambda: self._api("POST", f"/api/admin/tasks/{tid}/complete", {}), _ok, _err)
+        run_bg(self, lambda: self._api("POST", f"/api/admin/tasks/{tid}/complete", {}), lambda _r: self.refresh_all(silent=True), lambda m: QMessageBox.warning(self, "Error", m))
 
     def add_payment(self) -> None:
-        from PySide6.QtWidgets import QComboBox
         dlg = QDialog(self)
         dlg.setWindowTitle("Record Payment (Linked to Customer)")
-        dlg.setStyleSheet(STUDIO_QSS)
         form = QFormLayout(dlg)
         cb_cust = QComboBox()
         for c in self.customers:
@@ -1104,10 +1202,7 @@ class AdminPortalWindow(QDialog):
             cid = cb_cust.currentData()
             for t in self.tasks:
                 if t.get("customer_id") == cid:
-                    cb_task.addItem(
-                        f"{t.get('title', '')}  (₹{t.get('total_payable') or t.get('amount') or 0} | {t.get('status', 'pending')})",
-                        t.get("title", ""),
-                    )
+                    cb_task.addItem(f"{t.get('title', '')}  (₹{t.get('total_payable') or t.get('amount') or 0} | {t.get('status', 'pending')})", t.get("title", ""))
 
         cb_cust.currentIndexChanged.connect(_sync_tasks)
         _sync_tasks()
@@ -1120,30 +1215,15 @@ class AdminPortalWindow(QDialog):
         form.addRow("Paid Date:", d)
         form.addRow("Note:", note)
         btn = QPushButton("Save Payment")
+        btn.setProperty("accent", "emerald")
         form.addRow("", btn)
 
         def _save() -> None:
             t_label = cb_task.currentData()
             final_note = f"[{t_label}] {note.text().strip()}".strip() if t_label else note.text().strip()
-            payload = {
-                "customer_id": cb_cust.currentData(),
-                "amount": amt.value(),
-                "paid_date": d.text().strip(),
-                "note": final_note,
-            }
+            payload = {"customer_id": cb_cust.currentData(), "amount": amt.value(), "paid_date": d.text().strip(), "note": final_note}
             btn.setEnabled(False)
-            btn.setText("Saving...")
-
-            def _ok(_res: dict) -> None:
-                dlg.accept()
-                self.refresh_all(silent=True)
-
-            def _err(msg: str) -> None:
-                btn.setEnabled(True)
-                btn.setText("Save Payment")
-                QMessageBox.warning(dlg, "Error", msg)
-
-            run_bg(self, lambda: self._api("POST", "/api/admin/payments", payload), _ok, _err)
+            run_bg(self, lambda: self._api("POST", "/api/admin/payments", payload), lambda _r: (dlg.accept(), self.refresh_all(silent=True)), lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Error", m)))
 
         btn.clicked.connect(_save)
         dlg.exec()

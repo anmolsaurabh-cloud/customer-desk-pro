@@ -22,7 +22,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from portal.crypto_vault import decrypt_bytes, encrypt_bytes, get_vault_master_key
+from portal.crypto_vault import (
+    decrypt_bytes,
+    encrypt_bytes,
+    encryption_backend_info,
+    get_vault_master_key,
+)
 
 
 def _multipart_body(fields: dict[str, str], file_field: str, filename: str, data: bytes) -> tuple[bytes, str]:
@@ -144,10 +149,14 @@ class HybridVaultStorage:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cdp-tg")
 
     def status(self) -> dict[str, Any]:
+        enc = encryption_backend_info()
         return {
             "offline_backup": self.save_offline,
             "cloud_primary_configured": self.primary.configured,
             "cloud_backup_configured": self.backup.configured,
+            "cipher": enc["cipher"],
+            "key_bits": enc["key_bits"],
+            "vault_format": enc["format"],
         }
 
     def _upload_dual_parallel(self, doc_uid: str, ext: str, filename: str, customer_id: int, payload: bytes) -> tuple[str, str]:
@@ -170,7 +179,8 @@ class HybridVaultStorage:
         """Store encrypted bytes in offline + parallel primary/backup TG."""
         payload = encrypt_bytes(data, self.vault_key)
         result = {"tg_primary_file_id": "", "tg_backup_file_id": "", "stored_name": f"{doc_uid}{ext}"}
-        if self.save_offline:
+        must_save_local = self.save_offline or (not self.primary.configured and not self.backup.configured)
+        if must_save_local:
             cust_dir = self.offline_dir / f"cust_{int(customer_id)}"
             cust_dir.mkdir(parents=True, exist_ok=True)
             dest = (cust_dir / result["stored_name"]).resolve()
@@ -196,7 +206,8 @@ class HybridVaultStorage:
         """Encrypt & save locally immediately (<10ms), then upload to both Telegram channels concurrently in background."""
         payload = encrypt_bytes(data, self.vault_key)
         stored_name = f"{doc_uid}{ext}"
-        if self.save_offline:
+        must_save_local = self.save_offline or (not self.primary.configured and not self.backup.configured)
+        if must_save_local:
             cust_dir = self.offline_dir / f"cust_{int(customer_id)}"
             cust_dir.mkdir(parents=True, exist_ok=True)
             dest = (cust_dir / stored_name).resolve()

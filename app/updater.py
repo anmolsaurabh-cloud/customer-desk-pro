@@ -1,7 +1,4 @@
-"""In-App GitHub Releases Auto-Updater with SHA256 Verification & Automatic Rollback.
-
-Zero external dependencies: uses Python stdlib urllib, hashlib, shutil, json, zipfile/tarfile.
-"""
+"""In-App GitHub Releases Auto-Updater with SHA256 Verification, Zip-Slip Guard & Rollback."""
 
 from __future__ import annotations
 
@@ -16,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "2.7.0"
+CURRENT_VERSION = "3.0.0"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 
@@ -56,11 +53,10 @@ def check_latest_release(
     asset_keyword: str = "Linux",
     current_version: str = CURRENT_VERSION,
 ) -> ReleaseInfo | None:
-    """Query GitHub Releases API and return ReleaseInfo if a newer version exists."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/2.0"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/3.0"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -92,7 +88,6 @@ def check_latest_release(
 
 
 def backup_directory(app_dir: Path, backup_dir: Path) -> Path:
-    """Snapshot the current app directory before applying an update."""
     if backup_dir.exists():
         shutil.rmtree(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -108,7 +103,6 @@ def backup_directory(app_dir: Path, backup_dir: Path) -> Path:
 
 
 def rollback_from_backup(app_dir: Path, backup_dir: Path) -> bool:
-    """Restore the previous working version if an update or health check fails."""
     if not backup_dir.is_dir():
         return False
     for item in list(app_dir.iterdir()):
@@ -130,14 +124,28 @@ def rollback_from_backup(app_dir: Path, backup_dir: Path) -> bool:
     return True
 
 
+def _safe_member_path(base_dir: Path, member_name: str) -> Path:
+    base_res = base_dir.resolve()
+    dest = (base_res / member_name).resolve()
+    if dest != base_res and base_res not in dest.parents:
+        raise ValueError(f"Blocked unsafe archive path: {member_name}")
+    return dest
+
+
 def _extract_archive(archive: Path, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     name = archive.name.lower()
     if name.endswith(".zip"):
         with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                _safe_member_path(target_dir, info.filename)
             zf.extractall(target_dir)
     elif name.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive, "r:gz") as tf:
+            for m in tf.getmembers():
+                if m.issym() or m.islnk():
+                    raise ValueError(f"Blocked symlink in update archive: {m.name}")
+                _safe_member_path(target_dir, m.name)
             tf.extractall(target_dir)
     else:
         raise ValueError(f"Unsupported archive format: {archive.name}")
@@ -150,7 +158,6 @@ def apply_update_with_rollback(
     expected_sha256: str = "",
     verify_fn: Callable[[Path], bool] | None = None,
 ) -> dict[str, str]:
-    """Verify archive, back up current version, apply update, and auto-rollback on any error."""
     app_dir = Path(app_dir).resolve()
     archive_path = Path(archive_path).resolve()
     backup_dir = app_dir / ".update_backup"

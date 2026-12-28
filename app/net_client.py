@@ -1,12 +1,15 @@
-"""High-speed Keep-Alive HTTP Client, Disk Cache, and Non-Blocking Qt Worker for Desktop."""
+"""High-speed Keep-Alive HTTP Client, AES-256-GCM Encrypted Disk Cache, and Qt Worker."""
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import http.client
 import json
 import os
 import re
+import secrets
 import ssl
 import sys
 import threading
@@ -20,7 +23,16 @@ except ImportError:  # pragma: no cover - headless non-GUI usage
     QThread = object  # type: ignore[assignment,misc]
     Signal = lambda *_a, **_kw: None  # type: ignore[assignment]
 
-USER_AGENT = "CustomerDeskPro-Desktop/2.7"
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    _HAS_AES = True
+except ImportError:  # pragma: no cover
+    AESGCM = None  # type: ignore[assignment]
+    _HAS_AES = False
+
+USER_AGENT = "CustomerDeskPro-Desktop/3.0"
+_CACHE_MAGIC = b"CDPC2"
 
 
 def cache_base_dir() -> Path:
@@ -38,7 +50,7 @@ def cache_base_dir() -> Path:
 
 
 class DesktopDiskCache:
-    """Instant offline-first cache for JSON metadata & rendered preview/document bytes."""
+    """AES-256-GCM encrypted offline-first cache for JSON metadata & document bytes."""
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or cache_base_dir()
@@ -46,41 +58,105 @@ class DesktopDiskCache:
         self.blob_dir = self.root / "blobs"
         self.meta_dir.mkdir(parents=True, exist_ok=True)
         self.blob_dir.mkdir(parents=True, exist_ok=True)
+        self._key = self._load_or_create_key()
+
+    def _load_or_create_key(self) -> bytes:
+        kf = self.root / ".cache_key"
+        if kf.is_file():
+            try:
+                raw = base64.urlsafe_b64decode(kf.read_text(encoding="utf-8").strip().encode("ascii"))
+                if len(raw) == 32:
+                    return raw
+            except Exception:
+                pass
+        key = secrets.token_bytes(32)
+        try:
+            kf.write_text(base64.urlsafe_b64encode(key).decode("ascii"), encoding="utf-8")
+            os.chmod(kf, 0o600)
+        except OSError:
+            pass
+        return key
+
+    def _seal(self, plain: bytes, aad: bytes) -> bytes:
+        if not _HAS_AES or AESGCM is None:
+            return plain
+        nonce = secrets.token_bytes(12)
+        ct = AESGCM(self._key).encrypt(nonce, plain, _CACHE_MAGIC + nonce + aad)
+        return _CACHE_MAGIC + nonce + ct
+
+    def _open(self, blob: bytes, aad: bytes) -> bytes | None:
+        if blob.startswith(_CACHE_MAGIC):
+            if not _HAS_AES or AESGCM is None or len(blob) < len(_CACHE_MAGIC) + 12 + 16:
+                return None
+            nonce = blob[len(_CACHE_MAGIC) : len(_CACHE_MAGIC) + 12]
+            ct = blob[len(_CACHE_MAGIC) + 12 :]
+            try:
+                return AESGCM(self._key).decrypt(nonce, ct, _CACHE_MAGIC + nonce + aad)
+            except Exception:
+                return None
+        # Transparently migrate/read legacy unencrypted cache files
+        return blob
 
     @staticmethod
     def _safe(key: str) -> str:
         return re.sub(r"[^A-Za-z0-9_.-]+", "_", key)[:120]
 
     def load_json(self, key: str) -> Any | None:
-        f = self.meta_dir / f"{self._safe(key)}.json"
+        sk = self._safe(key)
+        f = self.meta_dir / f"{sk}.json"
         if not f.is_file():
             return None
         try:
-            return json.loads(f.read_text(encoding="utf-8"))
+            raw = self._open(f.read_bytes(), sk.encode("utf-8"))
+            if raw is None:
+                return None
+            return json.loads(raw.decode("utf-8"))
         except Exception:
             return None
 
     def save_json(self, key: str, value: Any) -> None:
         try:
-            f = self.meta_dir / f"{self._safe(key)}.json"
-            f.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+            sk = self._safe(key)
+            f = self.meta_dir / f"{sk}.json"
+            raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            f.write_bytes(self._seal(raw, sk.encode("utf-8")))
+            try:
+                os.chmod(f, 0o600)
+            except OSError:
+                pass
         except Exception:
             pass
 
     def get_bytes(self, key: str) -> bytes | None:
-        f = self.blob_dir / self._safe(key)
+        sk = self._safe(key)
+        f = self.blob_dir / sk
         if f.is_file() and f.stat().st_size > 0:
             try:
-                return f.read_bytes()
+                return self._open(f.read_bytes(), sk.encode("utf-8"))
             except Exception:
                 return None
         return None
 
     def put_bytes(self, key: str, raw: bytes) -> None:
         try:
-            (self.blob_dir / self._safe(key)).write_bytes(raw)
+            sk = self._safe(key)
+            f = self.blob_dir / sk
+            f.write_bytes(self._seal(raw, sk.encode("utf-8")))
+            try:
+                os.chmod(f, 0o600)
+            except OSError:
+                pass
         except Exception:
             pass
+
+    def clear_prefix(self, prefix: str) -> None:
+        sp = self._safe(prefix)
+        for folder in (self.meta_dir, self.blob_dir):
+            for f in folder.glob(f"{sp}*"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
 
 
 class KeepAliveHttpClient:

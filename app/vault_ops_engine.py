@@ -286,8 +286,15 @@ def export_customer_zip(
     return str(dest_zip), exported
 
 
+def _safe_csv_cell(val: Any) -> str:
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def export_csv_report(db: Any, out_dir: str | Path) -> list[str]:
-    """Export customers, tasks, and payments ledgers as UTF-8-SIG CSVs for Excel."""
+    """Export customers, tasks, and payments ledgers as UTF-8-SIG CSVs for Excel (formula-safe)."""
     dest_dir = Path(out_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -319,11 +326,11 @@ def export_csv_report(db: Any, out_dir: str | Path) -> list[str]:
             fin = db.get_financial_summary(c["id"])
             wc.writerow(
                 [
-                    c.get("customer_code", ""),
-                    c.get("name", ""),
-                    c.get("phone", ""),
-                    c.get("email", ""),
-                    c.get("address", ""),
+                    _safe_csv_cell(c.get("customer_code", "")),
+                    _safe_csv_cell(c.get("name", "")),
+                    _safe_csv_cell(c.get("phone", "")),
+                    _safe_csv_cell(c.get("email", "")),
+                    _safe_csv_cell(c.get("address", "")),
                     f"{fin['total_fee']:.2f}",
                     f"{fin['total_discount']:.2f}",
                     f"{fin['net_payable']:.2f}",
@@ -357,17 +364,17 @@ def export_csv_report(db: Any, out_dir: str | Path) -> list[str]:
             for t in db.list_customer_tasks(c["id"]):
                 wt.writerow(
                     [
-                        c.get("customer_code", ""),
-                        c.get("name", ""),
+                        _safe_csv_cell(c.get("customer_code", "")),
+                        _safe_csv_cell(c.get("name", "")),
                         t.get("id", ""),
-                        t.get("title", ""),
-                        t.get("category", ""),
-                        t.get("status", ""),
+                        _safe_csv_cell(t.get("title", "")),
+                        _safe_csv_cell(t.get("category", "")),
+                        _safe_csv_cell(t.get("status", "")),
                         f"{float(t.get('fee_amount', 0.0)):.2f}",
                         f"{float(t.get('discount_amount', 0.0)):.2f}",
                         f"{float(t.get('paid_for_task', 0.0)):.2f}",
-                        t.get("due_date", ""),
-                        t.get("notes", ""),
+                        _safe_csv_cell(t.get("due_date", "")),
+                        _safe_csv_cell(t.get("notes", "")),
                         t.get("created_at", ""),
                         t.get("updated_at", ""),
                     ]
@@ -393,16 +400,16 @@ def export_csv_report(db: Any, out_dir: str | Path) -> list[str]:
             for p in db.list_customer_payments(c["id"]):
                 wp.writerow(
                     [
-                        c.get("customer_code", ""),
-                        c.get("name", ""),
+                        _safe_csv_cell(c.get("customer_code", "")),
+                        _safe_csv_cell(c.get("name", "")),
                         p.get("id", ""),
                         p.get("paid_at", ""),
                         f"{float(p.get('amount', 0.0)):.2f}",
                         f"{float(p.get('discount', 0.0)):.2f}",
-                        p.get("mode", ""),
-                        p.get("task_title", ""),
+                        _safe_csv_cell(p.get("mode", "")),
+                        _safe_csv_cell(p.get("task_title", "")),
                         f"{float(p.get('running_due', 0.0)):.2f}",
-                        p.get("note", ""),
+                        _safe_csv_cell(p.get("note", "")),
                     ]
                 )
 

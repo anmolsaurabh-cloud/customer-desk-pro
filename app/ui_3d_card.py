@@ -202,9 +202,10 @@ class CR80CardCanvas(QWidget):
             info_rect = QRectF(rect.left() + 22 * s, rect.top() + 86 * s, rect.width() - 44 * s, 100 * s)
             txt = (
                 f"EMAIL: {self.customer.get('email', '—')}\n"
+                f"DOB: {self.customer.get('dob', '—')}\n"
                 f"ADDRESS: {self.customer.get('address', '—')}\n"
                 f"ID: {self.customer.get('user_id', 'CUST-0000')}\n"
-                "Protected by CDP1 Encrypted Vault"
+                "Protected by AES-256-GCM Encrypted Vault"
             )
             p.drawText(info_rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, txt)
 

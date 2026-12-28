@@ -13,9 +13,15 @@ services:
         value: "1"
       - key: PORTAL_SEED_DEMO
         value: "0"
+      - key: PORTAL_ALLOW_PUBLIC_REGISTER
+        value: "0"
+      - key: PORTAL_TRUST_PROXY
+        value: "1"
       - key: PORTAL_SECRET_KEY
         generateValue: true
       - key: PORTAL_ADMIN_KEY
+        generateValue: true
+      - key: PORTAL_VAULT_KEY
         generateValue: true
     disk:
       name: portal-vault-data

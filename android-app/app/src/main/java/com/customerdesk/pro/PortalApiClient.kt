@@ -10,20 +10,18 @@ import java.net.URL
 import java.util.zip.GZIPInputStream
 
 /**
- * Customer Desk Pro — Unified Cloud Portal API Client for Android (v2.6.0).
- * Supports ALL 3 roles identically to Web & Desktop:
- * 1) Customer Vault
- * 2) Support Staff (ADMIN-1)
- * 3) Full Master Owner (ADMIN-2 w/ real 2nd Master Password step verification)
+ * Customer Desk Pro — Unified Cloud Portal API Client for Android (v3.0).
+ * Supports Customer Vault, ADMIN-1 Support, ADMIN-2 Owner (2FA),
+ * Per-Customer Categories, Protected Profile + Custom Fields, and ADMIN-2 Sub-Categories.
  */
 class PortalApiClient(
-    private val baseUrl: String = DEFAULT_PORTAL_URL,
+    @Volatile var baseUrl: String = DEFAULT_PORTAL_URL,
     initialToken: String? = null,
 ) {
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/2.7"
+        private const val USER_AGENT = "CustomerDeskPro-Android/3.0"
     }
 
     data class AuthResult(
@@ -35,7 +33,7 @@ class PortalApiClient(
     @Volatile
     var sessionToken: String? = initialToken
 
-    private fun cleanBase(): String = baseUrl.trimEnd('/')
+    private fun cleanBase(): String = baseUrl.trim().trimEnd('/')
 
     private fun request(
         method: String,
@@ -87,9 +85,10 @@ class PortalApiClient(
 
     fun cloneWithToken(token: String): PortalApiClient = PortalApiClient(baseUrl, token)
 
+    fun fetchAuthConfig(): JSONObject = request("GET", "/api/auth/config", auth = false, timeoutMs = 10_000)
+
     fun signInUnified(userId: String, password: String): AuthResult {
         val uid = userId.trim()
-        // 1) Try Admin login (ADMIN-1 or ADMIN-2 step 1)
         try {
             val admRes = request(
                 "POST",
@@ -109,7 +108,6 @@ class PortalApiClient(
             if (ex.statusCode == 429) throw IllegalStateException(ex.message)
         }
 
-        // 2) Customer authentication
         val custRes = request(
             "POST",
             "/api/auth/login",
@@ -211,7 +209,7 @@ class PortalApiClient(
     fun customerBootstrap(): JSONObject = request("GET", "/api/customer/bootstrap", auth = true)
 
     fun checkLatestApkRelease(
-        currentVersion: String = "2.7.0",
+        currentVersion: String = "3.0.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): Pair<String, String>? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
@@ -249,21 +247,70 @@ class PortalApiClient(
         return null
     }
 
-    fun getCategories(): List<String> {
-        val res = request("GET", "/api/categories", auth = false)
-        val arr = res.optJSONArray("categories") ?: return listOf("ID Proof", "Education", "Finance", "General")
-        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+    private fun parseSubCatMap(obj: JSONObject?): Map<String, List<String>> {
+        if (obj == null) return emptyMap()
+        val out = linkedMapOf<String, List<String>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val arr = obj.optJSONArray(k) ?: continue
+            val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            out[k] = list
+        }
+        return out
+    }
+
+    fun addCustomerCategory(name: String): Pair<List<String>, Map<String, List<String>>> {
+        val res = request("POST", "/api/me/categories", JSONObject().put("name", name.trim()), auth = true)
+        val arr = res.optJSONArray("categories")
+        val cats = if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } else emptyList()
+        return cats to parseSubCatMap(res.optJSONObject("sub_categories"))
+    }
+
+    fun deleteCustomerCategory(name: String): Pair<List<String>, Map<String, List<String>>> {
+        val res = request("POST", "/api/me/categories/delete", JSONObject().put("name", name.trim()), auth = true)
+        val arr = res.optJSONArray("categories")
+        val cats = if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } else emptyList()
+        return cats to parseSubCatMap(res.optJSONObject("sub_categories"))
+    }
+
+    fun updateMyProfile(
+        fullName: String,
+        phone: String,
+        email: String,
+        address: String,
+        dob: String,
+        bloodGroup: String,
+        customFields: JSONArray,
+    ): JSONObject {
+        val res = request(
+            "PUT",
+            "/api/me/profile",
+            JSONObject()
+                .put("full_name", fullName.trim())
+                .put("phone", phone.trim())
+                .put("email", email.trim())
+                .put("address", address.trim())
+                .put("dob", dob.trim())
+                .put("blood_group", bloodGroup.trim())
+                .put("custom_fields", customFields),
+            auth = true,
+        )
+        return res.getJSONObject("customer")
     }
 
     fun getLedger(): JSONObject = request("GET", "/api/me/ledger", auth = true).getJSONObject("ledger")
 
-    fun changePassword(currentPassword: String, newPassword: String) {
-        request(
+    fun changePassword(currentPassword: String, newPassword: String): String? {
+        val res = request(
             "POST",
             "/api/me/password",
             JSONObject().put("current_password", currentPassword).put("new_password", newPassword),
             auth = true,
         )
+        val newTok = res.optString("token").takeIf { it.isNotBlank() }
+        if (newTok != null) sessionToken = newTok
+        return newTok
     }
 
     fun uploadPhoto(photoDataUrl: String) {
@@ -394,6 +441,8 @@ class PortalApiClient(
         email: String,
         address: String,
         password: String,
+        dob: String = "",
+        bloodGroup: String = "",
     ): JSONObject {
         return request(
             "POST",
@@ -404,6 +453,8 @@ class PortalApiClient(
                 .put("phone", phone.trim())
                 .put("email", email.trim())
                 .put("address", address.trim())
+                .put("dob", dob.trim())
+                .put("blood_group", bloodGroup.trim())
                 .put("password", password),
             auth = true,
         ).getJSONObject("customer")
@@ -417,6 +468,8 @@ class PortalApiClient(
         email: String,
         address: String,
         newPassword: String,
+        dob: String? = null,
+        bloodGroup: String? = null,
     ): JSONObject {
         val body = JSONObject()
             .put("user_id", userId.trim())
@@ -424,6 +477,8 @@ class PortalApiClient(
             .put("phone", phone.trim())
             .put("email", email.trim())
             .put("address", address.trim())
+        if (dob != null) body.put("dob", dob.trim())
+        if (bloodGroup != null) body.put("blood_group", bloodGroup.trim())
         if (newPassword.isNotBlank()) body.put("new_password", newPassword)
         return request("PUT", "/api/admin/customers/$customerId", body, auth = true).getJSONObject("customer")
     }
@@ -470,16 +525,40 @@ class PortalApiClient(
         return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
     }
 
+    fun adminAddSubCategories(category: String, names: List<String>): Map<String, List<String>> {
+        val arr = JSONArray()
+        names.forEach { if (it.isNotBlank()) arr.put(it.trim()) }
+        val res = request(
+            "POST",
+            "/api/admin/subcategories",
+            JSONObject().put("category", category.trim()).put("names", arr),
+            auth = true,
+        )
+        return parseSubCatMap(res.optJSONObject("sub_categories"))
+    }
+
+    fun adminDeleteSubCategory(category: String, name: String): Map<String, List<String>> {
+        val res = request(
+            "POST",
+            "/api/admin/subcategories/delete",
+            JSONObject().put("category", category.trim()).put("name", name.trim()),
+            auth = true,
+        )
+        return parseSubCatMap(res.optJSONObject("sub_categories"))
+    }
+
     fun adminManageAdmins(
         targetAdminId: String,
         newAdminId: String?,
         newPassword: String?,
         newPassword2: String?,
+        newRecoveryCode: String? = null,
     ): JSONObject {
         val body = JSONObject().put("target_admin_id", targetAdminId)
         if (!newAdminId.isNullOrBlank()) body.put("new_admin_id", newAdminId.trim())
         if (!newPassword.isNullOrBlank()) body.put("new_password", newPassword)
         if (!newPassword2.isNullOrBlank()) body.put("new_password2", newPassword2)
+        if (!newRecoveryCode.isNullOrBlank()) body.put("new_recovery_code", newRecoveryCode.trim())
         return request("POST", "/api/admin/manage-admins", body, auth = true).getJSONObject("admin")
     }
 

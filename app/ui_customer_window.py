@@ -1,25 +1,30 @@
-"""Native PySide6 Customer Self-Service Window — Full 1:1 Web Portal Parity.
+"""Native PySide6 Customer Self-Service Workspace (Linux & Windows, v3.0).
 
-Zero webview: pure Qt6 widgets connected to `portal/` REST API with Bearer auth.
-Includes:
-- Interactive 3D CR80 ID Card + Photo Upload + High-Res PNG Export
-- Profile Info + Billing Ledger Summary (Billed / Discount / Paid / Due)
-- Live Search, Category Filter & Sort
-- Upload, View Preview, Edit Metadata (Rename / Category / Sub-Category / Issue & Expiry Dates)
-- Full Native Studio Dialog (Format, Rotate, Brightness, Contrast, Saturation, Sharpness, Smooth, B&W, Crop %, Target-KB, Auto v2+)
-- Download, Delete, and Change Password Dialog
+Features:
+- Full resizable desktop window with Dark/Light theme toggle & Sign Out
+- 3D CR80 ID Card + Profile Summary + Edit Profile & Custom Fields (Name/DOB/Address/Mobile/Photo locked constant; User ID locked to ADMIN-2)
+- Per-Customer Categories (Add & Delete) + ADMIN-2 Sub-Category filter & picker
+- AES-256-GCM encrypted disk cache + Security/Audit & Password strength dialog
+- Full Document Studio (crop, rotate, 4-corner straighten, enhance, target KB, PDF/JPG/PNG)
 """
 
 from __future__ import annotations
 
 import base64
+import html
 import json
 from pathlib import Path
 
 try:
     from net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg
+    from ui_3d_card import CR80CardWidget
+    from ui_cloud_settings import CloudAndUpdaterDialog
+    from ui_theme import STUDIO_QSS, apply_app_theme
 except ImportError:
     from app.net_client import DesktopDiskCache, KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
+    from app.ui_3d_card import CR80CardWidget  # type: ignore[no-redef]
+    from app.ui_cloud_settings import CloudAndUpdaterDialog  # type: ignore[no-redef]
+    from app.ui_theme import STUDIO_QSS, apply_app_theme  # type: ignore[no-redef]
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -29,174 +34,352 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
+    QSplitter,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
-
-try:
-    from ui_3d_card import CR80CardWidget
-    from ui_theme import STUDIO_QSS
-except ImportError:
-    from app.ui_3d_card import CR80CardWidget  # type: ignore[no-redef]
-    from app.ui_theme import STUDIO_QSS  # type: ignore[no-redef]
 
 
 class CustomerPortalWindow(QDialog):
-    def __init__(self, base_url: str, token: str, customer: dict, parent=None) -> None:
+    def __init__(self, base_url: str, token: str, customer: dict, parent=None, *, embedded_admin: bool = False) -> None:
         super().__init__(parent)
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.embedded_admin = embedded_admin
+        self.sign_out_requested = False
         self.customer = dict(customer or {})
         self.docs: list[dict] = []
         self.filtered_docs: list[dict] = []
-        self._folder_locks: dict[str, str] = {}
-        self._unlocked_folders: set[str] = set()
+        self.categories: list[str] = ["ID Proof", "Education", "Finance", "General"]
+        self.sub_categories: dict[str, list[str]] = {}
+        self.recent_activity: list[dict] = []
+        self.selected_sub_cat = "ALL"
         self._preview_cache: dict[str, bytes] = {}
         self._http = KeepAliveHttpClient(self.base_url)
         self._cache = DesktopDiskCache()
         self._preview_gen = 0
         self._refresh_gen = 0
         self._ledger_data: dict = {}
+        self._theme_mode = "dark"
 
-        self.setWindowTitle(f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})")
-        self.resize(1280, 720)
-        self.setStyleSheet(STUDIO_QSS)
+        self.setWindowTitle(
+            f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})"
+        )
+        self.resize(1340, 820)
 
-        root = QHBoxLayout(self)
-        root.setSpacing(16)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(10)
 
-        # ── Left Panel: 3D ID Card + Photo + Profile + Ledger KPIs ──────────
-        left = QVBoxLayout()
+        # ── Top Glass Header Bar ────────────────────────────────────────────
+        hdr_frame = QFrame()
+        hdr_frame.setStyleSheet(
+            "QFrame { background:#0F172A; border:1px solid #263B63; border-radius:12px; }"
+            "QLabel { border:none; background:transparent; }"
+        )
+        hdr = QHBoxLayout(hdr_frame)
+        hdr.setContentsMargins(14, 9, 14, 9)
+        hdr.setSpacing(8)
+
+        self.hdr_title = QLabel(
+            f"<b style='font-size:15px;color:#F8FAFC'>{html.escape(str(self.customer.get('full_name', '')))}</b>"
+            f" &nbsp; <span style='color:#7DD3FC;font-family:monospace'>[{html.escape(str(self.customer.get('user_id', '')))}]</span>"
+        )
+        hdr.addWidget(self.hdr_title)
+
+        self.enc_pill = QLabel("AES-256-GCM • 256-bit")
+        self.enc_pill.setStyleSheet(
+            "background:rgba(52,211,153,0.14); color:#6EE7B7; border:1px solid #10B981; "
+            "border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;"
+        )
+        hdr.addWidget(self.enc_pill)
+
+        self.sync_status_lbl = QLabel("Loading vault...")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;")
+        hdr.addWidget(self.sync_status_lbl, 1)
+
+        btn_edit_prof = QPushButton("Edit Profile")
+        btn_edit_prof.setProperty("accent", "primary")
+        btn_edit_prof.clicked.connect(self.open_edit_profile)
+
+        btn_sec = QPushButton("Security & Logs")
+        btn_sec.clicked.connect(self.open_security_dialog)
+
+        self.btn_theme = QPushButton("Light Theme")
+        self.btn_theme.clicked.connect(self._toggle_theme)
+
+        btn_upd = QPushButton("Updates")
+        btn_upd.clicked.connect(lambda: CloudAndUpdaterDialog(self, default_portal_url=self.base_url).exec())
+
+        btn_ref = QPushButton("Refresh")
+        btn_ref.setProperty("accent", "cyan")
+        btn_ref.clicked.connect(lambda: self.refresh_all(silent=False))
+
+        btn_signout = QPushButton("Close Vault" if self.embedded_admin else "Sign Out")
+        btn_signout.setProperty("accent", "danger")
+        btn_signout.clicked.connect(self._handle_sign_out)
+
+        for b in (btn_edit_prof, btn_sec, self.btn_theme, btn_upd, btn_ref, btn_signout):
+            hdr.addWidget(b)
+        outer.addWidget(hdr_frame)
+
+        # ── Main Body Splitter (Scrollable Left Sidebar + Right Vault) ──────
+        main_split = QSplitter(Qt.Horizontal)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setMinimumWidth(445)
+        left_host = QWidget()
+        left = QVBoxLayout(left_host)
+        left.setContentsMargins(0, 0, 6, 0)
+        left.setSpacing(10)
+
         self.card_widget = CR80CardWidget(self.customer, self)
-        photo_b64 = str(self.customer.get("photo_base64") or "")
-        if photo_b64:
-            if "," in photo_b64 and photo_b64.startswith("data:"):
-                photo_b64 = photo_b64.split(",", 1)[1]
-            pm = QPixmap()
-            if pm.loadFromData(base64.b64decode(photo_b64)):
-                self.card_widget.canvas.photo_pixmap = pm
-                self.card_widget.canvas.update()
+        self._apply_card_photo()
         left.addWidget(self.card_widget)
 
-        btn_photo = QPushButton("Upload / Change ID Card Photo")
+        btn_photo = QPushButton("Upload / Change ID Photo (Core Field)")
+        btn_photo.setProperty("accent", "cyan")
         btn_photo.clicked.connect(self.upload_photo)
         left.addWidget(btn_photo)
 
+        # Profile Details Card
+        prof_box = QFrame()
+        prof_box.setStyleSheet("QFrame { background:#0F172A; border:1px solid #1E2D4A; border-radius:12px; }")
+        play = QVBoxLayout(prof_box)
+        play.setContentsMargins(12, 10, 12, 10)
+        play.setSpacing(6)
+        phdr = QHBoxLayout()
+        plbl = QLabel("<b>Profile Details</b> <span style='color:#94A3B8;font-size:11px'>(User ID locked to ADMIN-2)</span>")
+        plbl.setStyleSheet("border:none;background:transparent;")
+        phdr.addWidget(plbl, 1)
+        b_ep = QPushButton("Edit / Custom Fields")
+        b_ep.setProperty("accent", "primary")
+        b_ep.clicked.connect(self.open_edit_profile)
+        phdr.addWidget(b_ep)
+        play.addLayout(phdr)
+
         self.prof_lbl = QLabel(self._profile_html())
         self.prof_lbl.setWordWrap(True)
-        self.prof_lbl.setStyleSheet("padding:10px;background:#0f172a;border-radius:10px;color:#e2e8f0;")
-        left.addWidget(self.prof_lbl)
+        self.prof_lbl.setStyleSheet("border:none;background:transparent;color:#e2e8f0;line-height:1.4;")
+        play.addWidget(self.prof_lbl)
+        left.addWidget(prof_box)
 
         self.ledger_lbl = QLabel("Billing: loading...")
-        self.ledger_lbl.setStyleSheet("padding:10px;background:#111827;border-radius:10px;color:#7dd3fc;font-weight:bold;")
+        self.ledger_lbl.setStyleSheet("padding:10px;background:#0F172A;border:1px solid #1E2D4A;border-radius:10px;color:#7dd3fc;font-weight:bold;")
         left.addWidget(self.ledger_lbl)
 
-        btn_ledger = QPushButton("View My Tasks & Payments History")
+        btn_ledger = QPushButton("View Tasks & Payment History")
+        btn_ledger.setProperty("accent", "emerald")
         btn_ledger.clicked.connect(self.open_ledger_dialog)
         left.addWidget(btn_ledger)
-
-        btn_pw = QPushButton("Security / Change Password")
-        btn_pw.clicked.connect(self.open_change_password)
-        left.addWidget(btn_pw)
         left.addStretch()
-        root.addLayout(left, 1)
 
-        # ── Right Panel: Search / Filter / Sort + Full Document Actions ─────
-        right = QVBoxLayout()
+        left_scroll.setWidget(left_host)
+        main_split.addWidget(left_scroll)
+
+        # ── Right Panel: Search / Category Manager / Split Vault ────────────
+        right_w = QWidget()
+        right = QVBoxLayout(right_w)
+        right.setContentsMargins(6, 0, 0, 0)
+        right.setSpacing(8)
 
         bar = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search documents...")
+        self.search_edit.setPlaceholderText("🔍 Search documents by title, sub-category, ID...")
         self.search_edit.textChanged.connect(self._render_docs)
+
         self.cat_combo = QComboBox()
-        self.cat_combo.addItems(["ALL", "ID Proof", "Education", "Finance", "General"])
-        self.cat_combo.currentTextChanged.connect(self._render_docs)
+        self.cat_combo.currentTextChanged.connect(self._on_category_filter_changed)
+
         self.sort_combo = QComboBox()
         self.sort_combo.addItems(["Newest", "Name A-Z", "Category", "Largest"])
         self.sort_combo.currentTextChanged.connect(self._render_docs)
+
+        btn_add_cat = QPushButton("+ Category")
+        btn_add_cat.setProperty("accent", "emerald")
+        btn_add_cat.clicked.connect(self.add_category_dialog)
+
+        btn_del_cat = QPushButton("Delete Category")
+        btn_del_cat.setProperty("accent", "danger")
+        btn_del_cat.clicked.connect(self.delete_selected_category)
+
         bar.addWidget(self.search_edit, 2)
         bar.addWidget(self.cat_combo, 1)
         bar.addWidget(self.sort_combo, 1)
+        bar.addWidget(btn_add_cat)
+        bar.addWidget(btn_del_cat)
         right.addLayout(bar)
 
+        # Sub-category filter bar (ADMIN-2 defined inside selected category)
+        self.subcat_bar = QFrame()
+        self.subcat_bar.setStyleSheet("QFrame { background:#0B1222; border:1px solid #1E2D4A; border-radius:10px; }")
+        self.subcat_lay = QHBoxLayout(self.subcat_bar)
+        self.subcat_lay.setContentsMargins(10, 6, 10, 6)
+        self.subcat_lay.setSpacing(6)
+        self.subcat_bar.setVisible(False)
+        right.addWidget(self.subcat_bar)
+
+        vault_split = QSplitter(Qt.Horizontal)
         self.doc_list = QTreeWidget()
         self.doc_list.setHeaderHidden(True)
         self.doc_list.setStyleSheet(
             "QTreeWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
-            "QTreeWidget::item { padding:8px 10px; border-radius:8px; margin-bottom:2px; }"
+            "QTreeWidget::item { padding:6px 8px; border-radius:8px; margin-bottom:2px; }"
             "QTreeWidget::item:selected { background:#1d4ed8; color:#ffffff; }"
             "QTreeWidget::item:hover { background:#16213a; }"
         )
         self.doc_list.currentItemChanged.connect(lambda cur, _prev: self._update_inline_preview(cur))
+        self.doc_list.itemDoubleClicked.connect(lambda _it, _col: self.view_selected())
+        vault_split.addWidget(self.doc_list)
 
-        mid_row = QHBoxLayout()
-        mid_row.addWidget(self.doc_list, 3)
-
-        self.inline_preview = QLabel("Select a document to preview")
+        self.inline_preview = QLabel("Select a document to preview\n(Double-click to open full viewer)")
         self.inline_preview.setAlignment(Qt.AlignCenter)
         self.inline_preview.setMinimumWidth(280)
         self.inline_preview.setStyleSheet(
             "background:#0b1222; border:1px solid #1e2d4a; border-radius:12px; color:#94a3b8; padding:10px;"
         )
-        mid_row.addWidget(self.inline_preview, 2)
-        right.addLayout(mid_row, 1)
+        vault_split.addWidget(self.inline_preview)
+        vault_split.setStretchFactor(0, 3)
+        vault_split.setStretchFactor(1, 2)
+        right.addWidget(vault_split, 1)
 
         acts = QHBoxLayout()
-        for label, fn in (
-            ("+ Folder", self.create_custom_folder),
-            ("Upload", self.upload_doc),
-            ("View", self.view_selected),
-            ("Edit", self.edit_selected),
-            ("Studio", self.studio_selected),
-            ("Download", self.download_selected),
-            ("Delete", self.delete_selected),
-            ("Refresh", self.refresh_all),
+        for label, accent, fn in (
+            ("+ Upload Document", "cyan", self.upload_doc),
+            ("View", "primary", self.view_selected),
+            ("Studio", "primary", self.studio_selected),
+            ("Edit Details", "", self.edit_selected),
+            ("Download", "emerald", self.download_selected),
+            ("Delete Doc", "danger", self.delete_selected),
         ):
             b = QPushButton(label)
+            if accent:
+                b.setProperty("accent", accent)
             b.clicked.connect(fn)
             acts.addWidget(b)
         right.addLayout(acts)
-        self.sync_status_lbl = QLabel("Loading vault...")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:11.5px;padding:2px 4px;")
-        right.addWidget(self.sync_status_lbl)
-        root.addLayout(right, 2)
 
+        main_split.addWidget(right_w)
+        main_split.setStretchFactor(0, 1)
+        main_split.setStretchFactor(1, 2)
+        outer.addWidget(main_split, 1)
+
+        self._sync_category_combo()
         self._load_cached_first()
         self.refresh_all(silent=True)
 
+    def _toggle_theme(self) -> None:
+        next_mode = "light" if self._theme_mode == "dark" else "dark"
+        self._theme_mode = apply_app_theme(next_mode)
+        self.btn_theme.setText("Dark Theme" if self._theme_mode == "light" else "Light Theme")
+
+    def _handle_sign_out(self) -> None:
+        if not self.embedded_admin:
+            try:
+                self._api_json("POST", "/api/auth/logout", {}, timeout=6.0)
+            except Exception:
+                pass
+            self.sign_out_requested = True
+        self.accept()
+
+    def _apply_card_photo(self) -> None:
+        photo_b64 = str(self.customer.get("photo_base64") or "")
+        if photo_b64:
+            if "," in photo_b64 and photo_b64.startswith("data:"):
+                photo_b64 = photo_b64.split(",", 1)[1]
+            pm = QPixmap()
+            try:
+                if pm.loadFromData(base64.b64decode(photo_b64)):
+                    self.card_widget.canvas.photo_pixmap = pm
+                    self.card_widget.canvas.update()
+            except Exception:
+                pass
+
     def _profile_html(self) -> str:
         c = self.customer
-        return (
-            f"<b>{c.get('full_name', '')}</b> &nbsp; [{c.get('user_id', '')}]<br>"
-            f"Phone: {c.get('phone', '—') or '—'}<br>"
-            f"Email: {c.get('email', '—') or '—'}<br>"
-            f"Address: {c.get('address', '—') or '—'}"
-        )
+        esc = html.escape
+        lines = [
+            f"<b>Username:</b> {esc(str(c.get('user_id', '')))} <span style='color:#7DD3FC'>(Locked)</span>",
+            f"<b>Name:</b> {esc(str(c.get('full_name', '') or '—'))}",
+            f"<b>Mobile:</b> {esc(str(c.get('phone', '') or '—'))}",
+            f"<b>DOB:</b> {esc(str(c.get('dob', '') or '—'))} &nbsp;|&nbsp; <b>Blood:</b> {esc(str(c.get('blood_group', '') or '—'))}",
+            f"<b>Email:</b> {esc(str(c.get('email', '') or '—'))}",
+            f"<b>Address:</b> {esc(str(c.get('address', '') or '—'))}",
+        ]
+        for cf in c.get("custom_fields") or []:
+            if isinstance(cf, dict) and cf.get("key"):
+                lines.append(f"<b>{esc(str(cf['key']))}:</b> {esc(str(cf.get('value', '') or '—'))}")
+        return "<br>".join(lines)
 
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-            "User-Agent": "CustomerDeskPro-Desktop/2.7",
-        }
+    def _sub_cats_for(self, cat_name: str) -> list[str]:
+        for k, vals in (self.sub_categories or {}).items():
+            if k.lower() == (cat_name or "").lower():
+                return list(vals)
+        return []
+
+    def _sync_category_combo(self) -> None:
+        cur = self.cat_combo.currentText() or "ALL"
+        self.cat_combo.blockSignals(True)
+        self.cat_combo.clear()
+        self.cat_combo.addItem("ALL")
+        for c in self.categories:
+            self.cat_combo.addItem(c)
+        idx = self.cat_combo.findText(cur)
+        self.cat_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cat_combo.blockSignals(False)
+        self._rebuild_subcat_bar()
+
+    def _on_category_filter_changed(self, _txt: str) -> None:
+        self.selected_sub_cat = "ALL"
+        self._rebuild_subcat_bar()
+        self._render_docs()
+
+    def _rebuild_subcat_bar(self) -> None:
+        while self.subcat_lay.count():
+            item = self.subcat_lay.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        cat = self.cat_combo.currentText()
+        subs = self._sub_cats_for(cat) if cat and cat != "ALL" else []
+        if not subs:
+            self.subcat_bar.setVisible(False)
+            return
+        self.subcat_bar.setVisible(True)
+        lbl = QLabel(f"<b>{html.escape(cat)} Sub-Categories:</b>")
+        lbl.setStyleSheet("border:none;background:transparent;color:#7DD3FC;font-size:12px;")
+        self.subcat_lay.addWidget(lbl)
+        for s in ["ALL", *subs]:
+            btn = QPushButton("All" if s == "ALL" else s)
+            if self.selected_sub_cat == s:
+                btn.setProperty("accent", "cyan")
+            btn.clicked.connect(lambda _c=False, sub=s: self._select_sub_cat(sub))
+            self.subcat_lay.addWidget(btn)
+        self.subcat_lay.addStretch()
+
+    def _select_sub_cat(self, sub: str) -> None:
+        self.selected_sub_cat = sub
+        self._rebuild_subcat_bar()
+        self._render_docs()
 
     def _api_json(self, method: str, path: str, body: dict | None = None, timeout: float = 45.0) -> dict:
-        return self._http.request_json(
-            method,
-            path,
-            body=body,
-            token=self.token,
-            timeout=timeout,
-        )
+        return self._http.request_json(method, path, body=body, token=self.token, timeout=timeout)
 
     def _bytes_cache_key(self, path: str) -> str:
         uid = str(self.customer.get("user_id") or "CUST").upper()
@@ -217,12 +400,7 @@ class CustomerPortalWindow(QDialog):
             cached = self._cached_bytes_or_none(path)
             if cached is not None:
                 return cached
-        status, raw = self._http.request_raw(
-            "GET",
-            path,
-            headers={"Authorization": f"Bearer {self.token}"},
-            timeout=25.0,
-        )
+        status, raw = self._http.request_raw("GET", path, headers={"Authorization": f"Bearer {self.token}"}, timeout=25.0)
         if status < 200 or status >= 300:
             err_msg = f"HTTP {status}"
             try:
@@ -266,56 +444,68 @@ class CustomerPortalWindow(QDialog):
         if isinstance(clg, dict):
             self._apply_ledger(clg)
         if isinstance(cdocs, list) or isinstance(clg, dict):
-            self.sync_status_lbl.setText(f"Cached ({len(self.docs)} docs) • Syncing Cloud...")
-            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:11.5px;padding:2px 4px;")
+            self.sync_status_lbl.setText(f"Encrypted Cache ({len(self.docs)} docs) • Syncing...")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
 
     def refresh_all(self, _checked: bool = False, *, silent: bool = False) -> None:
         self._refresh_gen += 1
         gen = self._refresh_gen
         self.sync_status_lbl.setText("⏳ Syncing Cloud Vault...")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:11.5px;padding:2px 4px;")
+        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;")
 
-        def _fetch() -> tuple[list[dict], dict | None]:
+        def _fetch() -> dict:
             try:
                 boot = self._api_json("GET", "/api/customer/bootstrap")
                 if isinstance(boot, dict) and "documents" in boot:
-                    if isinstance(boot.get("customer"), dict):
-                        self.customer.update(boot["customer"])
-                    return list(boot.get("documents", []) or []), boot.get("ledger", {})
+                    return boot
             except Exception as exc:
                 msg = str(exc).lower()
                 if "404" not in msg and "not found" not in msg and "mock" not in msg:
                     raise
             dres = self._api_json("GET", "/api/documents")
-            docs = list(dres.get("documents", []) or [])
-            try:
-                lres = self._api_json("GET", "/api/me/ledger")
-                lg = lres.get("ledger", {})
-            except Exception:
-                lg = None
-            return docs, lg
+            return {"documents": list(dres.get("documents", []) or []), "ledger": None}
 
-        def _ok(res: tuple[list[dict], dict | None]) -> None:
+        def _ok(boot: dict) -> None:
             if gen != self._refresh_gen:
                 return
-            docs, lg = res
+            if isinstance(boot.get("customer"), dict):
+                self.customer.update(boot["customer"])
+                self.card_widget.canvas.set_customer(self.customer)
+                self._apply_card_photo()
+                self.prof_lbl.setText(self._profile_html())
+                self.hdr_title.setText(
+                    f"<b style='font-size:15px;color:#F8FAFC'>{html.escape(str(self.customer.get('full_name', '')))}</b>"
+                    f" &nbsp; <span style='color:#7DD3FC;font-family:monospace'>[{html.escape(str(self.customer.get('user_id', '')))}]</span>"
+                )
+            if isinstance(boot.get("categories"), list) and boot["categories"]:
+                self.categories = list(boot["categories"])
+            if isinstance(boot.get("sub_categories"), dict):
+                self.sub_categories = dict(boot["sub_categories"])
+            if isinstance(boot.get("recent_activity"), list):
+                self.recent_activity = list(boot["recent_activity"])
+            enc = boot.get("encryption") or {}
+            if enc.get("cipher"):
+                self.enc_pill.setText(f"{enc['cipher']} • {enc.get('key_bits', 256)}-bit")
+            self._sync_category_combo()
+
             uid = self._uid_key()
-            self.docs = docs
-            self._cache.save_json(f"cust_docs_{uid}", docs)
+            self.docs = list(boot.get("documents", []) or [])
+            self._cache.save_json(f"cust_docs_{uid}", self.docs)
             self._render_docs()
+            lg = boot.get("ledger")
             if lg is not None:
                 self._apply_ledger(lg)
                 self._cache.save_json(f"cust_ledger_{uid}", lg)
             elif not self._ledger_data:
                 self._apply_ledger({})
-            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
-            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:11.5px;padding:2px 4px;")
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setStyleSheet("color:#34d399;font-size:12px;padding:0 8px;")
 
         def _err(msg: str) -> None:
             if gen != self._refresh_gen:
                 return
             self.sync_status_lbl.setText("⚠ Offline cache active")
-            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:11.5px;padding:2px 4px;")
+            self.sync_status_lbl.setStyleSheet("color:#fbbf24;font-size:12px;padding:0 8px;")
             if not silent and not self.docs:
                 QMessageBox.warning(self, "Error", f"Could not load documents: {msg}")
 
@@ -323,12 +513,19 @@ class CustomerPortalWindow(QDialog):
 
     def _render_docs(self) -> None:
         q = self.search_edit.text().strip().lower()
-        cat = self.cat_combo.currentText()
+        cat = self.cat_combo.currentText() or "ALL"
+        sub_cat = self.selected_sub_cat or "ALL"
         sort_by = self.sort_combo.currentText()
         items = [
             d for d in self.docs
-            if (cat == "ALL" or d.get("category") == cat)
-            and (not q or q in str(d.get("title", "")).lower() or q in str(d.get("sub_category", "")).lower())
+            if (cat == "ALL" or str(d.get("category", "General")).lower() == cat.lower())
+            and (sub_cat == "ALL" or str(d.get("sub_category", "")).lower() == sub_cat.lower())
+            and (
+                not q
+                or q in str(d.get("title", "")).lower()
+                or q in str(d.get("sub_category", "")).lower()
+                or q in str(d.get("doc_uid", "")).lower()
+            )
         ]
         if sort_by == "Name A-Z":
             items.sort(key=lambda x: str(x.get("title", "")).lower())
@@ -338,74 +535,215 @@ class CustomerPortalWindow(QDialog):
             items.sort(key=lambda x: int(x.get("size_bytes", 0)), reverse=True)
         self.filtered_docs = items
         self.doc_list.clear()
+
         grouped: dict[str, list[dict]] = {}
+        if cat == "ALL" and not q:
+            for c_name in self.categories:
+                grouped[c_name] = []
         for d in items:
             grouped.setdefault(str(d.get("category") or "General"), []).append(d)
-        for cat_name in sorted(grouped.keys()):
+
+        for cat_name in grouped.keys():
             folder = QTreeWidgetItem([f"📁 {cat_name}  ({len(grouped[cat_name])})"])
             folder.setData(0, Qt.UserRole, None)
             self.doc_list.addTopLevelItem(folder)
             for d in grouped[cat_name]:
                 kb = max(1, int(d.get("size_bytes", 0)) // 1024)
-                sub = f" / {d['sub_category']}" if d.get("sub_category") else ""
-                exp = f"  •  Exp: {d['expiry_date']}" if d.get("expiry_date") else ""
+                sub = f" › {html.escape(str(d['sub_category']))}" if d.get("sub_category") else ""
+                exp = f"  •  Exp: {html.escape(str(d['expiry_date']))}" if d.get("expiry_date") else ""
                 child = QTreeWidgetItem(folder)
                 child.setData(0, Qt.UserRole, d)
                 card = QLabel(
                     f"<div style='line-height:1.4'>"
-                    f"<b style='color:#f8fafc;font-size:13px'>📄 {d.get('title', '')}</b><br>"
-                    f"<span style='color:#7dd3fc;font-size:11px'>{cat_name}{sub}</span>"
+                    f"<b style='color:#f8fafc;font-size:13px'>📄 {html.escape(str(d.get('title', '')))}</b><br>"
+                    f"<span style='color:#7dd3fc;font-size:11px'>{html.escape(cat_name)}{sub}</span>"
                     f"<span style='color:#94a3b8;font-size:11px'>  •  {kb} KB{exp}</span>"
                     f"</div>"
                 )
                 card.setStyleSheet(
-                    "background:#111c33; border:1px solid #24365a; border-radius:10px; "
-                    "padding:8px 12px; margin:2px 0;"
+                    "background:#111c33; border:1px solid #24365a; border-radius:10px; padding:8px 12px; margin:2px 0;"
                 )
                 self.doc_list.setItemWidget(child, 0, card)
-            if q:
+            if q or cat != "ALL":
                 folder.setExpanded(True)
 
-    def create_custom_folder(self) -> None:
-        import hashlib
+    # ── Per-Customer Category Management ────────────────────────────────────
+
+    def add_category_dialog(self) -> None:
+        name, ok = QInputDialog.getText(self, "Add Category", "New category name (e.g. Property, Medical, Tax):")
+        if not ok or not name.strip():
+            return
+        self.sync_status_lbl.setText("⏳ Adding category...")
+
+        def _ok(res: dict) -> None:
+            self.categories = list(res.get("categories", self.categories))
+            if isinstance(res.get("sub_categories"), dict):
+                self.sub_categories = dict(res["sub_categories"])
+            self._sync_category_combo()
+            self._render_docs()
+            self.sync_status_lbl.setText(f"⚡ Category '{name.strip()}' added")
+
+        def _err(msg: str) -> None:
+            self.sync_status_lbl.setText("Category error")
+            QMessageBox.warning(self, "Error", msg)
+
+        run_bg(self, lambda: self._api_json("POST", "/api/me/categories", {"name": name.strip()}), _ok, _err)
+
+    def delete_selected_category(self) -> None:
+        choices = [c for c in self.categories if c.lower() != "general"]
+        if not choices:
+            QMessageBox.information(self, "No Deletable Category", "Only custom categories can be deleted ('General' is constant).")
+            return
+        pre = self.cat_combo.currentText()
+        idx = choices.index(pre) if pre in choices else 0
+        cat_name, ok = QInputDialog.getItem(
+            self,
+            "Delete Category",
+            "Select category to delete (documents will safely move to 'General'):",
+            choices,
+            idx,
+            False,
+        )
+        if not ok or not cat_name:
+            return
+        if QMessageBox.question(
+            self,
+            "Confirm Delete",
+            f"Delete category '{cat_name}'? Any documents inside it will move to 'General'.",
+        ) != QMessageBox.Yes:
+            return
+
+        def _ok(res: dict) -> None:
+            self.categories = list(res.get("categories", self.categories))
+            if isinstance(res.get("sub_categories"), dict):
+                self.sub_categories = dict(res["sub_categories"])
+            if self.cat_combo.currentText() == cat_name:
+                self.cat_combo.setCurrentText("ALL")
+            self.refresh_all(silent=True)
+
+        def _err(msg: str) -> None:
+            QMessageBox.warning(self, "Delete Category Error", msg)
+
+        run_bg(self, lambda: self._api_json("POST", "/api/me/categories/delete", {"name": cat_name}), _ok, _err)
+
+    # ── Profile Edit & Custom Fields ────────────────────────────────────────
+
+    def open_edit_profile(self) -> None:
         dlg = QDialog(self)
-        dlg.setWindowTitle("Create New Folder (Optional Password Lock)")
-        form = QFormLayout(dlg)
-        ed = QLineEdit()
-        ed.setPlaceholderText("e.g. Property Papers")
-        ed_pw = QLineEdit()
-        ed_pw.setEchoMode(QLineEdit.Password)
-        ed_pw.setPlaceholderText("Optional folder lock password")
-        form.addRow("Folder Name:", ed)
-        form.addRow("Lock Password:", ed_pw)
-        btn = QPushButton("Create Folder")
-        form.addRow("", btn)
+        dlg.setWindowTitle("Edit Profile & Custom Fields")
+        dlg.setMinimumWidth(520)
+        lay = QVBoxLayout(dlg)
+        form = QFormLayout()
 
-        def _add() -> None:
-            name = ed.text().strip()
-            if not name:
-                return
-            pw = ed_pw.text()
-            if pw:
-                self._folder_locks[name] = hashlib.sha256(pw.encode("utf-8")).hexdigest()
-            if self.cat_combo.findText(name) < 0:
-                self.cat_combo.addItem(name)
-            icon = "🔒" if pw else "📁"
-            folder = QTreeWidgetItem([f"{icon} {name}  (0)"])
-            folder.setData(0, Qt.UserRole, None)
-            folder.setData(0, Qt.UserRole + 1, name)
-            self.doc_list.addTopLevelItem(folder)
-            dlg.accept()
+        ed_uid = QLineEdit(str(self.customer.get("user_id", "")))
+        ed_uid.setReadOnly(True)
+        ed_uid.setToolTip("Username can only be assigned or changed by ADMIN-2.")
 
-        btn.clicked.connect(_add)
+        ed_name = QLineEdit(str(self.customer.get("full_name", "")))
+        ed_phone = QLineEdit(str(self.customer.get("phone", "")))
+        ed_dob = QLineEdit(str(self.customer.get("dob", "")))
+        ed_dob.setPlaceholderText("YYYY-MM-DD")
+        ed_addr = QLineEdit(str(self.customer.get("address", "")))
+        ed_email = QLineEdit(str(self.customer.get("email", "")))
+        ed_blood = QLineEdit(str(self.customer.get("blood_group", "")))
+
+        form.addRow("Username (Locked • ADMIN-2 Only):", ed_uid)
+        form.addRow("Full Name * (Constant):", ed_name)
+        form.addRow("Mobile Number (Constant):", ed_phone)
+        form.addRow("Date of Birth (Constant):", ed_dob)
+        form.addRow("Address (Constant):", ed_addr)
+        form.addRow("Email:", ed_email)
+        form.addRow("Blood Group:", ed_blood)
+        lay.addLayout(form)
+
+        cf_hdr = QHBoxLayout()
+        cf_hdr.addWidget(QLabel("<b>Custom Profile Fields</b> <span style='color:#94A3B8;font-size:11px'>(Constant fields above cannot be deleted)</span>"))
+        cf_hdr.addStretch()
+        btn_add_cf = QPushButton("+ Add Field")
+        btn_add_cf.setProperty("accent", "emerald")
+        cf_hdr.addWidget(btn_add_cf)
+        lay.addLayout(cf_hdr)
+
+        cf_container = QVBoxLayout()
+        cf_rows: list[tuple[QWidget, QLineEdit, QLineEdit]] = []
+
+        def _add_cf_row(k: str = "", v: str = "") -> None:
+            row_w = QWidget()
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(0, 0, 0, 0)
+            ek = QLineEdit(k); ek.setPlaceholderText("Field Name (e.g. Father Name)")
+            ev = QLineEdit(v); ev.setPlaceholderText("Value")
+            bdel = QPushButton("Delete")
+            bdel.setProperty("accent", "danger")
+
+            def _remove() -> None:
+                cf_rows[:] = [x for x in cf_rows if x[0] is not row_w]
+                row_w.setParent(None)
+                row_w.deleteLater()
+
+            bdel.clicked.connect(_remove)
+            rl.addWidget(ek, 1)
+            rl.addWidget(ev, 2)
+            rl.addWidget(bdel)
+            cf_container.addWidget(row_w)
+            cf_rows.append((row_w, ek, ev))
+
+        for item in self.customer.get("custom_fields") or []:
+            if isinstance(item, dict) and item.get("key"):
+                _add_cf_row(str(item["key"]), str(item.get("value", "")))
+
+        btn_add_cf.clicked.connect(lambda: _add_cf_row())
+        lay.addLayout(cf_container)
+
+        save_btn = QPushButton("Save Profile Changes")
+        save_btn.setProperty("accent", "cyan")
+        lay.addWidget(save_btn)
+
+        def _save() -> None:
+            custom_fields = []
+            for _rw, ek, ev in cf_rows:
+                k_txt = ek.text().strip()
+                if k_txt:
+                    custom_fields.append({"key": k_txt, "value": ev.text().strip()})
+            payload = {
+                "full_name": ed_name.text().strip(),
+                "phone": ed_phone.text().strip(),
+                "dob": ed_dob.text().strip(),
+                "address": ed_addr.text().strip(),
+                "email": ed_email.text().strip(),
+                "blood_group": ed_blood.text().strip(),
+                "custom_fields": custom_fields,
+            }
+            save_btn.setEnabled(False)
+            save_btn.setText("Saving & Encrypting...")
+
+            def _ok(res: dict) -> None:
+                if isinstance(res.get("customer"), dict):
+                    self.customer.update(res["customer"])
+                self.card_widget.canvas.set_customer(self.customer)
+                self.prof_lbl.setText(self._profile_html())
+                QMessageBox.information(dlg, "Saved", "Profile details updated & encrypted!")
+                dlg.accept()
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                save_btn.setEnabled(True)
+                save_btn.setText("Save Profile Changes")
+                QMessageBox.warning(dlg, "Profile Error", msg)
+
+            run_bg(self, lambda: self._api_json("PUT", "/api/me/profile", payload), _ok, _err)
+
+        save_btn.clicked.connect(_save)
         dlg.exec()
+
+    # ── Photo & Upload (with Category + Sub-Category Picker) ────────────────
 
     def upload_photo(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select ID Card Photo", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
         fp = Path(path)
-        self.sync_status_lbl.setText("⏳ Uploading ID photo...")
+        self.sync_status_lbl.setText("⏳ Encrypting & uploading ID photo...")
 
         def _work() -> dict:
             try:
@@ -421,10 +759,12 @@ class CustomerPortalWindow(QDialog):
                 b64_url = f"data:{mime};base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
             return self._api_json("POST", "/api/me/photo", {"photo_base64": b64_url})
 
-        def _ok(_res: dict) -> None:
-            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+        def _ok(res: dict) -> None:
+            if res.get("photo_base64"):
+                self.customer["photo_base64"] = res["photo_base64"]
             self.card_widget.canvas.set_customer(self.customer, photo_path=fp)
-            QMessageBox.information(self, "Updated", "ID Card photo saved!")
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
+            QMessageBox.information(self, "Updated", "ID Card photo saved securely!")
 
         def _err(msg: str) -> None:
             self.sync_status_lbl.setText("Photo error")
@@ -434,39 +774,78 @@ class CustomerPortalWindow(QDialog):
 
     def upload_doc(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Upload Document", "", "Documents (*.pdf *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.txt)"
+            self, "Select Document to Upload", "", "Documents (*.pdf *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.txt)"
         )
         if not path:
             return
         fp = Path(path)
-        self.sync_status_lbl.setText(f"⏳ Encrypting & uploading {fp.name}...")
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Upload Document — {fp.name}")
+        dlg.setMinimumWidth(420)
+        form = QFormLayout(dlg)
+        ed_title = QLineEdit(fp.stem)
+        ed_cat = QComboBox()
+        ed_cat.addItems(self.categories or ["General"])
+        cur_cat = self.cat_combo.currentText()
+        if cur_cat in self.categories:
+            ed_cat.setCurrentText(cur_cat)
+        elif "General" in self.categories:
+            ed_cat.setCurrentText("General")
 
-        def _work() -> dict:
-            return self._api_json(
-                "POST",
-                "/api/documents/upload",
-                {
-                    "filename": fp.name,
-                    "title": fp.stem,
-                    "category": "General",
-                    "content_base64": base64.b64encode(fp.read_bytes()).decode("ascii"),
-                },
-                timeout=90.0,
-            )
+        ed_sub = QComboBox()
 
-        def _ok(_res: dict) -> None:
-            self.refresh_all(silent=True)
+        def _sync_subs(c_name: str) -> None:
+            ed_sub.clear()
+            subs = self._sub_cats_for(c_name)
+            ed_sub.addItem("— Optional —", "")
+            for s in subs:
+                ed_sub.addItem(s, s)
 
-        def _err(msg: str) -> None:
-            self.sync_status_lbl.setText("Upload error")
-            QMessageBox.critical(self, "Upload Failed", msg)
+        ed_cat.currentTextChanged.connect(_sync_subs)
+        _sync_subs(ed_cat.currentText())
 
-        run_bg(self, _work, _ok, _err)
+        ed_issue = QLineEdit(); ed_issue.setPlaceholderText("YYYY-MM-DD (optional)")
+        ed_exp = QLineEdit(); ed_exp.setPlaceholderText("YYYY-MM-DD (optional)")
+        form.addRow("Title:", ed_title)
+        form.addRow("Category:", ed_cat)
+        form.addRow("Sub-Category:", ed_sub)
+        form.addRow("Issue Date:", ed_issue)
+        form.addRow("Expiry Date:", ed_exp)
+        up_btn = QPushButton("Encrypt & Upload")
+        up_btn.setProperty("accent", "cyan")
+        form.addRow("", up_btn)
+
+        def _go() -> None:
+            up_btn.setEnabled(False)
+            up_btn.setText("Encrypting & Uploading...")
+            payload = {
+                "filename": fp.name,
+                "title": ed_title.text().strip() or fp.stem,
+                "category": ed_cat.currentText() or "General",
+                "sub_category": str(ed_sub.currentData() or ""),
+                "issue_date": ed_issue.text().strip(),
+                "expiry_date": ed_exp.text().strip(),
+                "content_base64": base64.b64encode(fp.read_bytes()).decode("ascii"),
+            }
+
+            def _ok(_res: dict) -> None:
+                dlg.accept()
+                self.refresh_all(silent=True)
+
+            def _err(msg: str) -> None:
+                up_btn.setEnabled(True)
+                up_btn.setText("Encrypt & Upload")
+                QMessageBox.critical(dlg, "Upload Failed", msg)
+
+            run_bg(self, lambda: self._api_json("POST", "/api/documents/upload", payload, timeout=90.0), _ok, _err)
+
+        up_btn.clicked.connect(_go)
+        dlg.exec()
 
     def _set_inline_pixmap(self, raw: bytes) -> None:
         pm = QPixmap()
         if pm.loadFromData(raw):
-            self.inline_preview.setPixmap(pm.scaled(300, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.inline_preview.setPixmap(pm.scaled(320, 440, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.inline_preview.setText("")
         else:
             self.inline_preview.setPixmap(QPixmap())
@@ -511,7 +890,7 @@ class CustomerPortalWindow(QDialog):
         self.sync_status_lbl.setText(f"⏳ Loading {doc.get('title', 'document')}...")
 
         def _ok(raw: bytes) -> None:
-            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
             self._open_preview_dialog(doc, raw)
 
         def _err(msg: str) -> None:
@@ -522,13 +901,12 @@ class CustomerPortalWindow(QDialog):
 
     def _open_preview_dialog(self, doc: dict, raw: bytes) -> None:
         try:
-            from PySide6.QtWidgets import QScrollArea
             pm = QPixmap()
             pm.loadFromData(raw)
             dlg = QDialog(self)
+            dlg.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
             dlg.setWindowTitle(f"Preview — {doc.get('title', '')}")
-            dlg.resize(900, 700)
-            dlg.setStyleSheet(STUDIO_QSS)
+            dlg.resize(920, 720)
             lay = QVBoxLayout(dlg)
 
             zoom_state = {"scale": 1.0}
@@ -571,13 +949,29 @@ class CustomerPortalWindow(QDialog):
             return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Edit — {doc.get('title', '')}")
-        dlg.setMinimumWidth(380)
+        dlg.setMinimumWidth(400)
         form = QFormLayout(dlg)
         ed_title = QLineEdit(str(doc.get("title", "")))
         ed_cat = QComboBox()
-        ed_cat.addItems(["ID Proof", "Education", "Finance", "General"])
+        ed_cat.addItems(self.categories or ["General"])
         ed_cat.setCurrentText(str(doc.get("category", "General")))
-        ed_sub = QLineEdit(str(doc.get("sub_category", "")))
+
+        ed_sub = QComboBox()
+
+        def _sync_subs(c_name: str, init_val: str = "") -> None:
+            ed_sub.clear()
+            subs = self._sub_cats_for(c_name)
+            ed_sub.addItem("— Optional —", "")
+            for s in subs:
+                ed_sub.addItem(s, s)
+            if init_val and init_val not in subs:
+                ed_sub.addItem(init_val, init_val)
+            idx = ed_sub.findData(init_val)
+            ed_sub.setCurrentIndex(idx if idx >= 0 else 0)
+
+        ed_cat.currentTextChanged.connect(lambda txt: _sync_subs(txt, ""))
+        _sync_subs(ed_cat.currentText(), str(doc.get("sub_category", "")))
+
         ed_issue = QLineEdit(str(doc.get("issue_date", "")))
         ed_issue.setPlaceholderText("YYYY-MM-DD")
         ed_exp = QLineEdit(str(doc.get("expiry_date", "")))
@@ -588,13 +982,14 @@ class CustomerPortalWindow(QDialog):
         form.addRow("Issue Date:", ed_issue)
         form.addRow("Expiry Date:", ed_exp)
         save_btn = QPushButton("Save Changes")
+        save_btn.setProperty("accent", "cyan")
         form.addRow("", save_btn)
 
         def _save() -> None:
             payload = {
                 "title": ed_title.text().strip(),
                 "category": ed_cat.currentText(),
-                "sub_category": ed_sub.text().strip(),
+                "sub_category": str(ed_sub.currentData() or ""),
                 "issue_date": ed_issue.text().strip(),
                 "expiry_date": ed_exp.text().strip(),
             }
@@ -627,7 +1022,7 @@ class CustomerPortalWindow(QDialog):
         self.sync_status_lbl.setText("⏳ Opening Studio...")
 
         def _ok(raw: bytes) -> None:
-            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
             self._open_studio_dialog(doc, raw)
 
         def _err(msg: str) -> None:
@@ -637,11 +1032,10 @@ class CustomerPortalWindow(QDialog):
         run_bg(self, lambda: self._api_bytes(path), _ok, _err)
 
     def _open_studio_dialog(self, doc: dict, src_raw: bytes) -> None:
-
         dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
         dlg.setWindowTitle(f"Document Studio — {doc.get('title', '')}")
-        dlg.resize(940, 620)
-        dlg.setStyleSheet(STUDIO_QSS)
+        dlg.resize(980, 640)
         outer = QHBoxLayout(dlg)
         outer.setSpacing(16)
 
@@ -651,7 +1045,7 @@ class CustomerPortalWindow(QDialog):
                 from PySide6.QtWidgets import QRubberBand
                 self._rb = QRubberBand(QRubberBand.Rectangle, self)
                 self._rb.setStyleSheet(
-                    "QRubberBand { border: 4px solid #38bdf8; background-color: rgba(56, 189, 248, 65); }"
+                    "QRubberBand { border: 3px solid #38bdf8; background-color: rgba(56, 189, 248, 65); }"
                 )
                 self._origin = None
                 self._on_crop = on_crop
@@ -692,11 +1086,7 @@ class CustomerPortalWindow(QDialog):
                         self._rb.hide()
 
         pending_crop = {"box": None}
-
-        def _apply_drag_crop(l: int, t: int, r: int, b: int) -> None:
-            pending_crop["box"] = (l, t, r, b)
-
-        preview_lbl = _CropPreviewLabel(_apply_drag_crop)
+        preview_lbl = _CropPreviewLabel(lambda l, t, r, b: pending_crop.update(box=(l, t, r, b)))
         preview_lbl.setAlignment(Qt.AlignCenter)
         preview_lbl.setMinimumSize(460, 520)
         preview_lbl.setStyleSheet("background:#0b1222; border:1px solid #1e2d4a; border-radius:12px; padding:8px;")
@@ -706,6 +1096,7 @@ class CustomerPortalWindow(QDialog):
         form = QFormLayout()
         cb_fmt = QComboBox()
         cb_fmt.addItems(["jpg", "png", "pdf"])
+
         def _make_slider_row(label: str, lo: int, hi: int, val: int) -> tuple[QSlider, QSpinBox]:
             sl = QSlider(Qt.Horizontal)
             sl.setRange(lo, hi)
@@ -723,12 +1114,12 @@ class CustomerPortalWindow(QDialog):
             return sl, sp
 
         form.addRow("Format:", cb_fmt)
-        sl_rot, _ = _make_slider_row("Rotate (-180°..+180° | 0°):", -180, 180, 0)
-        sl_br, _ = _make_slider_row("Brightness (40..180 | 100):", 40, 180, 100)
-        sl_ct, _ = _make_slider_row("Contrast (40..200 | 100):", 40, 200, 100)
-        sl_sat, _ = _make_slider_row("Saturation (0..220 | 100):", 0, 220, 100)
-        sl_shp, _ = _make_slider_row("Sharpness (50..250 | 100):", 50, 250, 100)
-        sl_sm, _ = _make_slider_row("Smoothness (0..5 | 0):", 0, 5, 0)
+        sl_rot, _ = _make_slider_row("Rotate (-180°..+180°):", -180, 180, 0)
+        sl_br, _ = _make_slider_row("Brightness:", 40, 180, 100)
+        sl_ct, _ = _make_slider_row("Contrast:", 40, 200, 100)
+        sl_sat, _ = _make_slider_row("Saturation:", 0, 220, 100)
+        sl_shp, _ = _make_slider_row("Sharpness:", 50, 250, 100)
+        sl_sm, _ = _make_slider_row("Smoothness:", 0, 5, 0)
         sp_cl = QSpinBox(); sp_cl.setRange(0, 90); sp_cl.setValue(0)
         sp_ct = QSpinBox(); sp_ct.setRange(0, 90); sp_ct.setValue(0)
         sp_cr = QSpinBox(); sp_cr.setRange(10, 100); sp_cr.setValue(100)
@@ -745,15 +1136,19 @@ class CustomerPortalWindow(QDialog):
         form.addRow("Target Size (KB):", sp_kb)
         form.addRow("", chk_gray)
         form_w.addLayout(form)
+
         btn_row = QHBoxLayout()
-        crop_btn = QPushButton("Crop")
+        crop_btn = QPushButton("Apply Drag Crop")
         reset_crop_btn = QPushButton("Reset Crop")
         persp_btn = QPushButton("4-Corner Straighten")
         btn_row.addWidget(crop_btn)
         btn_row.addWidget(reset_crop_btn)
         btn_row.addWidget(persp_btn)
         form_w.addLayout(btn_row)
-        save_btn = QPushButton("Save as New Version (v2+)")
+
+        save_btn = QPushButton("Save as New Encrypted Version (v2+)")
+        save_btn.setProperty("accent", "emerald")
+        save_btn.setMinimumHeight(40)
         form_w.addWidget(save_btn)
         form_w.addStretch()
         outer.addLayout(form_w, 2)
@@ -805,21 +1200,19 @@ class CustomerPortalWindow(QDialog):
         def _do_reset_crop() -> None:
             preview_lbl._rb.hide()
             pending_crop["box"] = None
-            sp_cl.setValue(0)
-            sp_ct.setValue(0)
-            sp_cr.setValue(100)
-            sp_cb.setValue(100)
+            sp_cl.setValue(0); sp_ct.setValue(0); sp_cr.setValue(100); sp_cb.setValue(100)
             _refresh_preview()
 
         def _open_perspective() -> None:
             try:
                 from ui_crop_canvas import CropCanvasWidget
+                from image_lab_engine import warp_perspective
             except ImportError:
                 from app.ui_crop_canvas import CropCanvasWidget  # type: ignore[no-redef]
+                from app.image_lab_engine import warp_perspective  # type: ignore[no-redef]
             pdlg = QDialog(dlg)
             pdlg.setWindowTitle("4-Corner Perspective Straighten")
             pdlg.resize(820, 660)
-            pdlg.setStyleSheet(STUDIO_QSS)
             play = QVBoxLayout(pdlg)
             canvas = CropCanvasWidget(pdlg)
             canvas.set_image(base_img.copy())
@@ -829,15 +1222,12 @@ class CustomerPortalWindow(QDialog):
             btn_reset = QPushButton("Reset Corners")
             btn_reset.clicked.connect(canvas.reset_corners)
             btn_apply = QPushButton("Apply Straighten")
+            btn_apply.setProperty("accent", "emerald")
             btn_close = QPushButton("Cancel")
             btn_close.clicked.connect(pdlg.reject)
 
             def _apply_persp() -> None:
                 nonlocal base_img
-                try:
-                    from image_lab_engine import warp_perspective
-                except ImportError:
-                    from app.image_lab_engine import warp_perspective  # type: ignore[no-redef]
                 try:
                     warped = warp_perspective(base_img, canvas.corners_norm())
                     base_img = warped.convert("RGB")
@@ -858,7 +1248,6 @@ class CustomerPortalWindow(QDialog):
         crop_btn.clicked.connect(_do_crop_click)
         reset_crop_btn.clicked.connect(_do_reset_crop)
         persp_btn.clicked.connect(_open_perspective)
-
         for sl in (sl_rot, sl_br, sl_ct, sl_sat, sl_shp, sl_sm, sp_cl, sp_ct, sp_cr, sp_cb):
             sl.valueChanged.connect(_refresh_preview)
         chk_gray.toggled.connect(_refresh_preview)
@@ -867,7 +1256,7 @@ class CustomerPortalWindow(QDialog):
         def _process() -> None:
             payload = {
                 "format": cb_fmt.currentText(),
-                "rotate_deg": sl_rot.value(),
+                "rotate_deg": ((sl_rot.value() % 360) + 360) % 360,
                 "brightness": sl_br.value() / 100.0,
                 "contrast": sl_ct.value() / 100.0,
                 "saturation": sl_sat.value() / 100.0,
@@ -881,21 +1270,16 @@ class CustomerPortalWindow(QDialog):
             save_btn.setText("Processing & Syncing...")
 
             def _ok(_res: dict) -> None:
-                QMessageBox.information(dlg, "Saved", "Processed and saved as a new version!")
+                QMessageBox.information(dlg, "Saved", "Processed and saved as a new encrypted version!")
                 dlg.accept()
                 self.refresh_all(silent=True)
 
             def _err(msg: str) -> None:
                 save_btn.setEnabled(True)
-                save_btn.setText("Save as New Version (v2+)")
+                save_btn.setText("Save as New Encrypted Version (v2+)")
                 QMessageBox.warning(dlg, "Studio Error", msg)
 
-            run_bg(
-                self,
-                lambda: self._api_json("POST", f"/api/documents/{doc['doc_uid']}/process", payload, timeout=60.0),
-                _ok,
-                _err,
-            )
+            run_bg(self, lambda: self._api_json("POST", f"/api/documents/{doc['doc_uid']}/process", payload, timeout=60.0), _ok, _err)
 
         save_btn.clicked.connect(_process)
         dlg.exec()
@@ -911,7 +1295,7 @@ class CustomerPortalWindow(QDialog):
         cached = self._cached_bytes_or_none(path)
         if cached is not None:
             Path(save_path).write_bytes(cached)
-            QMessageBox.information(self, "Downloaded", f"Saved from cache to {save_path}")
+            QMessageBox.information(self, "Downloaded", f"Saved to {save_path}")
             return
         self.sync_status_lbl.setText(f"⏳ Downloading {doc.get('title', '')}...")
 
@@ -920,7 +1304,7 @@ class CustomerPortalWindow(QDialog):
             Path(save_path).write_bytes(raw)
 
         def _ok(_res: None) -> None:
-            self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)")
+            self.sync_status_lbl.setText(f"⚡ Encrypted & Synced ({len(self.docs)} docs)")
             QMessageBox.information(self, "Downloaded", f"Saved to {save_path}")
 
         def _err(msg: str) -> None:
@@ -936,25 +1320,21 @@ class CustomerPortalWindow(QDialog):
         if QMessageBox.question(self, "Delete", f"Delete '{doc.get('title', '')}'?") != QMessageBox.Yes:
             return
         self.sync_status_lbl.setText("⏳ Deleting...")
-
-        def _ok(_res: dict) -> None:
-            self.refresh_all(silent=True)
-
-        def _err(msg: str) -> None:
-            self.sync_status_lbl.setText("Delete error")
-            QMessageBox.critical(self, "Delete Failed", msg)
-
-        run_bg(self, lambda: self._api_json("DELETE", f"/api/documents/{doc['doc_uid']}"), _ok, _err)
+        run_bg(
+            self,
+            lambda: self._api_json("DELETE", f"/api/documents/{doc['doc_uid']}"),
+            lambda _res: self.refresh_all(silent=True),
+            lambda msg: QMessageBox.critical(self, "Delete Failed", msg),
+        )
 
     def open_ledger_dialog(self) -> None:
         if self._ledger_data:
             self._show_ledger_dialog(self._ledger_data)
             return
-        self.sync_status_lbl.setText("⏳ Loading ledger...")
         run_bg(
             self,
             lambda: self._api_json("GET", "/api/me/ledger").get("ledger", {}),
-            lambda lg: (self._apply_ledger(lg), self.sync_status_lbl.setText(f"⚡ Cloud Synced ({len(self.docs)} docs)"), self._show_ledger_dialog(lg)),
+            lambda lg: (self._apply_ledger(lg), self._show_ledger_dialog(lg)),
             lambda msg: QMessageBox.warning(self, "Error", msg),
         )
 
@@ -962,7 +1342,6 @@ class CustomerPortalWindow(QDialog):
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Tasks & Payments — {self.customer.get('full_name', '')}")
         dlg.resize(740, 520)
-        dlg.setStyleSheet(STUDIO_QSS)
         lay = QVBoxLayout(dlg)
         kpi = QLabel(
             f"<b>Billed:</b> ₹{lg.get('total_billed', 0)} &nbsp;|&nbsp; "
@@ -972,41 +1351,66 @@ class CustomerPortalWindow(QDialog):
         )
         kpi.setStyleSheet("padding:10px;background:#111c33;border:1px solid #24365a;border-radius:10px;font-size:13px;")
         lay.addWidget(kpi)
-
         lay.addWidget(QLabel("<b>My Tasks</b>"))
         tlist = QListWidget()
         for t in lg.get("tasks", []):
             tlist.addItem(f"[{str(t.get('status', 'pending')).upper()}]  {t.get('title', '')}  —  Due: {t.get('due_date', '—') or '—'}  |  ₹{t.get('total_payable') or t.get('amount') or 0}")
         lay.addWidget(tlist, 1)
-
         lay.addWidget(QLabel("<b>Payment History</b>"))
         plist = QListWidget()
         for p in lg.get("payments", []):
-            plist.addItem(f"₹{p.get('amount', 0)}  •  {p.get('note', 'Payment') or 'Payment'}  —  {p.get('paid_date', '') or p.get('created_at', '')[:10]}")
+            plist.addItem(f"₹{p.get('amount', 0)}  •  {p.get('note', 'Payment') or 'Payment'}  —  {p.get('paid_date', '') or str(p.get('created_at', ''))[:10]}")
         lay.addWidget(plist, 1)
         dlg.exec()
 
-    def open_change_password(self) -> None:
+    def open_security_dialog(self) -> None:
         dlg = QDialog(self)
-        dlg.setWindowTitle("Change Password")
-        form = QFormLayout(dlg)
-        cur = QLineEdit()
-        cur.setEchoMode(QLineEdit.Password)
-        nw = QLineEdit()
-        nw.setEchoMode(QLineEdit.Password)
+        dlg.setWindowTitle("Security, Change Password & Activity Logs")
+        dlg.resize(560, 520)
+        lay = QVBoxLayout(dlg)
+
+        info = QLabel("<b>AES-256-GCM (256-bit)</b> encrypted vault • Changing password automatically revokes all older sessions.")
+        info.setWordWrap(True)
+        info.setStyleSheet("padding:10px;background:#0F172A;border:1px solid #10B981;border-radius:10px;color:#6EE7B7;")
+        lay.addWidget(info)
+
+        form = QFormLayout()
+        cur = QLineEdit(); cur.setEchoMode(QLineEdit.Password)
+        nw = QLineEdit(); nw.setEchoMode(QLineEdit.Password); nw.setPlaceholderText("Min 8 chars (letters + numbers)")
+        lbl_str = QLabel("Strength: —")
+        lbl_str.setStyleSheet("color:#94A3B8;font-size:11px;")
+
+        def _check_pw(s: str) -> None:
+            sc = sum([len(s) >= 8, len(s) >= 12, any(c.islower() for c in s) and any(c.isupper() for c in s), any(c.isdigit() for c in s), any(not c.isalnum() for c in s)])
+            words = ["Very Weak", "Weak", "Fair", "Strong", "Very Strong", "Maximum"]
+            lbl_str.setText(f"Strength: {words[sc] if s else '—'}")
+
+        nw.textChanged.connect(_check_pw)
         form.addRow("Current Password:", cur)
         form.addRow("New Password:", nw)
+        form.addRow("", lbl_str)
         btn = QPushButton("Update Password")
+        btn.setProperty("accent", "cyan")
         form.addRow("", btn)
+        lay.addLayout(form)
+
+        lay.addWidget(QLabel("<b>Recent Security Activity</b>"))
+        act_list = QListWidget()
+        for a in self.recent_activity:
+            act_list.addItem(f"{a.get('created_at', '')[:16]}  •  {a.get('action', '')}  —  {a.get('detail', '')}")
+        lay.addWidget(act_list, 1)
 
         def _upd() -> None:
             payload = {"current_password": cur.text(), "new_password": nw.text()}
             btn.setEnabled(False)
             btn.setText("Updating...")
 
-            def _ok(_res: dict) -> None:
-                QMessageBox.information(dlg, "Updated", "Password updated!")
+            def _ok(res: dict) -> None:
+                if res.get("token"):
+                    self.token = str(res["token"])
+                QMessageBox.information(dlg, "Updated", str(res.get("message", "Password updated!")))
                 dlg.accept()
+                self.refresh_all(silent=True)
 
             def _err(msg: str) -> None:
                 btn.setEnabled(True)
@@ -1017,3 +1421,6 @@ class CustomerPortalWindow(QDialog):
 
         btn.clicked.connect(_upd)
         dlg.exec()
+
+    # Keep backwards-compatible alias
+    open_change_password = open_security_dialog

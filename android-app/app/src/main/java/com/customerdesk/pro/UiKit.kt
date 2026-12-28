@@ -572,7 +572,7 @@ object UiKit {
                 val uid = customer.optString("user_id", "")
                 canvas.drawText("ID: $uid  •  DOB: ${customer.optString("dob", "—").ifBlank { "—" }}", w * 0.06f, h * 0.69f, subP)
                 canvas.drawText("Address: ${customer.optString("address", "—").ifBlank { "—" }}", w * 0.06f, h * 0.79f, subP)
-                canvas.drawText("End-to-End Encrypted Cloud Vault Card", w * 0.06f, h * 0.90f, subP)
+                canvas.drawText("AES-256-GCM Encrypted Cloud Vault", w * 0.06f, h * 0.90f, subP)
             }
         }
     }

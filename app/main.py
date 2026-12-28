@@ -711,35 +711,27 @@ def main() -> int:
     if os.environ.get("CDP_REQUIRE_PORTAL_LOGIN", "1") == "1":
         try:
             from ui_portal_login import PortalLoginDialog
+            from ui_customer_window import CustomerPortalWindow
+            from ui_admin_window import AdminPortalWindow
         except ImportError:
             from app.ui_portal_login import PortalLoginDialog  # type: ignore[no-redef]
-        login_dlg = PortalLoginDialog()
-        if not login_dlg.exec():
-            return 0
-        if login_dlg.role_mode == "customer":
-            try:
-                from ui_customer_window import CustomerPortalWindow
-            except ImportError:
-                from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
-            cust_win = CustomerPortalWindow(
-                login_dlg.url_edit.text().strip(),
-                login_dlg.session_token,
-                login_dlg.user_info,
-            )
-            cust_win.exec()
-            return 0
-        if login_dlg.role_mode == "admin":
-            try:
-                from ui_admin_window import AdminPortalWindow
-            except ImportError:
-                from app.ui_admin_window import AdminPortalWindow  # type: ignore[no-redef]
-            adm_win = AdminPortalWindow(
-                login_dlg.url_edit.text().strip(),
-                login_dlg.session_token,
-                login_dlg.user_info,
-            )
-            adm_win.exec()
-            return 0
+            from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
+            from app.ui_admin_window import AdminPortalWindow  # type: ignore[no-redef]
+
+        while True:
+            login_dlg = PortalLoginDialog()
+            if not login_dlg.exec():
+                return 0
+            portal_url = login_dlg.url_edit.text().strip()
+            if login_dlg.role_mode == "customer":
+                win_portal = CustomerPortalWindow(portal_url, login_dlg.session_token, login_dlg.user_info)
+            elif login_dlg.role_mode == "admin":
+                win_portal = AdminPortalWindow(portal_url, login_dlg.session_token, login_dlg.user_info)
+            else:
+                return 0
+            win_portal.exec()
+            if not getattr(win_portal, "sign_out_requested", False):
+                return 0
 
     win = CustomerDeskWindow(db)
     win.show()

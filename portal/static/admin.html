@@ -17,14 +17,14 @@
         <div class="brand-mark">AD</div>
         <div>
           <h1>Admin <span class="accent">Console</span></h1>
-          <p class="subtitle">Restricted Staff Access &bull; Dual Role Security &bull; v2.7.0</p>
+          <p class="subtitle">Zero-Trust Staff Access &bull; Dual Role Security &bull; v3.0</p>
         </div>
       </div>
 
       <form id="adm-login-form" style="margin-top:24px;display:flex;flex-direction:column;gap:14px">
         <label class="field">
           <span>Admin User ID</span>
-          <input id="adm-uid" type="text" placeholder="ADMIN-1 or ADMIN-2" required autocomplete="username" />
+          <input id="adm-uid" type="text" placeholder="Enter Admin User ID" required autocomplete="username" />
         </label>
         <label class="field">
           <span>Password</span>
@@ -32,10 +32,11 @@
         </label>
         <div id="adm-err" class="alert hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Sign In to Admin Console</button>
+        <button type="button" id="adm-open-recover-btn" class="btn btn-ghost sm">Recover Admin Password</button>
       </form>
       <div class="auth-footer">
         <span class="shield-dot"></span>
-        <span>ADMIN-1: Support &bull; ADMIN-2: Full Owner Access</span>
+        <span>ADMIN-1: Support &bull; ADMIN-2: Full Owner Access (2FA)</span>
       </div>
     </section>
   </main>
@@ -48,15 +49,19 @@
           <strong class="topbar-title">Customer Desk <span class="accent">Admin</span></strong>
           <span class="topbar-sub" id="adm-role-label">Authenticated</span>
         </div>
+        <span class="sec-pill">AES-256-GCM</span>
       </div>
       <div class="topbar-actions">
-        <button id="adm-new-cust-btn" class="btn btn-primary hidden">+ New Customer</button>
-        <button id="adm-manage-btn" class="btn btn-ghost hidden">Manage Admins</button>
-        <button id="adm-trash-btn" class="btn btn-ghost">Trash (30 Days)</button>
-        <button id="adm-logout-btn" class="btn btn-danger-soft">Sign Out</button>
+        <button id="adm-new-cust-btn" class="btn btn-primary sm hidden">+ New Customer</button>
+        <button id="adm-manage-btn" class="btn btn-ghost sm hidden">Manage Admins</button>
+        <button id="adm-trash-btn" class="btn btn-ghost sm">Trash (30 Days)</button>
+        <button id="adm-logout-btn" class="btn btn-danger-soft sm">Sign Out</button>
       </div>
     </header>
 
+    <div id="adm-sec-warnings" class="alert-warn hidden" style="margin-top:14px"></div>
+
+    <!-- Owner Controls (ADMIN-2 ONLY) -->
     <section id="adm-owner-bar" class="panel glass hidden" style="margin-top:16px">
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
         <strong style="margin-right:6px">Theme Manager (ADMIN-2):</strong>
@@ -66,18 +71,33 @@
         <button type="button" class="btn btn-ghost sm" data-theme="royal">Royal</button>
         <button type="button" class="btn btn-ghost sm" data-theme="day">Daylight</button>
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
         <strong style="margin-right:6px">Layout Manager (ADMIN-2):</strong>
         <button type="button" class="btn btn-ghost sm" data-layout="default">Default</button>
         <button type="button" class="btn btn-ghost sm" data-layout="compact">Compact</button>
         <button type="button" class="btn btn-ghost sm" data-layout="stacked">Stacked</button>
         <button type="button" class="btn btn-ghost sm" data-layout="wide">Ultra-Wide</button>
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-        <strong style="margin-right:6px">Document Categories:</strong>
-        <input id="adm-cat-input" type="text" placeholder="New category (e.g. PAN Card)" style="width:220px;background:rgba(2,6,23,0.6);border:1px solid rgba(148,163,184,0.25);border-radius:10px;color:#f1f5f9;padding:8px 12px" />
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:12px 0" />
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+        <strong style="margin-right:6px">Categories (Global):</strong>
+        <input id="adm-cat-input" class="inline-input" type="text" placeholder="New category (e.g. PAN Card)" style="width:220px" />
         <button id="adm-cat-add-btn" class="btn btn-primary sm">Add Category</button>
         <div id="adm-cat-list" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+      </div>
+
+      <!-- ADMIN-2 ONLY: Unlimited Sub-Categories inside Any Category -->
+      <div style="background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.22);border-radius:14px;padding:12px">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <strong>Sub-Categories Inside Category <span class="lock-badge">ADMIN-2 Only • Unlimited</span></strong>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="adm-subcat-parent" class="inline-input" style="width:210px"></select>
+          <input id="adm-subcat-input" class="inline-input" type="text" placeholder="Sub-category (comma-separated allowed)" style="flex:1;min-width:220px" />
+          <button id="adm-subcat-add-btn" class="btn btn-primary sm">+ Add Sub-Category</button>
+        </div>
+        <div id="adm-subcat-list" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px"></div>
       </div>
     </section>
 
@@ -121,7 +141,7 @@
           <h2>Customers &amp; Vaults</h2>
           <p class="muted" id="adm-scope-note">Role-based access enforced by backend.</p>
         </div>
-        <input id="adm-cust-search" type="search" placeholder="Search customer ID, name, phone..." style="min-width:260px;background:rgba(2,6,23,0.6);border:1px solid rgba(148,163,184,0.25);border-radius:10px;color:#f1f5f9;padding:8px 12px" />
+        <input id="adm-cust-search" class="inline-input" type="search" placeholder="Search customer ID, name, phone..." style="max-width:300px" />
       </div>
       <div id="adm-action-err" class="alert hidden" style="margin-top:10px"></div>
       <div id="adm-list" class="doc-list" style="margin-top:14px"></div>
@@ -143,23 +163,42 @@
     </div>
   </div>
 
+  <!-- Admin Recovery Modal -->
+  <div id="adm-recover-modal" class="modal hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <strong>Recover Admin Password</strong>
+        <button id="adm-rec-close" type="button" class="btn btn-ghost sm">Close</button>
+      </div>
+      <form id="adm-rec-form" class="sec-form">
+        <label class="field"><span>Admin ID</span><input id="ar-uid" type="text" placeholder="ADMIN-1 or ADMIN-2" required /></label>
+        <label class="field"><span>Private Recovery Code</span><input id="ar-code" type="password" placeholder="Enter recovery code" required /></label>
+        <label class="field"><span>New Password (min 8 chars)</span><input id="ar-pw" type="password" minlength="8" required /></label>
+        <div id="ar-status" class="upload-status hidden"></div>
+        <button type="submit" class="btn btn-primary">Reset Admin Password</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Manage Admins Modal (ADMIN-2) -->
   <div id="adm-manage-modal" class="modal hidden">
     <div class="modal-card glass">
       <div class="modal-head">
-        <strong>Manage ADMIN-1 / ADMIN-2</strong>
+        <strong>Manage ADMIN-1 / ADMIN-2 Credentials</strong>
         <button id="adm-manage-close" class="btn btn-ghost sm">Close</button>
       </div>
       <form id="adm-manage-form" class="sec-form">
         <label class="field"><span>Target Admin</span><select id="ma-target"><option value="ADMIN-1">ADMIN-1</option><option value="ADMIN-2">ADMIN-2</option></select></label>
-        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-u" type="checkbox" style="width:auto" /><span>Change Username</span></label>
+        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-u" type="checkbox" style="width:auto" /><span>Change Admin Username</span></label>
         <input id="ma-uid" type="text" placeholder="New Admin Username" disabled />
-        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p1" type="checkbox" style="width:auto" /><span>Change Password 1</span></label>
+        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p1" type="checkbox" style="width:auto" /><span>Change Password 1 (min 8 chars)</span></label>
         <input id="ma-p1" type="password" placeholder="New Password 1" disabled />
         <div id="ma-p2-wrap" class="hidden" style="display:flex;flex-direction:column;gap:8px">
-          <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p2" type="checkbox" style="width:auto" /><span>Change Password 2</span></label>
+          <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-p2" type="checkbox" style="width:auto" /><span>Change Password 2 (Master Key)</span></label>
           <input id="ma-p2" type="password" placeholder="New Password 2" disabled />
         </div>
+        <label style="display:flex;gap:8px;align-items:center"><input id="ma-chk-rec" type="checkbox" style="width:auto" /><span>Rotate Recovery Code (min 8 chars)</span></label>
+        <input id="ma-rec" type="text" placeholder="New Private Recovery Code" disabled />
         <div id="ma-status" class="upload-status hidden"></div>
         <button type="submit" class="btn btn-primary">Save Changes</button>
       </form>
@@ -177,7 +216,7 @@
     </div>
   </div>
 
-  <!-- New Customer Modal (ADMIN-2) -->
+  <!-- New Customer Modal -->
   <div id="adm-create-modal" class="modal hidden">
     <div class="modal-card glass">
       <div class="modal-head">
@@ -185,38 +224,44 @@
         <button id="adm-create-close" class="btn btn-ghost sm">Close</button>
       </div>
       <form id="adm-create-form" class="sec-form">
-        <label class="field"><span>User ID</span><input id="ac-uid" type="text" placeholder="e.g. CUST-1003" required /></label>
+        <label class="field"><span>Assign Username / User ID</span><input id="ac-uid" type="text" placeholder="e.g. CUST-1003" required /></label>
         <label class="field"><span>Full Name</span><input id="ac-name" type="text" placeholder="Customer Full Name" required /></label>
-        <label class="field"><span>Phone</span><input id="ac-phone" type="text" placeholder="+91 ..." /></label>
-        <label class="field"><span>Password</span><input id="ac-pw" type="password" placeholder="Min 6 characters" required minlength="6" /></label>
+        <label class="field"><span>Mobile Number</span><input id="ac-phone" type="text" placeholder="+91 ..." /></label>
+        <label class="field"><span>Password</span><input id="ac-pw" type="password" placeholder="Min 8 chars (letters + numbers)" required minlength="8" /></label>
         <div id="ac-err" class="alert hidden"></div>
         <button type="submit" class="btn btn-primary">Create Customer</button>
       </form>
     </div>
   </div>
 
-  <!-- Edit Customer Modal (ADMIN-2) -->
+  <!-- Edit Customer Modal (ADMIN-2 ONLY) -->
   <div id="adm-edit-modal" class="modal hidden">
     <div class="modal-card glass">
       <div class="modal-head">
-        <strong>Edit Customer / Reset Password</strong>
+        <strong>Edit Customer / Assign Username &amp; Password</strong>
         <button id="adm-edit-close" class="btn btn-ghost sm">Close</button>
       </div>
       <form id="adm-edit-form" class="sec-form">
         <input id="ae-cid" type="hidden" />
-        <label class="field"><span>User ID</span><input id="ae-uid" type="text" required /></label>
-        <label class="field"><span>Full Name</span><input id="ae-name" type="text" required /></label>
-        <label class="field"><span>Phone</span><input id="ae-phone" type="text" /></label>
-        <label class="field"><span>Email</span><input id="ae-email" type="text" /></label>
-        <label class="field"><span>Address</span><input id="ae-addr" type="text" /></label>
-        <label class="field"><span>New Password (optional)</span><input id="ae-pw" type="password" placeholder="Leave blank to keep current" /></label>
+        <label class="field"><span>Assign / Change Username (ADMIN-2 Only)</span><input id="ae-uid" type="text" required /></label>
+        <label class="field"><span>Full Name (Constant)</span><input id="ae-name" type="text" required /></label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label class="field"><span>Mobile (Constant)</span><input id="ae-phone" type="text" /></label>
+          <label class="field"><span>DOB (Constant)</span><input id="ae-dob" type="date" /></label>
+        </div>
+        <label class="field"><span>Address (Constant)</span><input id="ae-addr" type="text" /></label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label class="field"><span>Email</span><input id="ae-email" type="email" /></label>
+          <label class="field"><span>Blood Group</span><input id="ae-blood" type="text" /></label>
+        </div>
+        <label class="field"><span>Reset Password (optional, min 8 chars)</span><input id="ae-pw" type="password" placeholder="Leave blank to keep current" /></label>
         <div id="ae-err" class="alert hidden"></div>
         <button type="submit" class="btn btn-primary">Save Changes</button>
       </form>
     </div>
   </div>
 
-  <!-- Unlocked Full Customer Panel Modal (embedded inside /admin) -->
+  <!-- Embedded Full Customer Panel Modal -->
   <div id="cust-docs-modal" class="modal hidden">
     <div class="modal-card glass" style="max-width:96vw;width:1360px;height:92vh;display:flex;flex-direction:column;padding:12px">
       <div class="modal-head" style="margin-bottom:8px">
@@ -246,465 +291,6 @@
     </div>
   </div>
 
-  <script>
-    const $ = (id) => document.getElementById(id);
-    const admState = { admin: null, isOwner: false, customers: [], tasks: [] };
-
-    async function api(url, opts = {}) {
-      const res = await fetch(url, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...opts });
-      const data = await res.json().catch(() => ({ ok: false, error: "Error" }));
-      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-      return data;
-    }
-
-    function showAdmErr(msg) {
-      const el = $("adm-action-err");
-      if (!msg) { el.classList.add("hidden"); return; }
-      el.textContent = msg;
-      el.classList.remove("hidden");
-    }
-
-    function syncCustomerDropdowns() {
-      const custOpts = admState.customers.map((c) => {
-        const opt = document.createElement("option");
-        opt.value = String(c.id);
-        opt.textContent = `${c.full_name} [${c.user_id}]`;
-        return opt;
-      });
-      const atC = $("at-cust"); atC.innerHTML = `<option value="">— Optional Customer —</option>`;
-      const apC = $("ap-cust"); apC.innerHTML = `<option value="">— Select Customer —</option>`;
-      custOpts.forEach((o) => { atC.appendChild(o.cloneNode(true)); apC.appendChild(o); });
-      syncPaymentTasks();
-    }
-
-    function syncPaymentTasks() {
-      const cid = Number($("ap-cust").value || 0);
-      const apT = $("ap-task");
-      apT.innerHTML = `<option value="">General / Account Payment</option>`;
-      for (const t of admState.tasks) {
-        if (!cid || Number(t.customer_id || 0) === cid) {
-          const opt = document.createElement("option");
-          opt.value = t.title;
-          opt.textContent = `${t.title} (₹${t.total_payable || t.amount || 0} • ${t.status || "pending"})`;
-          apT.appendChild(opt);
-        }
-      }
-    }
-
-    function renderCustomers() {
-      const q = ($("adm-cust-search").value || "").trim().toLowerCase();
-      const box = $("adm-list");
-      box.innerHTML = "";
-      const items = admState.customers.filter((c) =>
-        !q || c.full_name.toLowerCase().includes(q) || c.user_id.toLowerCase().includes(q) || (c.phone || "").toLowerCase().includes(q)
-      );
-      if (!items.length) {
-        box.innerHTML = `<div class="empty-state">No customers match filter.</div>`;
-        return;
-      }
-      for (const c of items) {
-        const row = document.createElement("div");
-        row.className = "doc-item";
-        row.innerHTML = `<div class="doc-info"><div class="doc-title"></div><div class="doc-meta"><span class="cat-tag"></span><span>${c.phone || "No phone"}</span><span>${c.doc_count || 0} docs</span></div></div><div class="doc-actions"></div>`;
-        row.querySelector(".doc-title").textContent = c.full_name;
-        row.querySelector(".cat-tag").textContent = c.user_id;
-        const actions = row.querySelector(".doc-actions");
-        if (admState.isOwner) {
-          const editBtn = document.createElement("button");
-          editBtn.className = "btn btn-ghost sm";
-          editBtn.textContent = "Edit / Reset PW";
-          editBtn.onclick = () => {
-            $("ae-cid").value = c.id;
-            $("ae-uid").value = c.user_id;
-            $("ae-name").value = c.full_name;
-            $("ae-phone").value = c.phone || "";
-            $("ae-email").value = c.email || "";
-            $("ae-addr").value = c.address || "";
-            $("ae-pw").value = "";
-            $("ae-err").classList.add("hidden");
-            $("adm-edit-modal").classList.remove("hidden");
-          };
-          const openBtn = document.createElement("button");
-          openBtn.className = "btn btn-primary sm";
-          openBtn.textContent = "Open Vault";
-          openBtn.onclick = async () => {
-            showAdmErr("");
-            try {
-              await api("/api/admin/impersonate", { method: "POST", body: JSON.stringify({ customer_id: c.id }) });
-              $("cust-docs-title").textContent = `${c.full_name} (${c.user_id}) — Full Customer Panel`;
-              $("cust-panel-frame").src = "/";
-              $("cust-docs-modal").classList.remove("hidden");
-            } catch (err) { showAdmErr(err.message); }
-          };
-          const delBtn = document.createElement("button");
-          delBtn.className = "btn btn-danger-soft sm";
-          delBtn.textContent = "Trash";
-          delBtn.onclick = async () => {
-            showAdmErr("");
-            try {
-              await api(`/api/admin/customers/${c.id}/delete`, { method: "POST", body: JSON.stringify({}) });
-              await refreshAdminDashboard();
-            } catch (err) { showAdmErr(err.message); }
-          };
-          actions.append(editBtn, openBtn, delBtn);
-        } else {
-          const unlockBtn = document.createElement("button");
-          unlockBtn.className = "btn btn-primary sm";
-          unlockBtn.textContent = "Unlock";
-          unlockBtn.onclick = () => {
-            $("unlock-uid").value = c.user_id;
-            $("unlock-title").textContent = `Unlock ${c.full_name} (${c.user_id})`;
-            $("unlock-pw").value = "";
-            $("unlock-err").classList.add("hidden");
-            $("unlock-modal").classList.remove("hidden");
-          };
-          const delBtn = document.createElement("button");
-          delBtn.className = "btn btn-danger-soft sm";
-          delBtn.textContent = "Trash";
-          delBtn.onclick = async () => {
-            showAdmErr("");
-            try {
-              await api(`/api/admin/customers/${c.id}/delete`, { method: "POST", body: JSON.stringify({}) });
-              await refreshAdminDashboard();
-            } catch (err) { showAdmErr(err.message); }
-          };
-          actions.append(unlockBtn, delBtn);
-        }
-        box.appendChild(row);
-      }
-    }
-
-    function renderCategories(cats) {
-      const catBox = $("adm-cat-list");
-      catBox.innerHTML = "";
-      for (const cat of cats || []) {
-        const sp = document.createElement("span");
-        sp.className = "cat-tag";
-        sp.textContent = cat;
-        catBox.appendChild(sp);
-      }
-    }
-
-    function applyAdminBootstrap(data, saveCache = false) {
-      admState.customers = data.customers || [];
-      renderCategories(data.categories || []);
-      renderCustomers();
-      renderTasksAndPaymentsData(data.tasks || [], data.payments || [], data.total_amount || 0);
-      syncCustomerDropdowns();
-      if (saveCache && admState.admin) {
-        try {
-          localStorage.setItem(`cdp_admin_boot_${admState.admin.admin_id || "ADMIN"}`, JSON.stringify(data));
-        } catch (_) {}
-      }
-    }
-
-    async function refreshAdminDashboard() {
-      if (admState.admin) {
-        try {
-          const cached = localStorage.getItem(`cdp_admin_boot_${admState.admin.admin_id || "ADMIN"}`);
-          if (cached) applyAdminBootstrap(JSON.parse(cached), false);
-        } catch (_) {}
-      }
-      const boot = await api("/api/admin/bootstrap");
-      applyAdminBootstrap(boot, true);
-    }
-
-    function enterAdminSession(admin) {
-      admState.admin = admin;
-      admState.isOwner = Boolean(admin.is_owner || admin.role === "backup_admin" || admin.admin_id === "ADMIN-2");
-      $("adm-role-label").textContent = `${admin.display_name} (${admin.admin_id} • ${admState.isOwner ? "Owner" : "Support"})`;
-      $("adm-new-cust-btn").classList.remove("hidden");
-      $("adm-manage-btn").classList.toggle("hidden", !admState.isOwner);
-      $("adm-owner-bar").classList.toggle("hidden", !admState.isOwner);
-      $("adm-scope-note").textContent = admState.isOwner
-        ? "Full Owner Access (ADMIN-2): create/edit customers, reset passwords, manage categories & open any vault directly."
-        : "Support Mode (ADMIN-1): create customers, manage tasks/payments, or unlock vaults using customer password.";
-      $("admin-login-view").classList.add("hidden");
-      $("admin-app-view").classList.remove("hidden");
-    }
-
-    $("adm-cust-search").addEventListener("input", renderCustomers);
-    $("ap-cust").addEventListener("change", syncPaymentTasks);
-
-    $("adm-login-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      $("adm-err").classList.add("hidden");
-      try {
-        const res = await api("/api/admin/login", {
-          method: "POST",
-          body: JSON.stringify({ admin_id: $("adm-uid").value.trim(), password: $("adm-pw").value }),
-        });
-        let admin = res.admin;
-        if (res.requires_password2) {
-          admin = await new Promise((resolve, reject) => {
-            $("adm-p2-input").value = "";
-            $("adm-p2-err").classList.add("hidden");
-            $("adm-p2-modal").classList.remove("hidden");
-            $("adm-p2-close").onclick = () => {
-              $("adm-p2-modal").classList.add("hidden");
-              reject(new Error("2nd Master Password verification cancelled."));
-            };
-            $("adm-p2-form").onsubmit = async (ev) => {
-              ev.preventDefault();
-              $("adm-p2-err").classList.add("hidden");
-              try {
-                const vres = await api("/api/admin/verify-p2", {
-                  method: "POST",
-                  body: JSON.stringify({ preauth_token: res.preauth_token, password2: $("adm-p2-input").value }),
-                });
-                $("adm-p2-modal").classList.add("hidden");
-                resolve(vres.admin);
-              } catch (verr) {
-                $("adm-p2-err").textContent = verr.message;
-                $("adm-p2-err").classList.remove("hidden");
-              }
-            };
-          });
-        }
-        enterAdminSession(admin);
-        await refreshAdminDashboard();
-      } catch (err) {
-        $("adm-err").textContent = err.message;
-        $("adm-err").classList.remove("hidden");
-      }
-    });
-    $("cust-docs-close").addEventListener("click", () => {
-      $("cust-panel-frame").src = "";
-      $("cust-docs-modal").classList.add("hidden");
-    });
-    $("unlock-close").addEventListener("click", () => $("unlock-modal").classList.add("hidden"));
-    $("unlock-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      $("unlock-err").classList.add("hidden");
-      try {
-        const res = await api("/api/auth/login", {
-          method: "POST",
-          body: JSON.stringify({ user_id: $("unlock-uid").value, password: $("unlock-pw").value }),
-        });
-        $("unlock-modal").classList.add("hidden");
-        $("cust-docs-title").textContent = `${res.customer.full_name} (${res.customer.user_id}) — Full Customer Panel`;
-        $("cust-panel-frame").src = "/";
-        $("cust-docs-modal").classList.remove("hidden");
-      } catch (err) {
-        $("unlock-err").textContent = err.message;
-        $("unlock-err").classList.remove("hidden");
-      }
-    });
-    $("adm-create-close").addEventListener("click", () => $("adm-create-modal").classList.add("hidden"));
-    $("adm-edit-close").addEventListener("click", () => $("adm-edit-modal").classList.add("hidden"));
-    $("adm-new-cust-btn").addEventListener("click", () => {
-      $("ac-uid").value = ""; $("ac-name").value = ""; $("ac-phone").value = ""; $("ac-pw").value = "";
-      $("ac-err").classList.add("hidden");
-      $("adm-create-modal").classList.remove("hidden");
-    });
-    $("adm-create-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      $("ac-err").classList.add("hidden");
-      try {
-        await api("/api/admin/customers", {
-          method: "POST",
-          body: JSON.stringify({
-            user_id: $("ac-uid").value.trim(),
-            full_name: $("ac-name").value.trim(),
-            phone: $("ac-phone").value.trim(),
-            password: $("ac-pw").value,
-          }),
-        });
-        $("adm-create-modal").classList.add("hidden");
-        await refreshAdminDashboard();
-      } catch (err) {
-        $("ac-err").textContent = err.message;
-        $("ac-err").classList.remove("hidden");
-      }
-    });
-    $("adm-edit-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      $("ae-err").classList.add("hidden");
-      try {
-        await api(`/api/admin/customers/${$("ae-cid").value}`, {
-          method: "PUT",
-          body: JSON.stringify({
-            user_id: $("ae-uid").value.trim(),
-            full_name: $("ae-name").value.trim(),
-            phone: $("ae-phone").value.trim(),
-            email: $("ae-email").value.trim(),
-            address: $("ae-addr").value.trim(),
-            new_password: $("ae-pw").value,
-          }),
-        });
-        $("adm-edit-modal").classList.add("hidden");
-        await refreshAdminDashboard();
-      } catch (err) {
-        $("ae-err").textContent = err.message;
-        $("ae-err").classList.remove("hidden");
-      }
-    });
-    $("adm-cat-add-btn").addEventListener("click", async () => {
-      const name = $("adm-cat-input").value.trim(); if (!name) return;
-      showAdmErr("");
-      try {
-        const r = await api("/api/admin/categories", { method: "POST", body: JSON.stringify({ name }) });
-        $("adm-cat-input").value = "";
-        renderCategories(r.categories || []);
-      } catch (err) { showAdmErr(err.message); }
-    });
-    function renderTasksAndPaymentsData(tasksList, paymentsList, totalAmount) {
-      admState.tasks = tasksList || [];
-      const tl = $("adm-task-list"); tl.innerHTML = "";
-      for (const t of admState.tasks) {
-        const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
-        const custLabel = t.customer_user_id ? ` [${t.customer_user_id}]` : "";
-        const done = t.status === "completed";
-        d.innerHTML = `<div><strong>${t.title}</strong>${custLabel}<div class="muted">${t.due_date || "No date"} &bull; ₹${t.total_payable || t.amount || 0} &bull; ${done ? "COMPLETED" : "PENDING"}</div></div>`;
-        if (!done) {
-          const b = document.createElement("button");
-          b.type = "button"; b.className = "btn btn-ghost sm"; b.textContent = "Complete";
-          b.onclick = async () => { await api(`/api/admin/tasks/${t.id}/complete`, { method: "POST", body: JSON.stringify({}) }); await refreshAdminDashboard(); };
-          d.appendChild(b);
-        }
-        tl.appendChild(d);
-      }
-      const pl = $("adm-pay-list"); pl.innerHTML = "";
-      $("adm-total-money").textContent = `₹${Number(totalAmount || 0).toFixed(2)}`;
-      for (const p of paymentsList || []) {
-        const d = document.createElement("div"); d.className = "doc-item"; d.style.padding = "8px 12px";
-        const custLabel = p.customer_user_id ? ` [${p.customer_user_id}]` : "";
-        d.innerHTML = `<span><strong>₹${p.amount}</strong>${custLabel} &middot; ${p.note || "Payment"}</span><span class="muted">${p.paid_date || ""}</span>`;
-        pl.appendChild(d);
-      }
-      syncPaymentTasks();
-    }
-    async function loadTasksAndPayments() {
-      const [tr, pr] = await Promise.all([api("/api/admin/tasks"), api("/api/admin/payments")]);
-      renderTasksAndPaymentsData(tr.tasks || [], pr.payments || [], pr.total_amount || 0);
-    }
-    $("adm-task-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      await api("/api/admin/tasks", {
-        method: "POST",
-        body: JSON.stringify({
-          customer_id: $("at-cust").value || null,
-          title: $("at-title").value.trim(),
-          due_date: $("at-date").value,
-          amount: Number($("at-amt").value || 0),
-          discount: Number($("at-disc").value || 0),
-          gst_pct: Number($("at-gst").value || 0),
-        }),
-      });
-      $("at-title").value = ""; $("at-amt").value = ""; $("at-disc").value = ""; $("at-gst").value = "";
-      await loadTasksAndPayments();
-    });
-    $("adm-pay-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const tNote = $("ap-task").value ? `[${$("ap-task").value}] ` : "";
-      await api("/api/admin/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          customer_id: $("ap-cust").value || null,
-          amount: Number($("ap-amt").value || 0),
-          paid_date: $("ap-date").value,
-          note: `${tNote}${$("ap-note").value.trim()}`.trim(),
-        }),
-      });
-      $("ap-amt").value = ""; $("ap-note").value = "";
-      await loadTasksAndPayments();
-    });
-
-    document.querySelectorAll("[data-layout]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const l = btn.getAttribute("data-layout");
-        document.body.classList.remove("layout-compact", "layout-stacked", "layout-wide");
-        if (l !== "default") document.body.classList.add(`layout-${l}`);
-        localStorage.setItem("cdp_layout", l);
-      });
-    });
-
-    document.querySelectorAll("[data-theme]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const t = btn.getAttribute("data-theme");
-        document.body.classList.remove("day-mode", "theme-ocean", "theme-emerald", "theme-royal");
-        if (t === "day") document.body.classList.add("day-mode");
-        else if (t === "ocean") document.body.classList.add("theme-ocean");
-        else if (t === "emerald") document.body.classList.add("theme-emerald");
-        else if (t === "royal") document.body.classList.add("theme-royal");
-      });
-    });
-
-    $("adm-manage-btn").addEventListener("click", () => {
-      $("ma-status").classList.add("hidden");
-      $("adm-manage-modal").classList.remove("hidden");
-    });
-    $("adm-manage-close").addEventListener("click", () => $("adm-manage-modal").classList.add("hidden"));
-    $("ma-target").addEventListener("change", (e) => {
-      $("ma-p2-wrap").classList.toggle("hidden", e.target.value !== "ADMIN-2");
-    });
-    $("ma-chk-u").addEventListener("change", (e) => { $("ma-uid").disabled = !e.target.checked; });
-    $("ma-chk-p1").addEventListener("change", (e) => { $("ma-p1").disabled = !e.target.checked; });
-    $("ma-chk-p2").addEventListener("change", (e) => { $("ma-p2").disabled = !e.target.checked; });
-    $("adm-manage-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const st = $("ma-status");
-      st.classList.add("hidden");
-      try {
-        await api("/api/admin/manage-admins", {
-          method: "POST",
-          body: JSON.stringify({
-            target_admin_id: $("ma-target").value,
-            new_admin_id: $("ma-chk-u").checked ? $("ma-uid").value.trim() : null,
-            new_password: $("ma-chk-p1").checked ? $("ma-p1").value : null,
-            new_password2: $("ma-chk-p2").checked ? $("ma-p2").value : null,
-          }),
-        });
-        st.textContent = "Updated successfully!";
-        st.classList.remove("err");
-        st.classList.remove("hidden");
-      } catch (err) {
-        st.textContent = err.message;
-        st.classList.add("err");
-        st.classList.remove("hidden");
-      }
-    });
-
-    $("adm-trash-close").addEventListener("click", () => $("adm-trash-modal").classList.add("hidden"));
-    $("adm-trash-btn").addEventListener("click", async () => {
-      const data = await api("/api/admin/customers/trash");
-      const box = $("adm-trash-list");
-      box.innerHTML = "";
-      const list = data.customers || [];
-      if (!list.length) {
-        box.innerHTML = `<div class="empty-state">Trash is empty.</div>`;
-      } else {
-        for (const c of list) {
-          const row = document.createElement("div");
-          row.className = "doc-item";
-          row.innerHTML = `<div class="doc-info"><div class="doc-title">${c.full_name}</div><div class="doc-meta"><span class="cat-tag">${c.user_id}</span><span>Deleted: ${(c.deleted_at || "").slice(0,10)}</span></div></div><button class="btn btn-primary sm">Restore</button>`;
-          row.querySelector("button").onclick = async () => {
-            await api(`/api/admin/customers/${c.id}/restore`, { method: "POST", body: JSON.stringify({}) });
-            row.remove();
-            await refreshAdminDashboard();
-          };
-          box.appendChild(row);
-        }
-      }
-      $("adm-trash-modal").classList.remove("hidden");
-    });
-
-    $("adm-logout-btn").addEventListener("click", async () => {
-      await api("/api/admin/logout", { method: "POST" }).catch(() => {});
-      $("admin-app-view").classList.add("hidden");
-      $("admin-login-view").classList.remove("hidden");
-    });
-
-    // Auto-resume existing Admin session cookie on page refresh (7-day TTL)
-    (async () => {
-      try {
-        const me = await api("/api/admin/me");
-        if (me && me.ok && me.admin) {
-          enterAdminSession(me.admin);
-          await refreshAdminDashboard();
-        }
-      } catch (_) {}
-    })();
-  </script>
+  <script src="/admin.js"></script>
 </body>
 </html>

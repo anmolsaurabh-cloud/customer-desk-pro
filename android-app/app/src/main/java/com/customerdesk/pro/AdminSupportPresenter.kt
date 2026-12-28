@@ -63,6 +63,8 @@ class AdminSupportPresenter(
 
     private var customers: List<JSONObject> = emptyList()
     private var categories: List<String> = listOf("ID Proof", "Education", "Finance", "General")
+    private var subCategories: Map<String, List<String>> = emptyMap()
+    private var securityWarnings: List<String> = emptyList()
     private var tasks: List<JSONObject> = emptyList()
     private var payments: List<JSONObject> = emptyList()
     private var totalCollection = 0.0
@@ -113,7 +115,7 @@ class AdminSupportPresenter(
             })
             addView(TextView(context).apply {
                 val roleLbl = if (isOwner) "Master Owner" else "Support Staff"
-                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v2.7.0"
+                text = "${admin.optString("admin_id", "ADMIN")} • $roleLbl • v3.0"
                 textSize = 11.5f
                 setTextColor(if (isOwner) p.emerald else p.cyan)
                 maxLines = 1
@@ -146,7 +148,7 @@ class AdminSupportPresenter(
             setPadding(d(14), d(5), d(14), d(5))
             addView(TextView(context).apply {
                 text = if (isOwner) {
-                    "ADMIN-2 OWNER  •  Direct Vault, Edit/Reset PW, Categories & Admin Manager"
+                    "ADMIN-2 OWNER  •  Vault, Username/PW, Categories, Sub-Categories & Admin Security"
                 } else {
                     "ADMIN-1 SUPPORT  •  New Customer, Password-Gated Unlock, Tasks & Payments"
                 }
@@ -200,6 +202,21 @@ class AdminSupportPresenter(
         val pArr = res.optJSONArray("payments") ?: JSONArray()
         payments = (0 until pArr.length()).map { pArr.getJSONObject(it) }
         totalCollection = res.optDouble("total_amount", 0.0)
+        val subObj = res.optJSONObject("sub_categories")
+        if (subObj != null) {
+            val map = linkedMapOf<String, List<String>>()
+            val keys = subObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val arr = subObj.optJSONArray(k) ?: JSONArray()
+                map[k] = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            }
+            subCategories = map
+        }
+        val warnArr = res.optJSONArray("security_warnings")
+        securityWarnings = if (warnArr != null) {
+            (0 until warnArr.length()).mapNotNull { warnArr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } else emptyList()
     }
 
     private fun loadCachedFirst() {
@@ -250,6 +267,34 @@ class AdminSupportPresenter(
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(d(14), d(12), d(14), d(24))
+        }
+
+        if (isOwner && securityWarnings.isNotEmpty()) {
+            val warnCard = UiKit.card(context, p, 14).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(10) }
+            }
+            val wCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(d(14), d(10), d(14), d(10))
+                setBackgroundColor(Color.argb(28, 251, 191, 36))
+            }
+            wCol.addView(TextView(context).apply {
+                text = "Security Hardening Notice"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(p.amber)
+            })
+            wCol.addView(TextView(context).apply {
+                text = securityWarnings.joinToString("\n• ", prefix = "• ")
+                textSize = 11.5f
+                setTextColor(p.text)
+                setPadding(0, d(3), 0, 0)
+            })
+            warnCard.addView(wCol)
+            col.addView(warnCard)
         }
 
         val pendingCount = tasks.count { it.optString("status") != "completed" }
@@ -545,7 +590,7 @@ class AdminSupportPresenter(
         val (phTil, phEd) = UiKit.inputBox(context, p, "Phone")
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email")
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address")
-        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Password (min 6 chars)", password = true)
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Password (min 8 chars, mixed types)", password = true)
         listOf(uTil, nTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
 
         MaterialAlertDialogBuilder(context)
@@ -583,16 +628,18 @@ class AdminSupportPresenter(
             setBackgroundColor(p.card)
             setPadding(d(18), d(12), d(18), d(4))
         }
-        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID", cust.optString("user_id"))
+        val (uTil, uEd) = UiKit.inputBox(context, p, "User ID (ADMIN-2 Assigned)", cust.optString("user_id"))
         val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name", cust.optString("full_name"))
         val (phTil, phEd) = UiKit.inputBox(context, p, "Phone", cust.optString("phone"))
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email", cust.optString("email"))
+        val (dobTil, dobEd) = UiKit.inputBox(context, p, "Date of Birth (YYYY-MM-DD)", cust.optString("dob"))
+        val (bgTil, bgEd) = UiKit.inputBox(context, p, "Blood Group", cust.optString("blood_group"))
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address", cust.optString("address"))
-        val (pwTil, pwEd) = UiKit.inputBox(context, p, "New Password (optional)", password = true)
-        listOf(uTil, nTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "New Password (optional, min 8 chars)", password = true)
+        listOf(uTil, nTil, phTil, emTil, dobTil, bgTil, adTil, pwTil).forEach { col.addView(it) }
 
         MaterialAlertDialogBuilder(context)
-            .setTitle("Edit / Reset Password")
+            .setTitle("Edit / Assign Username / Reset PW")
             .setView(ScrollView(context).apply { addView(col) })
             .setPositiveButton("Save Changes") { _, _ ->
                 scope.launch {
@@ -606,6 +653,8 @@ class AdminSupportPresenter(
                                 emEd.text?.toString().orEmpty(),
                                 adEd.text?.toString().orEmpty(),
                                 pwEd.text?.toString().orEmpty(),
+                                dobEd.text?.toString()?.trim(),
+                                bgEd.text?.toString()?.trim(),
                             )
                         }
                         toast("Customer updated!")
@@ -1017,7 +1066,8 @@ class AdminSupportPresenter(
                 setOnClickListener { openManageAdminsDialog() }
             })
             oCol.addView(TextView(context).apply {
-                text = "Document Categories: ${categories.joinToString(", ")}"
+                val subCount = subCategories.values.sumOf { it.size }
+                text = "Categories: ${categories.joinToString(", ")}\nSub-Categories configured: $subCount"
                 textSize = 12.5f
                 setTextColor(p.muted)
                 setPadding(0, 0, 0, d(8))
@@ -1026,8 +1076,15 @@ class AdminSupportPresenter(
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                )
+                ).apply { bottomMargin = d(8) }
                 setOnClickListener { openAddCategoryDialog() }
+            })
+            oCol.addView(UiKit.pillBtn(context, "Manage Sub-Categories (Unlimited)", p.emerald).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                setOnClickListener { openManageSubCategoriesDialog() }
             })
             ownerCard.addView(oCol)
             col.addView(ownerCard)
@@ -1093,7 +1150,7 @@ class AdminSupportPresenter(
             ).apply { bottomMargin = d(8) }
             setOnClickListener { requestStorageAndCameraPerms() }
         })
-        sCol.addView(UiKit.pillBtn(context, "Check App Update (GitHub v2.7.0)", p.indigo).apply {
+        sCol.addView(UiKit.pillBtn(context, "Check App Update (GitHub v3.0.0)", p.indigo).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1101,9 +1158,9 @@ class AdminSupportPresenter(
             setOnClickListener {
                 scope.launch {
                     try {
-                        val found = withContext(Dispatchers.IO) { api.checkLatestApkRelease("2.7.0") }
+                        val found = withContext(Dispatchers.IO) { api.checkLatestApkRelease("3.0.0") }
                         if (found == null) {
-                            toast("You are already on the latest Android release (v2.7.0)")
+                            toast("You are already on the latest Android release (v3.0.0)")
                         } else {
                             val (tag, dlUrl) = found
                             toast("Downloading $tag APK...")
@@ -1163,6 +1220,126 @@ class AdminSupportPresenter(
             .show()
     }
 
+    private fun openManageSubCategoriesDialog() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val catNames = categories.ifEmpty { listOf("ID Proof", "Education", "Finance", "General") }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(16), d(12), d(16), d(8))
+        }
+        col.addView(TextView(context).apply {
+            text = "Only ADMIN-2 can add or delete unlimited sub-categories inside any category."
+            textSize = 12f
+            setTextColor(p.muted)
+            setPadding(0, 0, 0, d(8))
+        })
+        val cSpin = Spinner(context).apply {
+            adapter = UiKit.spinnerAdapter(context, p, catNames)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(8) }
+        }
+        col.addView(cSpin)
+
+        val listWrap = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(listWrap)
+
+        fun renderSubList() {
+            listWrap.removeAllViews()
+            val selectedCat = catNames.getOrNull(cSpin.selectedItemPosition) ?: "General"
+            val subs = subCategories[selectedCat].orEmpty()
+            if (subs.isEmpty()) {
+                listWrap.addView(TextView(context).apply {
+                    text = "No sub-categories yet under $selectedCat."
+                    textSize = 12f
+                    setTextColor(p.muted)
+                    setPadding(0, d(4), 0, d(8))
+                })
+            } else {
+                subs.forEach { subName ->
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, d(4), 0, d(4))
+                    }
+                    row.addView(TextView(context).apply {
+                        text = "• $subName"
+                        textSize = 13f
+                        setTextColor(p.text)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    row.addView(UiKit.pillBtn(context, "Delete", p.rose, Color.WHITE, compact = true).apply {
+                        setOnClickListener {
+                            scope.launch {
+                                try {
+                                    subCategories = withContext(Dispatchers.IO) {
+                                        api.adminDeleteSubCategory(selectedCat, subName)
+                                    }
+                                    toast("Deleted $subName")
+                                    renderSubList()
+                                    renderTab()
+                                } catch (ex: Exception) {
+                                    toast("Delete failed: ${ex.message}")
+                                }
+                            }
+                        }
+                    })
+                    listWrap.addView(row)
+                }
+            }
+        }
+
+        cSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                renderSubList()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        val (sTil, sEd) = UiKit.inputBox(context, p, "Add Sub-Categories (comma-separated, unlimited)")
+        col.addView(sTil)
+        col.addView(UiKit.pillBtn(context, "+ Add Sub-Categories", p.emerald).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = d(4) }
+            setOnClickListener {
+                val selectedCat = catNames.getOrNull(cSpin.selectedItemPosition) ?: "General"
+                val items = sEd.text?.toString().orEmpty()
+                    .split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (items.isEmpty()) {
+                    toast("Enter at least one sub-category name")
+                    return@setOnClickListener
+                }
+                scope.launch {
+                    try {
+                        subCategories = withContext(Dispatchers.IO) {
+                            api.adminAddSubCategories(selectedCat, items)
+                        }
+                        sEd.setText("")
+                        toast("Added ${items.size} sub-categories under $selectedCat!")
+                        renderSubList()
+                        renderTab()
+                    } catch (ex: Exception) {
+                        toast("Add failed: ${ex.message}")
+                    }
+                }
+            }
+        })
+
+        renderSubList()
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Sub-Categories Manager (ADMIN-2)")
+            .setView(ScrollView(context).apply { addView(col) })
+            .setPositiveButton("Done", null)
+            .show()
+    }
+
     private fun openManageAdminsDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
@@ -1186,12 +1363,15 @@ class AdminSupportPresenter(
         val chkP1 = CheckBox(context).apply { text = "Change Password 1"; setTextColor(p.text) }
         val (p1Til, p1Ed) = UiKit.inputBox(context, p, "New Password 1", password = true)
         val chkP2 = CheckBox(context).apply { text = "Change Password 2 (Master Key)"; setTextColor(p.text) }
-        val (p2Til, p2Ed) = UiKit.inputBox(context, p, "New Password 2 (Master Key)", password = true)
+        val (p2Til, p2Ed) = UiKit.inputBox(context, p, "New Password 2 (Master Key, min 8 chars)", password = true)
+        val chkRec = CheckBox(context).apply { text = "Rotate Recovery Code (min 10 chars)"; setTextColor(p.text) }
+        val (recTil, recEd) = UiKit.inputBox(context, p, "New Recovery Code")
 
-        uTil.isEnabled = false; p1Til.isEnabled = false; p2Til.isEnabled = false
+        uTil.isEnabled = false; p1Til.isEnabled = false; p2Til.isEnabled = false; recTil.isEnabled = false
         chkU.setOnCheckedChangeListener { _, checked -> uTil.isEnabled = checked }
         chkP1.setOnCheckedChangeListener { _, checked -> p1Til.isEnabled = checked }
         chkP2.setOnCheckedChangeListener { _, checked -> p2Til.isEnabled = checked }
+        chkRec.setOnCheckedChangeListener { _, checked -> recTil.isEnabled = checked }
 
         tSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
@@ -1203,7 +1383,7 @@ class AdminSupportPresenter(
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        listOf(chkU, uTil, chkP1, p1Til, chkP2, p2Til).forEach { col.addView(it) }
+        listOf(chkU, uTil, chkP1, p1Til, chkP2, p2Til, chkRec, recTil).forEach { col.addView(it) }
 
         MaterialAlertDialogBuilder(context)
             .setTitle("Manage ADMIN-1 / ADMIN-2")
@@ -1218,9 +1398,11 @@ class AdminSupportPresenter(
                                 newAdminId = if (chkU.isChecked) uEd.text?.toString() else null,
                                 newPassword = if (chkP1.isChecked) p1Ed.text?.toString() else null,
                                 newPassword2 = if (chkP2.isChecked) p2Ed.text?.toString() else null,
+                                newRecoveryCode = if (chkRec.isChecked) recEd.text?.toString() else null,
                             )
                         }
                         toast("$target updated successfully!")
+                        refreshAll(showToast = false, force = true)
                     } catch (ex: Exception) {
                         toast("Update failed: ${ex.message}")
                     }

@@ -56,7 +56,7 @@ class CloudAndUpdaterDialog(QDialog):
         rec_form = QFormLayout(rec_box)
         self.rec_admin_id = QLineEdit("ADMIN-1")
         self.rec_code = QLineEdit()
-        self.rec_code.setPlaceholderText("Recovery code (e.g. REC-ALPHA-2026)")
+        self.rec_code.setPlaceholderText("Private recovery code")
         self.rec_new_pw = QLineEdit()
         self.rec_new_pw.setEchoMode(QLineEdit.Password)
         self.rec_new_pw.setPlaceholderText("New password (min 6 chars)")

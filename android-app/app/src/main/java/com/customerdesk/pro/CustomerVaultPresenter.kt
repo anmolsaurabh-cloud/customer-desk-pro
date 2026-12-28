@@ -72,11 +72,13 @@ class CustomerVaultPresenter(
     private var currentTab = 0 // 0=Vault, 1=Card, 2=Studio, 3=Billing
     private var docs: List<JSONObject> = emptyList()
     private var categories: List<String> = listOf("ID Proof", "Education", "Finance", "General")
+    private var subCategories: Map<String, List<String>> = emptyMap()
     private var ledger: JSONObject = JSONObject()
     private var recentActivity: List<JSONObject> = emptyList()
 
     private var searchQuery = ""
     private var selectedCat = "ALL"
+    private var selectedSubCat = "ALL"
     private var sortMode = 0 // 0=Newest, 1=Name, 2=Category, 3=Size
     private val expandedFolders = mutableSetOf<String>()
     private val unlockedFolders = mutableSetOf<String>()
@@ -185,7 +187,7 @@ class CustomerVaultPresenter(
         }
         syncStrip.addView(syncBadge)
         syncStrip.addView(TextView(context).apply {
-            text = "AES-CTR • v2.7.0"
+            text = "AES-256-GCM • v3.0"
             textSize = 10.5f
             setTextColor(p.muted)
         })
@@ -256,6 +258,16 @@ class CustomerVaultPresenter(
         cache.loadJsonArray("categories_all")?.let { arr ->
             val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
             if (list.isNotEmpty()) categories = list
+        }
+        cache.loadJsonObject("sub_categories_all")?.let { obj ->
+            val map = linkedMapOf<String, List<String>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val arr = obj.optJSONArray(k) ?: continue
+                map[k] = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            }
+            subCategories = map
         }
         // Expand first couple folders by default for instant browsing
         allKnownFolders().take(3).forEach { expandedFolders.add(it) }
@@ -346,6 +358,19 @@ class CustomerVaultPresenter(
                 categories = cats.ifEmpty { categories }
                 cache.saveJsonArray("categories_all", JSONArray(categories))
 
+                val subObj = boot.optJSONObject("sub_categories")
+                if (subObj != null) {
+                    val map = linkedMapOf<String, List<String>>()
+                    val keys = subObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val arr = subObj.optJSONArray(k) ?: continue
+                        map[k] = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                    }
+                    subCategories = map
+                    cache.saveJsonObject("sub_categories_all", subObj)
+                }
+
                 val lg = boot.optJSONObject("ledger") ?: JSONObject()
                 ledger = lg
                 cache.saveJsonObject("ledger_${userIdKey()}", lg)
@@ -392,6 +417,11 @@ class CustomerVaultPresenter(
         return set.toList()
     }
 
+    private fun subCatsFor(category: String): List<String> {
+        val key = subCategories.keys.firstOrNull { it.equals(category, ignoreCase = true) } ?: return emptyList()
+        return subCategories[key].orEmpty()
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // TAB 1: VAULT (Search, Folders + Password Locks, Upload, View, Edit)
     // ══════════════════════════════════════════════════════════════════════════
@@ -428,17 +458,29 @@ class CustomerVaultPresenter(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { requestCameraCapture { name, bytes -> openUploadConfirmDialog(name, bytes) } }
         })
-        val rowB = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val rowB = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(6) }
+        }
         rowB.addView(UiKit.pillBtn(context, "Pick Gallery", p.emerald, Color.WHITE, compact = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(6) }
             setOnClickListener { requestGalleryPick { name, bytes -> openUploadConfirmDialog(name, bytes) } }
         })
-        rowB.addView(UiKit.pillBtn(context, "+ New Folder", p.amber, Color.WHITE, compact = true).apply {
+        rowB.addView(UiKit.pillBtn(context, "+ Category", p.amber, Color.WHITE, compact = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { openNewFolderDialog() }
         })
+        val rowC = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        rowC.addView(UiKit.pillBtn(context, "Delete Category", p.cardAlt, p.rose, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { openDeleteCategoryDialog() }
+        })
         actGrid.addView(rowA)
         actGrid.addView(rowB)
+        actGrid.addView(rowC)
         col.addView(actGrid)
 
         // Search + Sort Row
@@ -508,13 +550,50 @@ class CustomerVaultPresenter(
                 chipBackgroundColor = csl
                 setOnClickListener {
                     selectedCat = cat
-                    renderDocFoldersOnly(col, docsListSlotIndex = col.childCount - 1)
+                    selectedSubCat = "ALL"
+                    renderCurrentTab()
                 }
             }
             chipGroup.addView(ch)
         }
         chipScroll.addView(chipGroup)
         col.addView(chipScroll)
+
+        // Sub-Category Filter Chips (when active category has ADMIN-2 sub-categories)
+        val activeSubs = if (selectedCat != "ALL") subCatsFor(selectedCat) else emptyList()
+        if (activeSubs.isNotEmpty()) {
+            val subScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(10) }
+            }
+            val subGroup = ChipGroup(context).apply { isSingleSelection = true }
+            for (sc in listOf("ALL") + activeSubs) {
+                val csl = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(p.cyan, p.cardAlt),
+                )
+                val txtCsl = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(Color.WHITE, p.text),
+                )
+                subGroup.addView(Chip(context).apply {
+                    text = if (sc == "ALL") "All Sub-Cats" else sc
+                    isCheckable = true
+                    isChecked = selectedSubCat == sc
+                    setTextColor(txtCsl)
+                    chipBackgroundColor = csl
+                    setOnClickListener {
+                        selectedSubCat = sc
+                        renderDocFoldersOnly(col, docsListSlotIndex = col.childCount - 1)
+                    }
+                })
+            }
+            subScroll.addView(subGroup)
+            col.addView(subScroll)
+        }
 
         // Documents Container
         val docsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -538,13 +617,15 @@ class CustomerVaultPresenter(
 
         var filtered = docs.filter { doc ->
             val cat = doc.optString("category", "General")
+            val sub = doc.optString("sub_category", "")
             val catMatch = selectedCat == "ALL" || cat.equals(selectedCat, ignoreCase = true)
+            val subMatch = selectedSubCat == "ALL" || sub.equals(selectedSubCat, ignoreCase = true)
             val qMatch = q.isEmpty() ||
                 doc.optString("title").lowercase().contains(q) ||
                 doc.optString("doc_uid").lowercase().contains(q) ||
-                doc.optString("sub_category").lowercase().contains(q) ||
+                sub.lowercase().contains(q) ||
                 cat.lowercase().contains(q)
-            catMatch && qMatch
+            catMatch && subMatch && qMatch
         }
         filtered = when (sortMode) {
             1 -> filtered.sortedBy { it.optString("title").lowercase() }
@@ -723,23 +804,72 @@ class CustomerVaultPresenter(
             setBackgroundColor(p.card)
             setPadding(d(18), d(12), d(18), d(4))
         }
-        val (nameTil, nameEd) = UiKit.inputBox(context, p, "Folder Name (e.g. Passport, Tax)")
-        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Optional Folder Lock Password", password = true)
+        val (nameTil, nameEd) = UiKit.inputBox(context, p, "Category Name (e.g. Property, Tax)")
+        val (pwTil, pwEd) = UiKit.inputBox(context, p, "Optional Local Folder Lock Password", password = true)
         box.addView(nameTil)
         box.addView(pwTil)
 
         MaterialAlertDialogBuilder(context)
-            .setTitle("Create Folder")
+            .setTitle("Add Category")
             .setView(box)
             .setPositiveButton("Create") { _, _ ->
                 val fn = nameEd.text?.toString()?.trim().orEmpty()
-                if (fn.isNotEmpty()) {
-                    cache.addCustomFolder(userIdKey(), fn, pwEd.text?.toString())
-                    expandedFolders.add(fn)
-                    unlockedFolders.add(fn)
-                    renderCurrentTab()
-                    toast("Folder '$fn' created")
+                if (fn.isEmpty()) return@setPositiveButton
+                val pw = pwEd.text?.toString()
+                scope.launch {
+                    try {
+                        val (cats, subs) = withContext(Dispatchers.IO) { api.addCustomerCategory(fn) }
+                        if (cats.isNotEmpty()) categories = cats
+                        if (subs.isNotEmpty()) subCategories = subs
+                        cache.saveJsonArray("categories_all", JSONArray(categories))
+                        if (!pw.isNullOrBlank()) cache.addCustomFolder(userIdKey(), fn, pw)
+                        expandedFolders.add(fn)
+                        unlockedFolders.add(fn)
+                        renderCurrentTab()
+                        toast("Category '$fn' added")
+                    } catch (ex: Exception) {
+                        toast("Category error: ${ex.message}")
+                    }
                 }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openDeleteCategoryDialog() {
+        val deletable = categories.filter { !it.equals("General", ignoreCase = true) }
+        if (deletable.isEmpty()) {
+            toast("Only custom categories can be deleted ('General' is protected).")
+            return
+        }
+        val arr = deletable.toTypedArray()
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Delete Category (Docs move to General)")
+            .setItems(arr) { _, idx ->
+                val target = arr[idx]
+                MaterialAlertDialogBuilder(context)
+                    .setTitle("Delete '$target'?")
+                    .setMessage("Any documents inside '$target' will move safely to 'General'.")
+                    .setPositiveButton("Delete") { _, _ ->
+                        scope.launch {
+                            try {
+                                val (cats, subs) = withContext(Dispatchers.IO) { api.deleteCustomerCategory(target) }
+                                if (cats.isNotEmpty()) categories = cats
+                                subCategories = subs
+                                if (selectedCat.equals(target, ignoreCase = true)) {
+                                    selectedCat = "ALL"
+                                    selectedSubCat = "ALL"
+                                }
+                                cache.saveJsonArray("categories_all", JSONArray(categories))
+                                toast("Deleted category '$target'")
+                                refreshAll(showToast = false, force = true)
+                            } catch (ex: Exception) {
+                                toast("Delete failed: ${ex.message}")
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -792,12 +922,31 @@ class CustomerVaultPresenter(
             ).apply { bottomMargin = d(10) }
         }
         col.addView(catSpin)
-        val (sTil, sEd) = UiKit.inputBox(context, p, "Sub-Category (optional)")
+
+        val subSpin = Spinner(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(10) }
+        }
+        var activeSubOpts = listOf("— Sub-Category (optional) —")
+        fun syncUploadSubSpin() {
+            val chosen = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+            val subs = subCatsFor(chosen)
+            activeSubOpts = listOf(if (subs.isEmpty()) "— No Sub-Categories —" else "— Sub-Category (optional) —") + subs
+            subSpin.adapter = UiKit.spinnerAdapter(context, p, activeSubOpts)
+        }
+        catSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = syncUploadSubSpin()
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        syncUploadSubSpin()
+        col.addView(subSpin)
+
         val (iTil, iEd) = UiKit.inputBox(context, p, "Issue Date (YYYY-MM-DD)")
         val (eTil, eEd) = UiKit.inputBox(context, p, "Expiry Date (YYYY-MM-DD)")
         iEd.setOnClickListener { showDatePicker(iEd) }
         eEd.setOnClickListener { showDatePicker(eEd) }
-        col.addView(sTil)
         col.addView(iTil)
         col.addView(eTil)
 
@@ -806,6 +955,7 @@ class CustomerVaultPresenter(
             .setView(ScrollView(context).apply { addView(col) })
             .setPositiveButton("Upload") { _, _ ->
                 val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                val subCat = if (subSpin.selectedItemPosition > 0) activeSubOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
                 val docTitle = tEd.text?.toString()?.trim().orEmpty().ifBlank { defaultTitle }
                 toast("Encrypting & uploading...")
                 scope.launch {
@@ -816,7 +966,7 @@ class CustomerVaultPresenter(
                                 title = docTitle,
                                 category = cat,
                                 bytes = bytes,
-                                subCategory = sEd.text?.toString()?.trim().orEmpty(),
+                                subCategory = subCat,
                                 issueDate = iEd.text?.toString()?.trim().orEmpty(),
                                 expiryDate = eEd.text?.toString()?.trim().orEmpty(),
                             )
@@ -856,12 +1006,39 @@ class CustomerVaultPresenter(
             ).apply { bottomMargin = d(10) }
         }
         col.addView(catSpin)
-        val (sTil, sEd) = UiKit.inputBox(context, p, "Sub-Category", doc.optString("sub_category"))
+
+        val subSpin = Spinner(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(10) }
+        }
+        val curSub = doc.optString("sub_category")
+        var subOpts = listOf("— Optional —")
+        fun syncEditSubs(initial: Boolean = false) {
+            val chosen = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+            val list = subCatsFor(chosen).toMutableList()
+            if (initial && curSub.isNotBlank() && list.none { it.equals(curSub, ignoreCase = true) }) {
+                list.add(curSub)
+            }
+            subOpts = listOf("— Optional —") + list
+            subSpin.adapter = UiKit.spinnerAdapter(context, p, subOpts)
+            if (initial && curSub.isNotBlank()) {
+                val si = subOpts.indexOfFirst { it.equals(curSub, ignoreCase = true) }
+                if (si > 0) subSpin.setSelection(si)
+            }
+        }
+        catSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) = syncEditSubs(false)
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        syncEditSubs(true)
+        col.addView(subSpin)
+
         val (iTil, iEd) = UiKit.inputBox(context, p, "Issue Date (YYYY-MM-DD)", doc.optString("issue_date"))
         val (eTil, eEd) = UiKit.inputBox(context, p, "Expiry Date (YYYY-MM-DD)", doc.optString("expiry_date"))
         iEd.setOnClickListener { showDatePicker(iEd) }
         eEd.setOnClickListener { showDatePicker(eEd) }
-        col.addView(sTil)
         col.addView(iTil)
         col.addView(eTil)
 
@@ -870,6 +1047,7 @@ class CustomerVaultPresenter(
             .setView(ScrollView(context).apply { addView(col) })
             .setPositiveButton("Save") { _, _ ->
                 val cat = folders.getOrElse(catSpin.selectedItemPosition) { "General" }
+                val subCat = if (subSpin.selectedItemPosition > 0) subOpts.getOrElse(subSpin.selectedItemPosition) { "" } else ""
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) {
@@ -877,7 +1055,7 @@ class CustomerVaultPresenter(
                                 doc.getString("doc_uid"),
                                 title = tEd.text?.toString()?.trim().orEmpty(),
                                 category = cat,
-                                subCategory = sEd.text?.toString()?.trim().orEmpty(),
+                                subCategory = subCat,
                                 issueDate = iEd.text?.toString()?.trim().orEmpty(),
                                 expiryDate = eEd.text?.toString()?.trim().orEmpty(),
                             )
@@ -1146,14 +1324,21 @@ class CustomerVaultPresenter(
             setTextColor(p.text)
             setPadding(0, 0, 0, d(8))
         })
-        val details = listOf(
-            "User ID" to customer.optString("user_id", "—"),
-            "Full Name" to customer.optString("full_name", "—"),
-            "Phone" to customer.optString("phone", "—").ifBlank { "—" },
+        val details = mutableListOf(
+            "Username (Locked • ADMIN-2 Only)" to customer.optString("user_id", "—"),
+            "Full Name (Constant)" to customer.optString("full_name", "—"),
+            "Mobile (Constant)" to customer.optString("phone", "—").ifBlank { "—" },
+            "DOB (Constant)" to customer.optString("dob", "—").ifBlank { "—" },
+            "Address (Constant)" to customer.optString("address", "—").ifBlank { "—" },
             "Email" to customer.optString("email", "—").ifBlank { "—" },
-            "Address" to customer.optString("address", "—").ifBlank { "—" },
-            "DOB / Blood" to "${customer.optString("dob", "—").ifBlank { "—" }}  •  ${customer.optString("blood_group", "—").ifBlank { "—" }}",
+            "Blood Group" to customer.optString("blood_group", "—").ifBlank { "—" },
         )
+        val cfArr = customer.optJSONArray("custom_fields") ?: JSONArray()
+        for (i in 0 until cfArr.length()) {
+            val cf = cfArr.optJSONObject(i) ?: continue
+            val k = cf.optString("key")
+            if (k.isNotBlank()) details.add(k to cf.optString("value", "—").ifBlank { "—" })
+        }
         for ((k, v) in details) {
             pCol.addView(TextView(context).apply {
                 text = "$k:  $v"
@@ -1162,11 +1347,18 @@ class CustomerVaultPresenter(
                 setPadding(0, d(3), 0, d(3))
             })
         }
-        pCol.addView(UiKit.pillBtn(context, "Change Account Password", p.cardAlt, p.cyan, compact = true).apply {
+        pCol.addView(UiKit.pillBtn(context, "Edit Profile & Custom Fields", p.indigo, Color.WHITE, compact = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = d(10) }
+            setOnClickListener { openEditProfileDialog() }
+        })
+        pCol.addView(UiKit.pillBtn(context, "Change Account Password", p.cardAlt, p.cyan, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = d(8) }
             setOnClickListener { openChangePasswordDialog() }
         })
         val st = cache.getBackupStats()
@@ -1262,6 +1454,109 @@ class CustomerVaultPresenter(
         }
     }
 
+    private fun openEditProfileDialog() {
+        val p = palette
+        val d = { v: Int -> UiKit.dp(context, v) }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(8))
+        }
+        val (uTil, uEd) = UiKit.inputBox(context, p, "Username (Locked • ADMIN-2 Only)", customer.optString("user_id"))
+        uEd.isEnabled = false
+        val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name * (Constant)", customer.optString("full_name"))
+        val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number (Constant)", customer.optString("phone"))
+        val (dbTil, dbEd) = UiKit.inputBox(context, p, "DOB YYYY-MM-DD (Constant)", customer.optString("dob"))
+        dbEd.setOnClickListener { showDatePicker(dbEd) }
+        val (adTil, adEd) = UiKit.inputBox(context, p, "Address (Constant)", customer.optString("address"))
+        val (emTil, emEd) = UiKit.inputBox(context, p, "Email", customer.optString("email"))
+        val (bgTil, bgEd) = UiKit.inputBox(context, p, "Blood Group", customer.optString("blood_group"))
+        listOf(uTil, nTil, phTil, dbTil, adTil, emTil, bgTil).forEach { col.addView(it) }
+
+        col.addView(TextView(context).apply {
+            text = "Custom Profile Fields (Name, DOB, Address, Mobile & Photo cannot be deleted)"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.cyan)
+            setPadding(0, d(6), 0, d(6))
+        })
+
+        val cfListLayout = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val cfEntries = mutableListOf<Triple<View, android.widget.EditText, android.widget.EditText>>()
+
+        fun addCustomFieldRow(kVal: String = "", vVal: String = "") {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.roundedBg(p.cardAlt, p.border, 12, 1, context)
+                setPadding(d(10), d(8), d(10), d(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(8) }
+            }
+            val (kTil, kEd) = UiKit.inputBox(context, p, "Field Name (e.g. Father Name)", kVal)
+            val (vTil, vEd) = UiKit.inputBox(context, p, "Value", vVal)
+            val delBtn = UiKit.pillBtn(context, "Delete Field", p.rose, Color.WHITE, compact = true)
+            row.addView(kTil); row.addView(vTil); row.addView(delBtn)
+            val triple = Triple(row as View, kEd as android.widget.EditText, vEd as android.widget.EditText)
+            delBtn.setOnClickListener {
+                cfEntries.remove(triple)
+                cfListLayout.removeView(row)
+            }
+            cfEntries.add(triple)
+            cfListLayout.addView(row)
+        }
+
+        val existingCf = customer.optJSONArray("custom_fields") ?: JSONArray()
+        for (i in 0 until existingCf.length()) {
+            val obj = existingCf.optJSONObject(i) ?: continue
+            if (obj.optString("key").isNotBlank()) {
+                addCustomFieldRow(obj.optString("key"), obj.optString("value"))
+            }
+        }
+        col.addView(cfListLayout)
+        col.addView(UiKit.pillBtn(context, "+ Add Custom Field", p.emerald, Color.WHITE, compact = true).apply {
+            setOnClickListener { addCustomFieldRow() }
+        })
+
+        MaterialAlertDialogBuilder(context)
+            .setTitle("Edit Profile & Custom Fields")
+            .setView(ScrollView(context).apply { addView(col) })
+            .setPositiveButton("Save Profile") { _, _ ->
+                val cfArr = JSONArray()
+                for ((_, kEd, vEd) in cfEntries) {
+                    val k = kEd.text?.toString()?.trim().orEmpty()
+                    if (k.isNotEmpty()) {
+                        cfArr.put(JSONObject().put("key", k).put("value", vEd.text?.toString()?.trim().orEmpty()))
+                    }
+                }
+                scope.launch {
+                    try {
+                        val updated = withContext(Dispatchers.IO) {
+                            api.updateMyProfile(
+                                fullName = nEd.text?.toString().orEmpty(),
+                                phone = phEd.text?.toString().orEmpty(),
+                                email = emEd.text?.toString().orEmpty(),
+                                address = adEd.text?.toString().orEmpty(),
+                                dob = dbEd.text?.toString().orEmpty(),
+                                bloodGroup = bgEd.text?.toString().orEmpty(),
+                                customFields = cfArr,
+                            )
+                        }
+                        customer = updated
+                        cache.updateSessionUser(updated)
+                        cache.saveCustomerProfile(userIdKey(), updated)
+                        toast("Profile saved & encrypted!")
+                        renderCurrentTab()
+                    } catch (ex: Exception) {
+                        toast("Profile error: ${ex.message}")
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun openChangePasswordDialog() {
         val p = palette
         val d = { v: Int -> UiKit.dp(context, v) }
@@ -1271,7 +1566,7 @@ class CustomerVaultPresenter(
             setPadding(d(18), d(12), d(18), d(4))
         }
         val (cTil, cEd) = UiKit.inputBox(context, p, "Current Password", password = true)
-        val (nTil, nEd) = UiKit.inputBox(context, p, "New Password (min 6 chars)", password = true)
+        val (nTil, nEd) = UiKit.inputBox(context, p, "New Password (min 8 chars)", password = true)
         col.addView(cTil)
         col.addView(nTil)
         MaterialAlertDialogBuilder(context)
@@ -1280,10 +1575,13 @@ class CustomerVaultPresenter(
             .setPositiveButton("Update") { _, _ ->
                 scope.launch {
                     try {
-                        withContext(Dispatchers.IO) {
+                        val newTok = withContext(Dispatchers.IO) {
                             api.changePassword(cEd.text?.toString().orEmpty(), nEd.text?.toString().orEmpty())
                         }
-                        toast("Password changed successfully!")
+                        if (!newTok.isNullOrBlank()) {
+                            cache.updateSessionToken(newTok)
+                        }
+                        toast("Password changed & old sessions signed out!")
                     } catch (ex: Exception) {
                         toast("Error: ${ex.message}")
                     }

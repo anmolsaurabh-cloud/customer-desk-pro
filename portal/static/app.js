@@ -6,9 +6,14 @@
   const state = {
     customer: null,
     docs: [],
+    categories: ["ID Proof", "Education", "Finance", "General"],
+    subCategories: {},
+    selectedCategory: "ALL",
+    selectedSubCategory: "ALL",
     selectedFile: null,
     flipped: false,
-    authMode: "customer",
+    ledger: null,
+    draftCustomFields: [],
   };
 
   function formatBytes(bytes) {
@@ -58,26 +63,50 @@
   function showLogin() {
     $("login-view").classList.remove("hidden");
     $("portal-view").classList.add("hidden");
-    $("admin-view").classList.add("hidden");
   }
 
   function showPortal() {
     $("login-view").classList.add("hidden");
-    $("admin-view").classList.add("hidden");
     $("portal-view").classList.remove("hidden");
   }
 
-  function showAdmin() {
-    $("login-view").classList.add("hidden");
-    $("portal-view").classList.add("hidden");
-    $("admin-view").classList.remove("hidden");
+  function getSubCatsFor(catName) {
+    const map = state.subCategories || {};
+    if (map[catName]) return map[catName];
+    const match = Object.keys(map).find((k) => k.toLowerCase() === String(catName || "").toLowerCase());
+    return match ? map[match] : [];
   }
 
-  function syncCategorySelects(cats) {
-    const list = cats && cats.length ? cats : ["ID Proof", "Education", "Finance", "General"];
-    for (const id of ["doc-category", "adm-up-cat"]) {
+  function syncSubCategorySelect(selectId, catName, currentVal = "") {
+    const sel = $(selectId);
+    if (!sel) return;
+    const subs = getSubCatsFor(catName);
+    sel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = subs.length ? "Sub-Category (optional)" : "No sub-categories yet";
+    sel.appendChild(defOpt);
+    for (const s of subs) {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = s;
+      sel.appendChild(opt);
+    }
+    if (currentVal && !subs.includes(currentVal)) {
+      const curOpt = document.createElement("option");
+      curOpt.value = currentVal;
+      curOpt.textContent = currentVal;
+      sel.appendChild(curOpt);
+    }
+    sel.value = currentVal || "";
+  }
+
+  function syncCategorySelects() {
+    const list = state.categories?.length ? state.categories : ["ID Proof", "Education", "Finance", "General"];
+    for (const id of ["doc-category", "de-category"]) {
       const sel = $(id);
       if (!sel) continue;
+      const prev = sel.value;
       sel.innerHTML = "";
       for (const c of list) {
         const opt = document.createElement("option");
@@ -85,6 +114,8 @@
         opt.textContent = c;
         sel.appendChild(opt);
       }
+      if (prev && list.includes(prev)) sel.value = prev;
+      else if (id === "doc-category" && list.includes("General")) sel.value = "General";
     }
     const filter = $("cat-filter");
     if (filter) {
@@ -95,126 +126,182 @@
         opt.textContent = c;
         filter.appendChild(opt);
       }
+      filter.value = list.includes(state.selectedCategory) ? state.selectedCategory : "ALL";
     }
-    const tagBox = $("admin-cat-tags");
-    if (tagBox) {
-      tagBox.innerHTML = "";
-      for (const c of list) {
-        const sp = document.createElement("span");
-        sp.className = "cat-tag";
-        sp.textContent = c;
-        tagBox.appendChild(sp);
+    syncSubCategorySelect("doc-subcategory", $("doc-category")?.value || "General");
+    renderCategoryBar();
+  }
+
+  function renderCategoryBar() {
+    const bar = $("cust-cat-bar");
+    if (!bar) return;
+    bar.innerHTML = "";
+    const counts = {};
+    for (const d of state.docs) {
+      const c = d.category || "General";
+      counts[c] = (counts[c] || 0) + 1;
+    }
+
+    const mkPill = (label, catKey, deletable = false) => {
+      const pill = document.createElement("div");
+      pill.className = `cat-pill${state.selectedCategory === catKey ? " active" : ""}`;
+      const txt = document.createElement("span");
+      txt.textContent = label;
+      pill.appendChild(txt);
+      pill.addEventListener("click", (ev) => {
+        if (ev.target.classList.contains("del-x")) return;
+        state.selectedCategory = catKey;
+        state.selectedSubCategory = "ALL";
+        if ($("cat-filter")) $("cat-filter").value = catKey;
+        renderCategoryBar();
+        renderDocuments();
+      });
+      if (deletable) {
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "del-x";
+        del.title = `Delete category "${catKey}"`;
+        del.textContent = "×";
+        del.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const n = counts[catKey] || 0;
+          const msg = n > 0
+            ? `Delete category "${catKey}"? Its ${n} document(s) will move safely to "General".`
+            : `Delete category "${catKey}"?`;
+          if (!confirm(msg)) return;
+          try {
+            const res = await api("/api/me/categories/delete", {
+              method: "POST",
+              body: JSON.stringify({ name: catKey }),
+            });
+            state.categories = res.categories || state.categories;
+            if (res.sub_categories) state.subCategories = res.sub_categories;
+            if (state.selectedCategory === catKey) state.selectedCategory = "ALL";
+            await loadPortalData();
+          } catch (err) {
+            alert(err.message);
+          }
+        });
+        pill.appendChild(del);
+      }
+      return pill;
+    };
+
+    bar.appendChild(mkPill(`All (${state.docs.length})`, "ALL", false));
+    for (const c of state.categories) {
+      const isDefaultGeneral = c.toLowerCase() === "general";
+      bar.appendChild(mkPill(`${c} (${counts[c] || 0})`, c, !isDefaultGeneral));
+    }
+
+    // Sub-category bar (defined by ADMIN-2 inside the active category)
+    const subBar = $("cust-subcat-bar");
+    if (subBar) {
+      const subs = state.selectedCategory !== "ALL" ? getSubCatsFor(state.selectedCategory) : [];
+      if (!subs.length) {
+        subBar.classList.add("hidden");
+        subBar.innerHTML = "";
+      } else {
+        subBar.classList.remove("hidden");
+        subBar.innerHTML = "";
+        const lbl = document.createElement("span");
+        lbl.className = "muted";
+        lbl.style.fontSize = "0.75rem";
+        lbl.textContent = `${state.selectedCategory} Sub-Categories:`;
+        subBar.appendChild(lbl);
+
+        const mkSub = (label, key) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = `cat-pill${state.selectedSubCategory === key ? " active" : ""}`;
+          b.style.padding = "4px 10px";
+          b.style.fontSize = "0.74rem";
+          b.textContent = label;
+          b.addEventListener("click", () => {
+            state.selectedSubCategory = key;
+            renderCategoryBar();
+            renderDocuments();
+          });
+          return b;
+        };
+        subBar.appendChild(mkSub("All", "ALL"));
+        for (const s of subs) subBar.appendChild(mkSub(s, s));
       }
     }
   }
 
-  async function loadAdminData(adminInfo) {
-    if (adminInfo) {
-      $("admin-topbar-user").textContent = `${adminInfo.display_name} (${adminInfo.admin_id})`;
-    }
-    const data = await api("/api/admin/customers");
-    const custs = data.customers || [];
-    syncCategorySelects(data.categories || []);
-    $("adm-kpi-custs").textContent = String(custs.length);
-    const st = data.storage || {};
-    const parts = [];
-    if (st.offline_backup) parts.push("Offline");
-    if (st.cloud_primary_configured) parts.push("TG-1");
-    if (st.cloud_backup_configured) parts.push("TG-2");
-    $("adm-kpi-storage").textContent = parts.length ? parts.join(" + ") : "Local";
-
-    const list = $("admin-customer-list");
-    list.innerHTML = "";
-    if (!custs.length) {
-      list.innerHTML = `<div class="empty-state">No customers yet.</div>`;
-    } else {
-      for (const c of custs) {
-        const row = document.createElement("div");
-        row.className = "doc-item";
-
-        const info = document.createElement("div");
-        info.className = "doc-info";
-        info.innerHTML = `
-          <div class="doc-title"></div>
-          <div class="doc-meta">
-            <span class="cat-tag"></span>
-            <span>${c.phone || "No phone"}</span>
-            <span>${c.doc_count || 0} docs</span>
-          </div>
-        `;
-        info.querySelector(".doc-title").textContent = c.full_name;
-        info.querySelector(".cat-tag").textContent = c.user_id;
-
-        const actions = document.createElement("div");
-        actions.className = "doc-actions";
-
-        const editBtn = document.createElement("button");
-        editBtn.className = "btn btn-ghost sm";
-        editBtn.textContent = "Edit / Reset PW";
-        editBtn.onclick = () => {
-          $("edit-cid").value = c.id;
-          $("edit-uid").value = c.user_id;
-          $("edit-name").value = c.full_name;
-          $("edit-phone").value = c.phone || "";
-          $("edit-email").value = c.email || "";
-          $("edit-address").value = c.address || "";
-          $("edit-new-pw").value = "";
-          $("admin-edit-status").classList.add("hidden");
-          $("admin-edit-modal").classList.remove("hidden");
-        };
-
-        const upBtn = document.createElement("button");
-        upBtn.className = "btn btn-primary sm";
-        upBtn.textContent = "+ Add Doc";
-        upBtn.onclick = () => {
-          $("adm-up-cid").value = c.id;
-          $("admin-upload-title").textContent = `Upload Doc for ${c.full_name} (${c.user_id})`;
-          $("adm-up-file").value = "";
-          $("adm-up-title").value = "";
-          $("admin-upload-status").classList.add("hidden");
-          $("admin-upload-modal").classList.remove("hidden");
-        };
-
-        actions.append(editBtn, upBtn);
-        row.append(info, actions);
-        list.appendChild(row);
-      }
-    }
-    showAdmin();
-  }
-
-  function renderProfile(cust, docCount, totalBytes) {
+  function renderProfile(cust, docCount, ledger) {
     $("topbar-user").textContent = `${cust.full_name} • ${cust.user_id}`;
     $("card-name").textContent = cust.full_name;
     $("card-uid").textContent = cust.user_id;
     $("card-uid-back").textContent = cust.user_id;
-    $("card-phone").textContent = cust.phone || "No phone added";
+    $("card-phone").textContent = cust.phone || "No mobile added";
     $("card-email").textContent = cust.email || "—";
     $("card-dob").textContent = cust.dob || "—";
     $("card-address").textContent = cust.address || "—";
     $("card-blood").textContent = cust.blood_group || "—";
     $("card-tier").textContent = cust.tier || "VERIFIED MEMBER";
     $("card-since").textContent = (cust.created_at || "2026").slice(0, 4);
-    $("card-initials").textContent = initials(cust.full_name);
+
     const avatarBox = $("card-initials");
-    if (cust.photo_base64) {
-      avatarBox.innerHTML = `<img src="${cust.photo_base64}" alt="Photo" style="width:100%;height:100%;object-fit:cover;border-radius:14px" />`;
+    avatarBox.innerHTML = "";
+    if (cust.photo_base64 && cust.photo_base64.startsWith("data:image/")) {
+      const img = document.createElement("img");
+      img.src = cust.photo_base64;
+      img.alt = "Photo";
+      img.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:14px";
+      avatarBox.appendChild(img);
     } else {
       avatarBox.textContent = initials(cust.full_name);
     }
+
     $("kpi-docs").textContent = String(docCount);
-    $("kpi-size").textContent = formatBytes(totalBytes);
+    $("kpi-due").textContent = `₹${Number(ledger?.total_due || 0).toFixed(0)}`;
     renderQrPattern(`${cust.user_id}|${cust.full_name}`);
+
+    // Profile KV list (strictly safe textContent — zero XSS)
+    const kvList = $("profile-kv-list");
+    if (kvList) {
+      kvList.innerHTML = "";
+      const coreRows = [
+        ["Username (Locked)", cust.user_id],
+        ["Name (Constant)", cust.full_name || "—"],
+        ["Mobile (Constant)", cust.phone || "—"],
+        ["DOB (Constant)", cust.dob || "—"],
+        ["Address (Constant)", cust.address || "—"],
+        ["Email", cust.email || "—"],
+        ["Blood Group", cust.blood_group || "—"],
+      ];
+      for (const cf of cust.custom_fields || []) {
+        if (cf?.key) coreRows.push([cf.key, cf.value || "—"]);
+      }
+      for (const [k, v] of coreRows) {
+        const row = document.createElement("div");
+        row.className = "profile-kv-row";
+        const kl = document.createElement("span");
+        kl.className = "profile-kv-key";
+        kl.textContent = k;
+        const vl = document.createElement("span");
+        vl.className = "profile-kv-val";
+        vl.textContent = v;
+        row.append(kl, vl);
+        kvList.appendChild(row);
+      }
+    }
   }
 
   function renderDocuments() {
     const q = $("doc-search").value.trim().toLowerCase();
-    const cat = $("cat-filter").value;
+    const cat = state.selectedCategory || $("cat-filter").value || "ALL";
+    const subCat = state.selectedSubCategory || "ALL";
     const sortBy = $("doc-sort")?.value || "newest";
     const filtered = state.docs.filter((d) => {
-      const catOk = cat === "ALL" || d.category === cat;
-      const qOk = !q || d.title.toLowerCase().includes(q) || d.original_name.toLowerCase().includes(q) || (d.sub_category || "").toLowerCase().includes(q);
-      return catOk && qOk;
+      const catOk = cat === "ALL" || (d.category || "General").toLowerCase() === cat.toLowerCase();
+      const subOk = subCat === "ALL" || (d.sub_category || "").toLowerCase() === subCat.toLowerCase();
+      const qOk = !q ||
+        (d.title || "").toLowerCase().includes(q) ||
+        (d.original_name || "").toLowerCase().includes(q) ||
+        (d.sub_category || "").toLowerCase().includes(q);
+      return catOk && subOk && qOk;
     });
     if (sortBy === "name") filtered.sort((a, b) => a.title.localeCompare(b.title));
     else if (sortBy === "category") filtered.sort((a, b) => a.category.localeCompare(b.category));
@@ -223,7 +310,10 @@
     const list = $("doc-list");
     list.innerHTML = "";
     if (!filtered.length) {
-      list.innerHTML = `<div class="empty-state">No documents yet. Upload your first PDF or image above.</div>`;
+      const emp = document.createElement("div");
+      emp.className = "empty-state";
+      emp.textContent = "No documents match your filter. Upload your first PDF or image above.";
+      list.appendChild(emp);
       return;
     }
 
@@ -233,16 +323,30 @@
 
       const info = document.createElement("div");
       info.className = "doc-info";
-      info.innerHTML = `
-        <div class="doc-title"></div>
-        <div class="doc-meta">
-          <span class="cat-tag"></span>
-          <span>${formatBytes(d.size_bytes)}</span>
-          <span>${d.created_at.slice(0, 10)}</span>
-        </div>
-      `;
-      info.querySelector(".doc-title").textContent = d.title;
-      info.querySelector(".cat-tag").textContent = d.category;
+      const titleEl = document.createElement("div");
+      titleEl.className = "doc-title";
+      titleEl.textContent = d.title;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "doc-meta";
+      const catSpan = document.createElement("span");
+      catSpan.className = "cat-tag";
+      catSpan.textContent = d.category || "General";
+      metaEl.appendChild(catSpan);
+
+      if (d.sub_category) {
+        const subSpan = document.createElement("span");
+        subSpan.className = "sub-tag";
+        subSpan.textContent = d.sub_category;
+        metaEl.appendChild(subSpan);
+      }
+
+      const szSpan = document.createElement("span");
+      szSpan.textContent = formatBytes(d.size_bytes);
+      const dtSpan = document.createElement("span");
+      dtSpan.textContent = (d.created_at || "").slice(0, 10);
+      metaEl.append(szSpan, dtSpan);
+      info.append(titleEl, metaEl);
 
       const actions = document.createElement("div");
       actions.className = "doc-actions";
@@ -264,12 +368,11 @@
       editBtn.onclick = () => {
         $("de-uid").value = d.doc_uid;
         $("de-title").value = d.title;
-        $("de-sub").value = d.sub_category || "";
         $("de-issue").value = d.issue_date || "";
         $("de-expiry").value = d.expiry_date || "";
         const catSel = $("de-category");
-        catSel.innerHTML = $("doc-category").innerHTML;
         catSel.value = d.category || "General";
+        syncSubCategorySelect("de-sub", catSel.value, d.sub_category || "");
         $("doc-edit-status").classList.add("hidden");
         $("doc-edit-modal").classList.remove("hidden");
       };
@@ -277,33 +380,7 @@
       const studioBtn = document.createElement("button");
       studioBtn.className = "btn btn-primary sm";
       studioBtn.textContent = "Studio";
-      studioBtn.onclick = () => {
-        $("st-uid").value = d.doc_uid;
-        $("studio-title").textContent = `Studio — ${d.title}`;
-        $("st-format").value = "jpg";
-        $("st-rotate").value = "0";
-        $("st-kb").value = "";
-        $("st-brightness").value = "100";
-        $("st-contrast").value = "100";
-        $("st-br-val").textContent = "100";
-        $("st-ct-val").textContent = "100";
-        $("st-gray").checked = false;
-        $("st-cl").value = "0";
-        $("st-ct").value = "0";
-        $("st-cr").value = "100";
-        $("st-cb").value = "100";
-        $("studio-status").classList.add("hidden");
-        const previewUrl = `/api/documents/${encodeURIComponent(d.doc_uid)}/preview-image`;
-        const img = $("studio-preview-img");
-        const pdfFrame = $("studio-preview-pdf");
-        pdfFrame.classList.add("hidden");
-        pdfFrame.src = "";
-        img.classList.remove("hidden");
-        img.src = previewUrl;
-        img.style.filter = "";
-        img.style.transform = "";
-        $("studio-modal").classList.remove("hidden");
-      };
+      studioBtn.onclick = () => openStudioModal(d);
 
       const delBtn = document.createElement("button");
       delBtn.className = "btn btn-danger-soft sm";
@@ -335,7 +412,10 @@
       img.alt = doc.title;
       body.appendChild(img);
     } else {
-      body.innerHTML = `<div class="empty-state">Preview not available for this file type. Click <strong>Download</strong>.</div>`;
+      const emp = document.createElement("div");
+      emp.className = "empty-state";
+      emp.textContent = "Preview not available inline. Click Download above.";
+      body.appendChild(emp);
     }
     $("preview-modal").classList.remove("hidden");
   }
@@ -353,14 +433,28 @@
   function applyCustomerBootstrap(boot, saveCache = false) {
     state.customer = boot.customer;
     state.docs = boot.documents || [];
-    renderProfile(boot.customer, boot.doc_count ?? state.docs.length, boot.total_bytes ?? 0);
+    state.categories = boot.categories || state.categories;
+    state.subCategories = boot.sub_categories || {};
+    state.ledger = boot.ledger || {};
+    if (boot.encryption?.cipher && $("enc-badge")) {
+      $("enc-badge").textContent = `${boot.encryption.cipher} • ${boot.encryption.key_bits || 256}-bit`;
+    }
+    syncCategorySelects();
+    renderProfile(boot.customer, boot.doc_count ?? state.docs.length, state.ledger);
     renderDocuments();
 
     const audit = $("audit-list");
     audit.innerHTML = "";
     for (const item of boot.recent_activity || []) {
       const li = document.createElement("li");
-      li.innerHTML = `<span><strong>${item.action}</strong> &middot; ${item.detail}</span><span class="muted">${item.created_at.slice(5, 16)}</span>`;
+      const left = document.createElement("span");
+      const act = document.createElement("strong");
+      act.textContent = item.action || "";
+      left.append(act, document.createTextNode(` · ${item.detail || ""}`));
+      const right = document.createElement("span");
+      right.className = "muted";
+      right.textContent = (item.created_at || "").slice(5, 16);
+      li.append(left, right);
       audit.appendChild(li);
     }
     showPortal();
@@ -372,13 +466,6 @@
   }
 
   async function loadPortalData() {
-    const uidHint = (state.customer?.user_id || $("login-uid")?.value || "").trim().toUpperCase();
-    if (uidHint) {
-      try {
-        const cached = localStorage.getItem(`cdp_cust_boot_${uidHint}`);
-        if (cached) applyCustomerBootstrap(JSON.parse(cached), false);
-      } catch (_) {}
-    }
     const boot = await api("/api/customer/bootstrap");
     applyCustomerBootstrap(boot, true);
   }
@@ -405,6 +492,109 @@
       lbl.classList.add("hidden");
     }
   }
+
+  // ── Profile Edit & Custom Fields Modal ───────────────────────────────────
+  function renderDraftCustomFields() {
+    const box = $("pf-cf-list");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!state.draftCustomFields.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.fontSize = "0.78rem";
+      empty.textContent = "No custom fields yet. Click '+ Add Field' to add extra profile details.";
+      box.appendChild(empty);
+      return;
+    }
+    state.draftCustomFields.forEach((cf, idx) => {
+      const row = document.createElement("div");
+      row.className = "cf-row";
+      const kIn = document.createElement("input");
+      kIn.type = "text";
+      kIn.placeholder = "Field Name (e.g. Father Name)";
+      kIn.maxLength = 40;
+      kIn.value = cf.key || "";
+      kIn.addEventListener("input", () => { state.draftCustomFields[idx].key = kIn.value; });
+
+      const vIn = document.createElement("input");
+      vIn.type = "text";
+      vIn.placeholder = "Value";
+      vIn.maxLength = 240;
+      vIn.value = cf.value || "";
+      vIn.addEventListener("input", () => { state.draftCustomFields[idx].value = vIn.value; });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-soft xs";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => {
+        state.draftCustomFields.splice(idx, 1);
+        renderDraftCustomFields();
+      });
+
+      row.append(kIn, vIn, delBtn);
+      box.appendChild(row);
+    });
+  }
+
+  function openProfileModal() {
+    const c = state.customer;
+    if (!c) return;
+    $("pf-uid").value = c.user_id || "";
+    $("pf-name").value = c.full_name || "";
+    $("pf-phone").value = c.phone || "";
+    $("pf-dob").value = c.dob || "";
+    $("pf-address").value = c.address || "";
+    $("pf-email").value = c.email || "";
+    $("pf-blood").value = c.blood_group || "";
+    state.draftCustomFields = (c.custom_fields || []).map((x) => ({ key: x.key || "", value: x.value || "" }));
+    renderDraftCustomFields();
+    $("profile-status").classList.add("hidden");
+    $("profile-modal").classList.remove("hidden");
+  }
+
+  $("open-profile-btn")?.addEventListener("click", openProfileModal);
+  $("edit-profile-inline-btn")?.addEventListener("click", openProfileModal);
+  $("profile-close")?.addEventListener("click", () => $("profile-modal").classList.add("hidden"));
+  $("pf-add-cf-btn")?.addEventListener("click", () => {
+    state.draftCustomFields.push({ key: "", value: "" });
+    renderDraftCustomFields();
+  });
+
+  $("profile-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const st = $("profile-status");
+    st.classList.add("hidden");
+    st.classList.remove("err");
+    const btn = $("profile-save-btn");
+    btn.disabled = true;
+    try {
+      const cleanedFields = state.draftCustomFields
+        .map((x) => ({ key: (x.key || "").trim(), value: (x.value || "").trim() }))
+        .filter((x) => x.key.length > 0);
+      await api("/api/me/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          full_name: $("pf-name").value.trim(),
+          phone: $("pf-phone").value.trim(),
+          dob: $("pf-dob").value.trim(),
+          address: $("pf-address").value.trim(),
+          email: $("pf-email").value.trim(),
+          blood_group: $("pf-blood").value.trim(),
+          custom_fields: cleanedFields,
+        }),
+      });
+      st.textContent = "Profile updated & encrypted successfully!";
+      st.classList.remove("hidden");
+      await loadPortalData();
+    } catch (err) {
+      st.textContent = err.message;
+      st.classList.add("err");
+      st.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   // ── 3D ID Card Tilt & Flip ───────────────────────────────────────────────
   function init3DCard() {
@@ -437,48 +627,12 @@
     });
   }
 
-  // ── Events ───────────────────────────────────────────────────────────────
+  // ── Auth Events ──────────────────────────────────────────────────────────
   $("toggle-pw").addEventListener("click", () => {
     const inp = $("login-pw");
     const isPw = inp.type === "password";
     inp.type = isPw ? "text" : "password";
     $("toggle-pw").textContent = isPw ? "Hide" : "Show";
-  });
-
-  function setAuthMode(mode) {
-    state.authMode = mode;
-    const isAdmin = mode === "admin";
-    $("tab-customer").classList.toggle("active", !isAdmin);
-    $("tab-admin").classList.toggle("active", isAdmin);
-    $("login-uid-label").textContent = isAdmin ? "Admin User ID" : "Customer User ID";
-    $("login-uid").placeholder = isAdmin ? "ADMIN-1 or ADMIN-2" : "e.g. CUST-1001";
-    $("login-btn").textContent = isAdmin ? "Sign In as Admin" : "Sign In Securely";
-    $("open-recover-btn").classList.toggle("hidden", !isAdmin);
-    $("demo-hint").innerHTML = isAdmin
-      ? "Admins: <code>ADMIN-1</code> / <code>admin1234</code> &bull; <code>ADMIN-2</code> / <code>admin2345</code>"
-      : "Demo: <code>CUST-1001</code> / <code>demo1234</code>";
-    $("login-error").classList.add("hidden");
-  }
-
-  $("tab-customer")?.addEventListener("click", () => setAuthMode("customer"));
-  $("tab-admin")?.addEventListener("click", () => setAuthMode("admin"));
-
-  $("open-recover-btn").addEventListener("click", async () => {
-    const adminId = prompt("Enter Admin ID (ADMIN-1 or ADMIN-2):", "ADMIN-1");
-    if (!adminId) return;
-    const code = prompt("Enter Recovery Code:", "");
-    if (!code) return;
-    const newPw = prompt("Enter New Password (min 6 chars):", "");
-    if (!newPw) return;
-    try {
-      await api("/api/admin/recover", {
-        method: "POST",
-        body: JSON.stringify({ admin_id: adminId.trim(), recovery_code: code.trim(), new_password: newPw }),
-      });
-      alert("Admin password reset successfully! You can sign in now.");
-    } catch (err) {
-      alert(err.message);
-    }
   });
 
   $("open-register-btn")?.addEventListener("click", () => {
@@ -516,6 +670,7 @@
     e.preventDefault();
     const st = $("fg-status");
     st.classList.add("hidden");
+    st.classList.remove("err");
     try {
       const r = await api("/api/auth/forgot", {
         method: "POST",
@@ -538,158 +693,65 @@
     btn.disabled = true;
     btn.textContent = "Signing in...";
     try {
-      if (state.authMode === "admin") {
-        const res = await api("/api/admin/login", {
-          method: "POST",
-          body: JSON.stringify({
-            admin_id: $("login-uid").value.trim(),
-            password: $("login-pw").value,
-          }),
-        });
-        await loadAdminData(res.admin);
-      } else {
-        await api("/api/auth/login", {
-          method: "POST",
-          body: JSON.stringify({
-            user_id: $("login-uid").value.trim(),
-            password: $("login-pw").value,
-          }),
-        });
-        await loadPortalData();
-      }
+      await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          user_id: $("login-uid").value.trim(),
+          password: $("login-pw").value,
+        }),
+      });
+      await loadPortalData();
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
     } finally {
       btn.disabled = false;
-      btn.textContent = state.authMode === "admin" ? "Sign In as Admin" : "Sign In Securely";
+      btn.textContent = "Sign In Securely";
     }
   });
 
   $("logout-btn").addEventListener("click", async () => {
+    const uid = state.customer?.user_id;
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    if (uid) {
+      try { localStorage.removeItem(`cdp_cust_boot_${String(uid).toUpperCase()}`); } catch (_) {}
+    }
     state.customer = null;
     state.docs = [];
     showLogin();
   });
 
-  $("admin-logout-btn").addEventListener("click", async () => {
-    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-    setAuthMode("customer");
-    $("login-uid").value = "";
-    $("login-pw").value = "";
-    showLogin();
-  });
-
-  $("admin-refresh-btn").addEventListener("click", () => loadAdminData());
-
-  $("admin-cat-form").addEventListener("submit", async (e) => {
+  // ── Category Add & Sub-Category Sync ─────────────────────────────────────
+  $("add-cat-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = $("adm-new-cat").value.trim();
+    const name = $("cust-new-cat").value.trim();
     if (!name) return;
     try {
-      const res = await api("/api/admin/categories", {
+      const res = await api("/api/me/categories", {
         method: "POST",
         body: JSON.stringify({ name }),
       });
-      $("adm-new-cat").value = "";
-      syncCategorySelects(res.categories || []);
+      $("cust-new-cat").value = "";
+      state.categories = res.categories || state.categories;
+      if (res.sub_categories) state.subCategories = res.sub_categories;
+      syncCategorySelects();
+      $("doc-category").value = name;
+      syncSubCategorySelect("doc-subcategory", name);
     } catch (err) {
       alert(err.message);
     }
   });
 
-  $("admin-edit-close").addEventListener("click", () => $("admin-edit-modal").classList.add("hidden"));
-  $("admin-edit-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const st = $("admin-edit-status");
-    st.classList.add("hidden");
-    st.classList.remove("err");
-    try {
-      await api(`/api/admin/customers/${encodeURIComponent($("edit-cid").value)}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          user_id: $("edit-uid").value.trim(),
-          full_name: $("edit-name").value.trim(),
-          phone: $("edit-phone").value.trim(),
-          email: $("edit-email").value.trim(),
-          address: $("edit-address").value.trim(),
-          new_password: $("edit-new-pw").value,
-        }),
-      });
-      st.textContent = "Customer updated successfully!";
-      st.classList.remove("hidden");
-      await loadAdminData();
-    } catch (err) {
-      st.textContent = err.message;
-      st.classList.add("err");
-      st.classList.remove("hidden");
-    }
+  $("doc-category")?.addEventListener("change", () => {
+    syncSubCategorySelect("doc-subcategory", $("doc-category").value);
+  });
+  $("de-category")?.addEventListener("change", () => {
+    syncSubCategorySelect("de-sub", $("de-category").value);
   });
 
-  $("admin-upload-close").addEventListener("click", () => $("admin-upload-modal").classList.add("hidden"));
-  $("admin-upload-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const st = $("admin-upload-status");
-    st.classList.add("hidden");
-    st.classList.remove("err");
-    const file = $("adm-up-file").files?.[0];
-    if (!file) return;
-    try {
-      const b64 = await fileToBase64(file);
-      await api(`/api/admin/customers/${encodeURIComponent($("adm-up-cid").value)}/upload`, {
-        method: "POST",
-        body: JSON.stringify({
-          filename: file.name,
-          title: $("adm-up-title").value.trim() || file.name,
-          category: $("adm-up-cat").value || "General",
-          content_base64: b64,
-        }),
-      });
-      st.textContent = "Document uploaded to customer vault!";
-      st.classList.remove("hidden");
-      $("adm-up-file").value = "";
-      $("adm-up-title").value = "";
-      await loadAdminData();
-    } catch (err) {
-      st.textContent = err.message;
-      st.classList.add("err");
-      st.classList.remove("hidden");
-    }
-  });
-
-  $("admin-create-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const st = $("admin-create-status");
-    st.classList.add("hidden");
-    st.classList.remove("err");
-    try {
-      await api("/api/admin/customers", {
-        method: "POST",
-        body: JSON.stringify({
-          user_id: $("adm-new-uid").value.trim(),
-          full_name: $("adm-new-name").value.trim(),
-          phone: $("adm-new-phone").value.trim(),
-          password: $("adm-new-pw").value,
-        }),
-      });
-      $("adm-new-uid").value = "";
-      $("adm-new-name").value = "";
-      $("adm-new-phone").value = "";
-      $("adm-new-pw").value = "";
-      st.textContent = "Customer account created!";
-      st.classList.remove("hidden");
-      await loadAdminData();
-    } catch (err) {
-      st.textContent = err.message;
-      st.classList.add("err");
-      st.classList.remove("hidden");
-    }
-  });
-
+  // ── Upload & Filter ──────────────────────────────────────────────────────
   $("drop-area").addEventListener("click", () => $("file-input").click());
   $("file-input").addEventListener("change", (e) => setSelectedFile(e.target.files?.[0]));
-
   $("drop-area").addEventListener("dragover", (e) => {
     e.preventDefault();
     $("drop-area").classList.add("drag-over");
@@ -714,7 +776,7 @@
     }
     const btn = $("upload-btn");
     btn.disabled = true;
-    btn.textContent = "Uploading...";
+    btn.textContent = "Encrypting...";
     try {
       const b64 = await fileToBase64(state.selectedFile);
       await api("/api/documents/upload", {
@@ -723,13 +785,14 @@
           filename: state.selectedFile.name,
           title: $("doc-title").value.trim() || state.selectedFile.name,
           category: $("doc-category").value,
+          sub_category: $("doc-subcategory")?.value || "",
           content_base64: b64,
         }),
       });
       setSelectedFile(null);
       $("file-input").value = "";
       $("doc-title").value = "";
-      status.textContent = "Uploaded securely to your private vault.";
+      status.textContent = "Encrypted (AES-256-GCM) & uploaded securely to your private vault.";
       status.classList.remove("hidden");
       await loadPortalData();
     } catch (err) {
@@ -743,7 +806,12 @@
   });
 
   $("doc-search").addEventListener("input", renderDocuments);
-  $("cat-filter").addEventListener("change", renderDocuments);
+  $("cat-filter").addEventListener("change", () => {
+    state.selectedCategory = $("cat-filter").value;
+    state.selectedSubCategory = "ALL";
+    renderCategoryBar();
+    renderDocuments();
+  });
   $("doc-sort")?.addEventListener("change", renderDocuments);
 
   $("upload-photo-btn")?.addEventListener("click", () => $("card-photo-input").click());
@@ -801,7 +869,7 @@
     a.click();
   });
 
-  // ── Document Edit & Studio Modal Handlers ────────────────────────────────
+  // ── Document Edit & Studio Modal ─────────────────────────────────────────
   $("doc-edit-close")?.addEventListener("click", () => $("doc-edit-modal").classList.add("hidden"));
   $("doc-edit-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -814,7 +882,7 @@
         body: JSON.stringify({
           title: $("de-title").value.trim(),
           category: $("de-category").value,
-          sub_category: $("de-sub").value.trim(),
+          sub_category: $("de-sub").value,
           issue_date: $("de-issue").value,
           expiry_date: $("de-expiry").value,
         }),
@@ -831,23 +899,58 @@
 
   let studioRotDeg = 0;
 
+  function openStudioModal(d) {
+    studioRotDeg = 0;
+    $("st-uid").value = d.doc_uid;
+    $("studio-title").textContent = `Studio — ${d.title}`;
+    $("st-format").value = "jpg";
+    $("st-rotate").value = "0";
+    if ($("st-rot-slider")) $("st-rot-slider").value = "0";
+    if ($("st-rot-val")) $("st-rot-val").textContent = "0";
+    $("st-kb").value = "";
+    $("st-brightness").value = "100";
+    $("st-contrast").value = "100";
+    if ($("st-saturation")) $("st-saturation").value = "100";
+    if ($("st-sharpness")) $("st-sharpness").value = "100";
+    if ($("st-smooth")) $("st-smooth").value = "0";
+    $("st-gray").checked = false;
+    $("st-cl").value = "0";
+    $("st-ct").value = "0";
+    $("st-cr").value = "100";
+    $("st-cb").value = "100";
+    $("studio-status").classList.add("hidden");
+    const previewUrl = `/api/documents/${encodeURIComponent(d.doc_uid)}/preview-image`;
+    const img = $("studio-preview-img");
+    const pdfFrame = $("studio-preview-pdf");
+    pdfFrame.classList.add("hidden");
+    pdfFrame.src = "";
+    img.classList.remove("hidden");
+    img.src = previewUrl;
+    img.style.filter = "";
+    img.style.transform = "";
+    img.style.clipPath = "";
+    updateStudioLiveFilter();
+    $("studio-modal").classList.remove("hidden");
+  }
+
   function updateStudioLiveFilter() {
     const br = Number($("st-brightness").value || 100);
     const ct = Number($("st-contrast").value || 100);
     const sat = Number($("st-saturation")?.value || 100);
     const shp = Number($("st-sharpness")?.value || 100);
     const sm = Number($("st-smooth")?.value || 0);
-    const rot = Number($("st-rotate").value || studioRotDeg || 0);
     const gray = $("st-gray").checked ? 100 : 0;
     $("st-br-val").textContent = String(br);
     $("st-ct-val").textContent = String(ct);
     if ($("st-sat-val")) $("st-sat-val").textContent = String(sat);
     if ($("st-shp-val")) $("st-shp-val").textContent = String(shp);
     if ($("st-sm-val")) $("st-sm-val").textContent = String(sm);
+    if ($("st-rot-val")) $("st-rot-val").textContent = String(studioRotDeg);
     const img = $("studio-preview-img");
     img.style.filter = `brightness(${br}%) contrast(${ct}%) saturate(${sat}%) blur(${sm}px) grayscale(${gray}%)`;
-    img.style.transform = `rotate(${rot}deg)`;
+    img.style.transform = `rotate(${studioRotDeg}deg)`;
   }
+
   for (const id of ["st-brightness", "st-contrast", "st-saturation", "st-sharpness", "st-smooth", "st-rotate", "st-rot-slider", "st-gray"]) {
     $(id)?.addEventListener("input", () => {
       if (id === "st-rotate") {
@@ -856,14 +959,11 @@
       } else if (id === "st-rot-slider") {
         studioRotDeg = Number($("st-rot-slider").value || 0);
       }
-      if ($("st-rot-val")) $("st-rot-val").textContent = String(studioRotDeg);
       updateStudioLiveFilter();
-      $("studio-preview-img").style.transform = `rotate(${studioRotDeg}deg)`;
     });
     $(id)?.addEventListener("change", updateStudioLiveFilter);
   }
 
-  // Left-drag: Custom Crop Box | Right-drag: Custom Rotate on preview
   (function initStudioMouseTools() {
     const wrap = $("studio-canvas-wrap");
     const cropBox = $("studio-crop-box");
@@ -895,14 +995,8 @@
       const cy = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
       if (mode === "rotate") {
         studioRotDeg = Math.round((baseRot + (cx - sx) * 0.6) % 360);
-        const img = $("studio-preview-img");
-        const br = Number($("st-brightness").value || 100);
-        const ct = Number($("st-contrast").value || 100);
-        const sat = Number($("st-saturation")?.value || 100);
-        const sm = Number($("st-smooth")?.value || 0);
-        const gray = $("st-gray").checked ? 100 : 0;
-        img.style.filter = `brightness(${br}%) contrast(${ct}%) saturate(${sat}%) blur(${sm}px) grayscale(${gray}%)`;
-        img.style.transform = `rotate(${studioRotDeg}deg)`;
+        if ($("st-rot-slider")) $("st-rot-slider").value = String(Math.max(-180, Math.min(180, studioRotDeg)));
+        updateStudioLiveFilter();
       } else if (mode === "crop") {
         const l = Math.min(sx, cx), t = Math.min(sy, cy);
         const w = Math.abs(cx - sx), h = Math.abs(cy - sy);
@@ -926,8 +1020,7 @@
     const t = Math.max(0, Math.min(90, Number($("st-ct").value || 0)));
     const r = Math.max(l + 5, Math.min(100, Number($("st-cr").value || 100)));
     const b = Math.max(t + 5, Math.min(100, Number($("st-cb").value || 100)));
-    const img = $("studio-preview-img");
-    img.style.clipPath = `inset(${t}% ${100 - r}% ${100 - b}% ${l}%)`;
+    $("studio-preview-img").style.clipPath = `inset(${t}% ${100 - r}% ${100 - b}% ${l}%)`;
     $("studio-crop-box")?.classList.add("hidden");
   });
 
@@ -955,7 +1048,7 @@
         method: "POST",
         body: JSON.stringify({
           format: $("st-format").value,
-          rotate_deg: parseInt($("st-rotate").value, 10) || 0,
+          rotate_deg: ((studioRotDeg % 360) + 360) % 360,
           target_kb: kbVal ? parseInt(kbVal, 10) : null,
           brightness: Number($("st-brightness").value) / 100,
           contrast: Number($("st-contrast").value) / 100,
@@ -971,7 +1064,7 @@
           ],
         }),
       });
-      st.textContent = "Saved as new version!";
+      st.textContent = "Saved as new encrypted version!";
       st.classList.remove("hidden");
       await loadPortalData();
     } catch (err) {
@@ -995,13 +1088,35 @@
     if (e.target === $("security-modal")) $("security-modal").classList.add("hidden");
   });
 
+  // Live Password Strength Meter
+  $("new-pw")?.addEventListener("input", () => {
+    const pw = $("new-pw").value;
+    let score = 0;
+    if (pw.length >= 8) score++;
+    if (pw.length >= 12) score++;
+    if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+    if (/\d/.test(pw)) score++;
+    if (/[^A-Za-z0-9]/.test(pw)) score++;
+    const pct = Math.min(100, score * 20);
+    const fill = $("pw-meter-fill");
+    const lbl = $("pw-meter-lbl");
+    if (fill) {
+      fill.style.width = `${pct}%`;
+      fill.style.background = score <= 2 ? "#fb7185" : score === 3 ? "#fbbf24" : "#34d399";
+    }
+    if (lbl) {
+      const words = ["Very Weak", "Weak", "Fair", "Strong", "Very Strong", "Maximum"];
+      lbl.textContent = `Password strength: ${pw ? words[score] : "—"}`;
+    }
+  });
+
   $("password-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const st = $("pw-status");
     st.classList.add("hidden");
     st.classList.remove("err");
     try {
-      await api("/api/me/password", {
+      const res = await api("/api/me/password", {
         method: "POST",
         body: JSON.stringify({
           current_password: $("cur-pw").value,
@@ -1010,8 +1125,9 @@
       });
       $("cur-pw").value = "";
       $("new-pw").value = "";
-      st.textContent = "Password updated successfully.";
+      st.textContent = res.message || "Password updated successfully.";
       st.classList.remove("hidden");
+      await loadPortalData();
     } catch (err) {
       st.textContent = err.message;
       st.classList.add("err");
@@ -1033,5 +1149,15 @@
   });
 
   init3DCard();
+  api("/api/auth/config")
+    .then((cfg) => {
+      if (cfg.public_register_enabled) {
+        $("open-register-btn")?.classList.remove("hidden");
+      }
+      if (cfg.encryption?.cipher && $("enc-badge")) {
+        $("enc-badge").textContent = `${cfg.encryption.cipher} • ${cfg.encryption.key_bits || 256}-bit`;
+      }
+    })
+    .catch(() => {});
   loadPortalData().catch(() => showLogin());
 })();

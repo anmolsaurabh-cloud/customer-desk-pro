@@ -85,7 +85,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         cache = LocalVaultCache(this)
-        api = PortalApiClient()
+        api = PortalApiClient(cache.portalBaseUrl)
         hostContainer = FrameLayout(this)
         setContentView(hostContainer)
         UiKit.attachSafeInsets(hostContainer)
@@ -211,7 +211,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(d(76), d(76)).apply { bottomMargin = d(10) }
         }
         outer.addView(logo)
-        outer.addView(UiKit.badge(this, "CUSTOMER • ADMIN-1 • ADMIN-2  |  v2.6", p.cyan, p).apply {
+        outer.addView(UiKit.badge(this, "CUSTOMER • ADMIN-1 • ADMIN-2  |  v3.0", p.cyan, p).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -323,7 +323,7 @@ class MainActivity : AppCompatActivity() {
         }
         cCol.addView(loginBtn)
 
-        // Registration + Forgot PW Row
+        // Registration (hidden unless server enables public signup) + Forgot PW Row
         val subRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -331,15 +331,30 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = d(8) }
         }
-        subRow1.addView(UiKit.pillBtn(this, "Create Account", p.indigo, Color.WHITE, compact = true).apply {
+        val regBtn = UiKit.pillBtn(this, "Create Account", p.indigo, Color.WHITE, compact = true).apply {
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
             setOnClickListener { openRegisterDialog() }
-        })
+        }
+        subRow1.addView(regBtn)
         subRow1.addView(UiKit.pillBtn(this, "Forgot PW", p.cardAlt, p.text, compact = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = d(8) }
             setOnClickListener { openForgotDialog() }
         })
+        subRow1.addView(UiKit.pillBtn(this, "Server URL", p.cardAlt, p.cyan, compact = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { openServerUrlDialog() }
+        })
         cCol.addView(subRow1)
+
+        uiScope.launch {
+            try {
+                val cfg = withContext(Dispatchers.IO) { api.fetchAuthConfig() }
+                if (cfg.optBoolean("public_register_enabled", false)) {
+                    regBtn.visibility = View.VISIBLE
+                }
+            } catch (_: Exception) {}
+        }
 
         val subRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         subRow2.addView(UiKit.pillBtn(this, "Recover Admin PW", p.cardAlt, p.amber, compact = true).apply {
@@ -360,7 +375,7 @@ class MainActivity : AppCompatActivity() {
         outer.addView(card)
 
         outer.addView(TextView(this).apply {
-            text = "AES-CTR + HMAC Encrypted • Local-First Sync • Full Mobile Access"
+            text = "AES-256-GCM + AndroidKeyStore • Usernames assigned by ADMIN-2"
             textSize = 11.5f
             setTextColor(p.muted)
             gravity = Gravity.CENTER
@@ -369,6 +384,37 @@ class MainActivity : AppCompatActivity() {
 
         scroll.addView(outer)
         hostContainer.addView(scroll)
+    }
+
+    private fun openServerUrlDialog() {
+        val p = UiKit.paletteByName(cache.themeName)
+        val d = { v: Int -> UiKit.dp(this, v) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.card)
+            setPadding(d(18), d(12), d(18), d(4))
+        }
+        val (uTil, uEd) = UiKit.inputBox(this, p, "Portal URL (HTTPS or Local)", cache.portalBaseUrl)
+        col.addView(uTil)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Portal Server URL")
+            .setView(col)
+            .setPositiveButton("Save") { _, _ ->
+                val v = uEd.text?.toString()?.trim().orEmpty()
+                if (v.startsWith("http://") || v.startsWith("https://")) {
+                    cache.portalBaseUrl = v
+                    api.baseUrl = cache.portalBaseUrl
+                    Toast.makeText(this, "Server updated", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("Reset Default") { _, _ ->
+                cache.portalBaseUrl = PortalApiClient.DEFAULT_PORTAL_URL
+                api.baseUrl = cache.portalBaseUrl
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun promptAdminPassword2(preauthToken: String, errBanner: TextView) {

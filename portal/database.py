@@ -1,8 +1,19 @@
-"""SQLite storage layer for Customer Desk Pro Cloud Portal."""
+"""Hardened SQLite/PostgreSQL storage layer for Customer Desk Pro Cloud Portal.
+
+Features:
+- AES-256-GCM (CDP2) encryption at rest for sensitive customer PII columns
+  (phone, email, address, dob, blood_group, custom_fields_json, photo_base64)
+- Zero plaintext file writes on disk (documents stored exclusively via HybridVaultStorage)
+- Per-customer document categories (add/delete with safe move to General)
+- Protected constant profile fields (Name, DOB, Address, Mobile Number, Photo) + Custom Fields
+- Per-user & per-admin `token_version` for instant session revocation
+- Recovery code rotation & default-credential health check
+"""
 
 from __future__ import annotations
 
 import copy
+import json
 import os
 import secrets
 import sqlite3
@@ -12,8 +23,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from portal.crypto_vault import decrypt_text, encrypt_text, get_vault_master_key
 from portal.pg_compat import PgConnectionWrapper, has_postgres_url
-from portal.security import hash_password, sanitize_filename, verify_password
+from portal.security import (
+    hash_password,
+    sanitize_filename,
+    sanitize_plain_text,
+    validate_category_name,
+    validate_custom_fields,
+    validate_username,
+    verify_password,
+)
+
+DEFAULT_CATEGORIES = ("ID Proof", "Education", "Finance", "General")
 
 
 def utc_now_iso() -> str:
@@ -23,14 +45,26 @@ def utc_now_iso() -> str:
 class PortalDatabase:
     _READ_TTL_SEC = 20.0
 
-    def __init__(self, db_path: Path, storage_dir: Path) -> None:
+    def __init__(self, db_path: Path, storage_dir: Path, *, pii_key: str = "") -> None:
         self.db_path = Path(db_path)
         self.storage_dir = Path(storage_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self._pii_key = (pii_key or "").strip() or get_vault_master_key(self.db_path.parent)
         self._cache_lock = threading.Lock()
         self._read_cache: dict[str, tuple[float, Any]] = {}
         self._init_schema()
+
+    def _enc_pii(self, value: str, context: str) -> str:
+        return encrypt_text(value, self._pii_key, context=context) if value else ""
+
+    def _dec_pii(self, value: str, context: str) -> str:
+        if not value:
+            return ""
+        try:
+            return decrypt_text(value, self._pii_key, context=context)
+        except Exception:
+            return ""
 
     def _cache_get(self, key: str) -> Any | None:
         now = time.monotonic()
@@ -130,6 +164,23 @@ class PortalDatabase:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS customer_categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(customer_id, name),
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS sub_categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category_name TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(category_name, name)
+                );
+
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     customer_id INTEGER,
@@ -155,9 +206,11 @@ class PortalDatabase:
                 );
                 """
             )
-            # Safe migrations for existing databases
             for col_sql in (
                 "ALTER TABLE customers ADD COLUMN photo_base64 TEXT DEFAULT ''",
+                "ALTER TABLE customers ADD COLUMN custom_fields_json TEXT DEFAULT ''",
+                "ALTER TABLE customers ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE customers ADD COLUMN deleted_at TEXT DEFAULT ''",
                 "ALTER TABLE documents ADD COLUMN sub_category TEXT DEFAULT ''",
                 "ALTER TABLE documents ADD COLUMN issue_date TEXT DEFAULT ''",
                 "ALTER TABLE documents ADD COLUMN expiry_date TEXT DEFAULT ''",
@@ -168,14 +221,14 @@ class PortalDatabase:
                 "ALTER TABLE tasks ADD COLUMN total_payable REAL NOT NULL DEFAULT 0",
                 "ALTER TABLE payments ADD COLUMN receipt_no TEXT DEFAULT ''",
                 "ALTER TABLE payments ADD COLUMN mode TEXT DEFAULT 'Cash'",
-                "ALTER TABLE customers ADD COLUMN deleted_at TEXT DEFAULT ''",
                 "ALTER TABLE admins ADD COLUMN password2_hash TEXT DEFAULT ''",
+                "ALTER TABLE admins ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1",
             ):
                 try:
                     conn.execute(col_sql)
                 except Exception:
                     pass
-            for default_cat in ("ID Proof", "Education", "Finance", "General"):
+            for default_cat in DEFAULT_CATEGORIES:
                 conn.execute(
                     "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
                     (default_cat, utc_now_iso()),
@@ -186,6 +239,8 @@ class PortalDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_portal_pay_cust ON payments(customer_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_portal_audit_cust ON audit_logs(customer_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_portal_cust_active ON customers(is_active, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_cust_cats_cust ON customer_categories(customer_id, id ASC)",
+                "CREATE INDEX IF NOT EXISTS idx_sub_cats_parent ON sub_categories(category_name, id ASC)",
             ):
                 try:
                     conn.execute(idx_sql)
@@ -193,7 +248,6 @@ class PortalDatabase:
                     pass
 
     def get_or_create_setting(self, key: str, generator) -> str:
-        """Persist secrets/config in the primary DB (survives Render ephemeral disk wipes)."""
         clean_key = (key or "").strip()
         with self._connect() as conn:
             row = conn.execute("SELECT v FROM portal_settings WHERE k = ?", (clean_key,)).fetchone()
@@ -207,6 +261,31 @@ class PortalDatabase:
             row2 = conn.execute("SELECT v FROM portal_settings WHERE k = ?", (clean_key,)).fetchone()
             return str(row2["v"]) if row2 and row2["v"] else val
 
+    # ── Customer CRUD & Protected Profile / Custom Fields ───────────────────
+
+    def _seed_customer_categories_conn(self, conn: Any, customer_id: int) -> None:
+        existing = conn.execute(
+            "SELECT name FROM customer_categories WHERE customer_id = ?",
+            (int(customer_id),),
+        ).fetchall()
+        if existing:
+            return
+        now = utc_now_iso()
+        cats = list(DEFAULT_CATEGORIES)
+        for row in conn.execute("SELECT name FROM categories ORDER BY id ASC").fetchall():
+            n = str(row["name"] or "").strip()
+            if n and n.lower() not in {c.lower() for c in cats}:
+                cats.append(n)
+        for row in conn.execute("SELECT DISTINCT category FROM documents WHERE customer_id = ?", (int(customer_id),)).fetchall():
+            n = str(row["category"] or "").strip()
+            if n and n.lower() not in {c.lower() for c in cats}:
+                cats.append(n)
+        for c in cats:
+            conn.execute(
+                "INSERT OR IGNORE INTO customer_categories (customer_id, name, created_at) VALUES (?, ?, ?)",
+                (int(customer_id), c, now),
+            )
+
     def create_customer(
         self,
         *,
@@ -219,24 +298,43 @@ class PortalDatabase:
         dob: str = "",
         blood_group: str = "",
         tier: str = "VERIFIED MEMBER",
+        custom_fields: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        uid = user_id.strip().upper()
-        if not uid:
-            raise ValueError("user_id is required")
+        uid = validate_username(user_id)
+        fname = sanitize_plain_text(full_name, max_len=120) or uid
         pw_hash = hash_password(password)
+        cfields = validate_custom_fields(custom_fields or [])
         now = utc_now_iso()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO customers
                 (user_id, full_name, phone, email, address, dob, blood_group, tier, password_hash, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, '', '', '', '', '', ?, ?, 1, ?)
                 """,
-                (uid, full_name.strip() or uid, phone.strip(), email.strip(), address.strip(), dob.strip(), blood_group.strip(), tier.strip() or "VERIFIED MEMBER", pw_hash, now),
+                (uid, fname, sanitize_plain_text(tier or "VERIFIED MEMBER", max_len=40) or "VERIFIED MEMBER", pw_hash, now),
             )
-            cid = cur.lastrowid
+            cid = int(cur.lastrowid)
+            ctx = f"cust:{cid}"
+            conn.execute(
+                """
+                UPDATE customers
+                SET phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, custom_fields_json = ?
+                WHERE id = ?
+                """,
+                (
+                    self._enc_pii(sanitize_plain_text(phone, max_len=40), ctx),
+                    self._enc_pii(sanitize_plain_text(email, max_len=120), ctx),
+                    self._enc_pii(sanitize_plain_text(address, max_len=240), ctx),
+                    self._enc_pii(sanitize_plain_text(dob, max_len=24), ctx),
+                    self._enc_pii(sanitize_plain_text(blood_group, max_len=16), ctx),
+                    self._enc_pii(json.dumps(cfields, ensure_ascii=False), ctx) if cfields else "",
+                    cid,
+                ),
+            )
+            self._seed_customer_categories_conn(conn, cid)
         self._cache_invalidate("admin_boot", "customers_list")
-        return self.get_customer_public(int(cid))  # type: ignore[return-value]
+        return self.get_customer_public(cid)  # type: ignore[return-value]
 
     def authenticate(self, user_id: str, password: str) -> dict[str, Any] | None:
         uid = (user_id or "").strip()
@@ -277,7 +375,7 @@ class PortalDatabase:
         return self._public_customer_dict(row) if row else None
 
     def list_customers(self) -> list[dict[str, Any]]:
-        """Lightweight customer listing (excludes heavy photo_base64 blobs for 10x faster loads)."""
+        """Lightweight customer listing (excludes heavy photo_base64 blobs for fast loads)."""
         cached = self._cache_get("customers_list")
         if cached is not None:
             return cached
@@ -285,7 +383,8 @@ class PortalDatabase:
             rows = conn.execute(
                 """
                 SELECT c.id, c.user_id, c.full_name, c.phone, c.email, c.address,
-                       c.dob, c.blood_group, c.tier, c.is_active, c.created_at,
+                       c.dob, c.blood_group, c.tier, c.custom_fields_json, c.token_version,
+                       c.is_active, c.created_at,
                        CASE WHEN COALESCE(c.photo_base64, '') != '' THEN 1 ELSE 0 END AS has_photo,
                        COUNT(d.id) AS doc_count
                 FROM customers c
@@ -297,14 +396,13 @@ class PortalDatabase:
             ).fetchall()
         out = []
         for r in rows:
-            item = self._public_customer_dict(r)
+            item = self._public_customer_dict(r, include_photo=False)
             item["has_photo"] = bool(r["has_photo"]) if "has_photo" in r.keys() else False
             item["doc_count"] = int(r["doc_count"])
             out.append(item)
         return self._cache_set("customers_list", out)
 
     def get_admin_bootstrap(self) -> dict[str, Any]:
-        """Single-connection bundle for Admin UI (customers + tasks + payments + categories)."""
         cached = self._cache_get("admin_boot")
         if cached is not None:
             return cached
@@ -312,7 +410,8 @@ class PortalDatabase:
             c_rows = conn.execute(
                 """
                 SELECT c.id, c.user_id, c.full_name, c.phone, c.email, c.address,
-                       c.dob, c.blood_group, c.tier, c.is_active, c.created_at,
+                       c.dob, c.blood_group, c.tier, c.custom_fields_json, c.token_version,
+                       c.is_active, c.created_at,
                        CASE WHEN COALESCE(c.photo_base64, '') != '' THEN 1 ELSE 0 END AS has_photo,
                        COUNT(d.id) AS doc_count
                 FROM customers c
@@ -344,14 +443,15 @@ class PortalDatabase:
 
         customers = []
         for r in c_rows:
-            item = self._public_customer_dict(r)
+            item = self._public_customer_dict(r, include_photo=False)
             item["has_photo"] = bool(r["has_photo"]) if "has_photo" in r.keys() else False
             item["doc_count"] = int(r["doc_count"])
             customers.append(item)
         tasks = [dict(r) for r in t_rows]
         payments = [dict(r) for r in p_rows]
         total_amount = round(sum(float(p["amount"] or 0.0) for p in payments), 2)
-        categories = [str(r["name"]) for r in cat_rows]
+        categories = self.list_all_categories_union()
+        sub_categories = self.list_sub_categories_map()
         return self._cache_set(
             "admin_boot",
             {
@@ -360,11 +460,11 @@ class PortalDatabase:
                 "payments": payments,
                 "total_amount": total_amount,
                 "categories": categories,
+                "sub_categories": sub_categories,
             },
         )
 
     def get_customer_bootstrap(self, customer_id: int) -> dict[str, Any] | None:
-        """Single-connection bundle for Customer Vault (profile + docs + audit + ledger + categories)."""
         cid = int(customer_id)
         ckey = f"cust_boot:{cid}"
         cached = self._cache_get(ckey)
@@ -374,14 +474,18 @@ class PortalDatabase:
             c_row = conn.execute("SELECT * FROM customers WHERE id = ?", (cid,)).fetchone()
             if not c_row:
                 return None
+            self._seed_customer_categories_conn(conn, cid)
             d_rows = conn.execute("SELECT * FROM documents WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
             a_rows = conn.execute(
-                "SELECT action, detail, ip_addr, created_at FROM audit_logs WHERE customer_id = ? ORDER BY id DESC LIMIT 15",
+                "SELECT action, detail, ip_addr, created_at FROM audit_logs WHERE customer_id = ? ORDER BY id DESC LIMIT 20",
                 (cid,),
             ).fetchall()
             t_rows = conn.execute("SELECT * FROM tasks WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
             p_rows = conn.execute("SELECT * FROM payments WHERE customer_id = ? ORDER BY id DESC", (cid,)).fetchall()
-            cat_rows = conn.execute("SELECT name FROM categories ORDER BY id ASC").fetchall()
+            cat_rows = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
         cust = self._public_customer_dict(c_row)
         docs = [self._doc_dict(r) for r in d_rows]
         tasks = [dict(r) for r in t_rows]
@@ -407,25 +511,132 @@ class PortalDatabase:
             "recent_activity": [dict(r) for r in a_rows],
             "ledger": ledger,
             "categories": [str(r["name"]) for r in cat_rows],
+            "sub_categories": self.list_sub_categories_map(),
         }
         return self._cache_set(ckey, res)
 
+    def update_customer_profile_self(
+        self,
+        customer_id: int,
+        *,
+        full_name: str | None = None,
+        phone: str | None = None,
+        email: str | None = None,
+        address: str | None = None,
+        dob: str | None = None,
+        blood_group: str | None = None,
+        custom_fields: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Allow customer to edit profile & custom fields, keeping user_id read-only and core fields intact."""
+        cid = int(customer_id)
+        current = self.get_customer_public(cid)
+        if not current:
+            return None
+        new_name = sanitize_plain_text(full_name, max_len=120) if full_name is not None else current["full_name"]
+        if not new_name:
+            raise ValueError("Full Name cannot be empty (core constant field).")
+        new_phone = sanitize_plain_text(phone, max_len=40) if phone is not None else current["phone"]
+        new_email = sanitize_plain_text(email, max_len=120) if email is not None else current["email"]
+        new_addr = sanitize_plain_text(address, max_len=240) if address is not None else current["address"]
+        new_dob = sanitize_plain_text(dob, max_len=24) if dob is not None else current["dob"]
+        new_bg = sanitize_plain_text(blood_group, max_len=16) if blood_group is not None else current["blood_group"]
+        new_cf = validate_custom_fields(custom_fields) if custom_fields is not None else current.get("custom_fields", [])
+
+        ctx = f"cust:{cid}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE customers
+                SET full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, custom_fields_json = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    self._enc_pii(new_phone, ctx),
+                    self._enc_pii(new_email, ctx),
+                    self._enc_pii(new_addr, ctx),
+                    self._enc_pii(new_dob, ctx),
+                    self._enc_pii(new_bg, ctx),
+                    self._enc_pii(json.dumps(new_cf, ensure_ascii=False), ctx) if new_cf else "",
+                    cid,
+                ),
+            )
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{cid}", f"cust_boot:{cid}")
+        return self.get_customer_public(cid)
+
+    # ── Per-Customer Category Management ────────────────────────────────────
+
+    def list_customer_categories(self, customer_id: int) -> list[str]:
+        cid = int(customer_id)
+        ckey = f"cust_cats:{cid}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+        with self._connect() as conn:
+            self._seed_customer_categories_conn(conn, cid)
+            rows = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        return self._cache_set(ckey, [str(r["name"]) for r in rows])
+
+    def add_customer_category(self, customer_id: int, name: str) -> list[str]:
+        cid = int(customer_id)
+        clean = validate_category_name(name)
+        with self._connect() as conn:
+            self._seed_customer_categories_conn(conn, cid)
+            existing = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                (cid, clean),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO customer_categories (customer_id, name, created_at) VALUES (?, ?, ?)",
+                    (cid, clean, utc_now_iso()),
+                )
+        self._cache_invalidate(f"cust_cats:{cid}", f"cust_boot:{cid}", "admin_boot")
+        return self.list_customer_categories(cid)
+
+    def delete_customer_category(self, customer_id: int, name: str) -> dict[str, Any]:
+        cid = int(customer_id)
+        clean = sanitize_plain_text(name, max_len=40)
+        if not clean:
+            raise ValueError("Category name is required.")
+        if clean.lower() == "general":
+            raise ValueError("The default 'General' category cannot be deleted.")
+        with self._connect() as conn:
+            self._seed_customer_categories_conn(conn, cid)
+            moved = conn.execute(
+                "UPDATE documents SET category = 'General' WHERE customer_id = ? AND LOWER(category) = LOWER(?)",
+                (cid, clean),
+            ).rowcount
+            cur = conn.execute(
+                "DELETE FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                (cid, clean),
+            )
+            if cur.rowcount == 0 and moved == 0:
+                raise ValueError(f"Category '{clean}' not found.")
+        self._cache_invalidate(f"cust_cats:{cid}", f"cust_boot:{cid}", f"docs:{cid}", "admin_boot")
+        return {"categories": self.list_customer_categories(cid), "moved_docs": int(moved)}
+
     def soft_delete_customer(self, customer_id: int) -> bool:
+        cid = int(customer_id)
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE customers SET is_active = 0, deleted_at = ? WHERE id = ?",
-                (utc_now_iso(), int(customer_id)),
+                "UPDATE customers SET is_active = 0, deleted_at = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (utc_now_iso(), cid),
             )
-        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{cid}", f"cust_boot:{cid}")
         return cur.rowcount > 0
 
     def restore_customer(self, customer_id: int) -> bool:
+        cid = int(customer_id)
         with self._connect() as conn:
             cur = conn.execute(
                 "UPDATE customers SET is_active = 1, deleted_at = '' WHERE id = ?",
-                (int(customer_id),),
+                (cid,),
             )
-        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{cid}", f"cust_boot:{cid}")
         return cur.rowcount > 0
 
     def list_deleted_customers(self) -> list[dict[str, Any]]:
@@ -435,18 +646,33 @@ class PortalDatabase:
             ).fetchall()
         out = []
         for r in rows:
-            d = self._public_customer_dict(r)
+            d = self._public_customer_dict(r, include_photo=False)
             d["deleted_at"] = r["deleted_at"]
             out.append(d)
         return out
 
-    def update_password(self, customer_id: int, new_password: str) -> None:
+    def update_password(self, customer_id: int, new_password: str) -> int:
+        cid = int(customer_id)
         pw_hash = hash_password(new_password)
         with self._connect() as conn:
             conn.execute(
-                "UPDATE customers SET password_hash = ? WHERE id = ?",
-                (pw_hash, int(customer_id)),
+                "UPDATE customers SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (pw_hash, cid),
             )
+            row = conn.execute("SELECT token_version FROM customers WHERE id = ?", (cid,)).fetchone()
+        self._cache_invalidate(f"cust:{cid}", f"cust_boot:{cid}")
+        return int(row["token_version"]) if row else 1
+
+    def bump_customer_token_version(self, customer_id: int) -> None:
+        cid = int(customer_id)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE customers SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (cid,),
+            )
+        self._cache_invalidate(f"cust:{cid}", f"cust_boot:{cid}")
+
+    # ── Document Metadata (NO plaintext file writes on disk!) ──────────────────
 
     def add_document(
         self,
@@ -462,21 +688,27 @@ class PortalDatabase:
         issue_date: str = "",
         expiry_date: str = "",
     ) -> dict[str, Any]:
+        cid = int(customer_id)
         doc_uid = f"DOC-{secrets.token_hex(6).upper()}"
         safe_orig = sanitize_filename(original_name)
         stored_name = f"{doc_uid}{ext}"
-        cust_dir = self.storage_dir / f"cust_{int(customer_id)}"
-        cust_dir.mkdir(parents=True, exist_ok=True)
-        dest = (cust_dir / stored_name).resolve()
-        if dest.parent != cust_dir.resolve():
-            raise ValueError("Unsafe storage path")
-        dest.write_bytes(data)
-
         now = utc_now_iso()
-        clean_title = (title or safe_orig).strip()[:120]
-        clean_cat = (category or "General").strip()[:40]
+        clean_title = sanitize_plain_text(title or safe_orig, max_len=120) or safe_orig
+        clean_cat = sanitize_plain_text(category or "General", max_len=40) or "General"
         with self._connect() as conn:
-            cur = conn.execute(
+            self._seed_customer_categories_conn(conn, cid)
+            existing_cat = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                (cid, clean_cat),
+            ).fetchone()
+            if existing_cat:
+                clean_cat = str(existing_cat["name"])
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO customer_categories (customer_id, name, created_at) VALUES (?, ?, ?)",
+                    (cid, clean_cat, now),
+                )
+            conn.execute(
                 """
                 INSERT INTO documents
                 (doc_uid, customer_id, title, category, sub_category, issue_date, expiry_date, original_name, stored_name, ext, size_bytes, uploaded_by, created_at)
@@ -484,12 +716,12 @@ class PortalDatabase:
                 """,
                 (
                     doc_uid,
-                    int(customer_id),
+                    cid,
                     clean_title,
                     clean_cat,
-                    (sub_category or "").strip()[:40],
-                    (issue_date or "").strip()[:20],
-                    (expiry_date or "").strip()[:20],
+                    sanitize_plain_text(sub_category, max_len=40),
+                    sanitize_plain_text(issue_date, max_len=20),
+                    sanitize_plain_text(expiry_date, max_len=20),
                     safe_orig,
                     stored_name,
                     ext,
@@ -498,9 +730,8 @@ class PortalDatabase:
                     now,
                 ),
             )
-            doc_id = cur.lastrowid
-        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{int(customer_id)}", f"docs:{int(customer_id)}")
-        return self.get_document_for_customer(int(customer_id), doc_uid)  # type: ignore[return-value]
+        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{cid}", f"docs:{cid}", f"cust_cats:{cid}")
+        return self.get_document_for_customer(cid, doc_uid)  # type: ignore[return-value]
 
     def list_documents_for_customer(self, customer_id: int) -> list[dict[str, Any]]:
         ckey = f"docs:{int(customer_id)}"
@@ -537,10 +768,11 @@ class PortalDatabase:
         return candidate
 
     def delete_document_for_customer(self, customer_id: int, doc_uid: str) -> bool:
-        doc = self.get_document_for_customer(customer_id, doc_uid)
+        cid = int(customer_id)
+        doc = self.get_document_for_customer(cid, doc_uid)
         if not doc:
             return False
-        path = self.get_document_path(customer_id, doc)
+        path = self.get_document_path(cid, doc)
         if path:
             try:
                 path.unlink()
@@ -549,9 +781,9 @@ class PortalDatabase:
         with self._connect() as conn:
             cur = conn.execute(
                 "DELETE FROM documents WHERE customer_id = ? AND doc_uid = ?",
-                (int(customer_id), doc_uid.strip().upper()),
+                (cid, doc_uid.strip().upper()),
             )
-        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{int(customer_id)}", f"docs:{int(customer_id)}")
+        self._cache_invalidate("admin_boot", "customers_list", f"cust_boot:{cid}", f"docs:{cid}")
         return cur.rowcount > 0
 
     def log_audit(
@@ -569,7 +801,14 @@ class PortalDatabase:
                 INSERT INTO audit_logs (customer_id, user_id, action, detail, ip_addr, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (customer_id, user_id[:64], action[:48], detail[:240], ip_addr[:64], utc_now_iso()),
+                (
+                    customer_id,
+                    sanitize_plain_text(user_id, max_len=64),
+                    sanitize_plain_text(action, max_len=48),
+                    sanitize_plain_text(detail, max_len=240),
+                    sanitize_plain_text(ip_addr, max_len=64),
+                    utc_now_iso(),
+                ),
             )
         if customer_id is not None:
             self._cache_invalidate(f"cust_boot:{int(customer_id)}")
@@ -589,7 +828,6 @@ class PortalDatabase:
         return [dict(r) for r in rows]
 
     def ensure_demo_customer(self) -> dict[str, Any] | None:
-        """Seed a demo account on first boot so the portal can be previewed immediately."""
         existing = self.get_customer_by_user_id("CUST-1001")
         if existing:
             return existing
@@ -605,7 +843,7 @@ class PortalDatabase:
             tier="PLATINUM MEMBER",
         )
 
-    # ── Dual Admin Accounts + Recovery Code ──────────────────────────────────
+    # ── Dual Admin Accounts + Recovery Code Rotation ─────────────────────────
 
     def create_or_ensure_admin(
         self,
@@ -635,25 +873,44 @@ class PortalDatabase:
             pw2_hash = hash_password(password2) if password2 else ""
             conn.execute(
                 """
-                INSERT INTO admins (admin_id, display_name, role, password_hash, password2_hash, recovery_hash, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO admins (admin_id, display_name, role, password_hash, password2_hash, recovery_hash, token_version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (aid, display_name.strip() or aid, role, pw_hash, pw2_hash, rec_hash, utc_now_iso()),
             )
             created = conn.execute("SELECT * FROM admins WHERE role = ? OR LOWER(admin_id) = LOWER(?)", (role, aid)).fetchone()
-        return self._admin_public_dict(created) if created else {"admin_id": aid, "display_name": display_name.strip() or aid, "role": role, "is_owner": role == "backup_admin"}
+        return self._admin_public_dict(created) if created else {"admin_id": aid, "display_name": display_name.strip() or aid, "role": role, "is_owner": role == "backup_admin", "token_version": 1}
 
     def ensure_default_admins(self) -> list[dict[str, Any]]:
-        """Ensure 2 separate Admin IDs exist (Support Admin-1 + Owner Admin-2) with recovery codes."""
+        """Seed 2 Admin accounts (env overrides supported)."""
+        a1_pw = os.environ.get("PORTAL_ADMIN1_PASSWORD", "").strip() or "admin1234"
+        a1_rec = os.environ.get("PORTAL_ADMIN1_RECOVERY", "").strip() or "REC-ALPHA-2026"
+        a2_pw = os.environ.get("PORTAL_ADMIN2_PASSWORD", "").strip() or "admin2345"
+        a2_pw2 = os.environ.get("PORTAL_ADMIN2_PASSWORD2", "").strip() or "master2026"
+        a2_rec = os.environ.get("PORTAL_ADMIN2_RECOVERY", "").strip() or "REC-BETA-2026"
         seeded = [
-            ("ADMIN-1", "Primary Admin", "admin1234", "REC-ALPHA-2026", "owner", ""),
-            ("ADMIN-2", "Backup Admin", "admin2345", "REC-BETA-2026", "backup_admin", "master2026"),
+            ("ADMIN-1", "Primary Admin", a1_pw, a1_rec, "owner", ""),
+            ("ADMIN-2", "Backup Admin", a2_pw, a2_rec, "backup_admin", a2_pw2),
         ]
         out: list[dict[str, Any]] = []
         for aid, name, pw, rec, role, pw2 in seeded:
             info = self.create_or_ensure_admin(admin_id=aid, display_name=name, password=pw, recovery_code=rec, role=role, password2=pw2)
             out.append({"admin_id": info["admin_id"], "role": info["role"]})
         return out
+
+    def get_admin_security_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        with self._connect() as conn:
+            rows = conn.execute("SELECT admin_id, role, password_hash, password2_hash, recovery_hash FROM admins").fetchall()
+        for r in rows:
+            aid = str(r["admin_id"])
+            if verify_password("admin1234", r["password_hash"]) or verify_password("admin2345", r["password_hash"]):
+                warnings.append(f"{aid} is still using the default login password — change it in Manage Admins.")
+            if r["role"] == "backup_admin" and verify_password("master2026", str(r["password2_hash"] or "")):
+                warnings.append(f"{aid} is still using the default 2nd Master Password — rotate it in Manage Admins.")
+            if verify_password("REC-ALPHA-2026", r["recovery_hash"]) or verify_password("REC-BETA-2026", r["recovery_hash"]):
+                warnings.append(f"{aid} is still using a public default Recovery Code — set a private recovery code in Manage Admins.")
+        return warnings
 
     def get_admin_public(self, admin_pk: int) -> dict[str, Any] | None:
         ckey = f"adm:{int(admin_pk)}"
@@ -689,6 +946,12 @@ class PortalDatabase:
             return False
         return verify_password(password2 or "", str(pw2_hash))
 
+    def bump_admin_token_version(self, admin_pk: int) -> None:
+        aid = int(admin_pk)
+        with self._connect() as conn:
+            conn.execute("UPDATE admins SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?", (aid,))
+        self._cache_invalidate(f"adm:{aid}")
+
     def update_admin_credentials(
         self,
         target_admin_id: str,
@@ -696,6 +959,7 @@ class PortalDatabase:
         new_admin_id: str | None = None,
         new_password: str | None = None,
         new_password2: str | None = None,
+        new_recovery_code: str | None = None,
     ) -> dict[str, Any] | None:
         target = (target_admin_id or "").strip()
         target_role = "backup_admin" if target.upper() == "ADMIN-2" else ("owner" if target.upper() == "ADMIN-1" else "")
@@ -706,13 +970,25 @@ class PortalDatabase:
             ).fetchone()
             if not row:
                 return None
-            aid = (new_admin_id.strip().upper() if new_admin_id and new_admin_id.strip() else row["admin_id"])
-            conn.execute("UPDATE admins SET admin_id = ? WHERE id = ?", (aid, int(row["id"])))
+            pk = int(row["id"])
+            aid = validate_username(new_admin_id) if (new_admin_id and new_admin_id.strip()) else row["admin_id"]
+            conn.execute("UPDATE admins SET admin_id = ? WHERE id = ?", (aid, pk))
+            changed_secret = False
             if new_password:
-                conn.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (hash_password(new_password), int(row["id"])))
+                conn.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (hash_password(new_password), pk))
+                changed_secret = True
             if new_password2:
-                conn.execute("UPDATE admins SET password2_hash = ? WHERE id = ?", (hash_password(new_password2), int(row["id"])))
-            updated = conn.execute("SELECT * FROM admins WHERE id = ?", (int(row["id"]),)).fetchone()
+                conn.execute("UPDATE admins SET password2_hash = ? WHERE id = ?", (hash_password(new_password2), pk))
+                changed_secret = True
+            if new_recovery_code and new_recovery_code.strip():
+                clean_rec = sanitize_plain_text(new_recovery_code, max_len=64).upper()
+                if len(clean_rec) < 8:
+                    raise ValueError("Recovery code must be at least 8 characters long.")
+                conn.execute("UPDATE admins SET recovery_hash = ? WHERE id = ?", (hash_password(clean_rec), pk))
+                changed_secret = True
+            if changed_secret:
+                conn.execute("UPDATE admins SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?", (pk,))
+            updated = conn.execute("SELECT * FROM admins WHERE id = ?", (pk,)).fetchone()
         self._cache_invalidate("adm:")
         return self._admin_public_dict(updated) if updated else None
 
@@ -726,10 +1002,12 @@ class PortalDatabase:
                 return False
             if not verify_password((recovery_code or "").strip().upper(), row["recovery_hash"]):
                 return False
+            pk = int(row["id"])
             conn.execute(
-                "UPDATE admins SET password_hash = ? WHERE id = ?",
-                (hash_password(new_password), int(row["id"])),
+                "UPDATE admins SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (hash_password(new_password), pk),
             )
+        self._cache_invalidate(f"adm:{pk}")
         return True
 
     @staticmethod
@@ -737,12 +1015,14 @@ class PortalDatabase:
         aid = str(row["admin_id"])
         role = str(row["role"])
         is_owner = role == "backup_admin" or aid.upper() == "ADMIN-2"
+        keys = row.keys()
         return {
             "id": int(row["id"]),
             "admin_id": aid,
             "display_name": row["display_name"],
             "role": role,
             "is_owner": is_owner,
+            "token_version": int(row["token_version"]) if "token_version" in keys and row["token_version"] else 1,
         }
 
     def set_document_cloud_refs(self, doc_uid: str, tg_primary_file_id: str, tg_backup_file_id: str) -> None:
@@ -765,35 +1045,51 @@ class PortalDatabase:
         dob: str | None = None,
         blood_group: str | None = None,
         tier: str | None = None,
+        custom_fields: list[dict[str, str]] | None = None,
         new_password: str | None = None,
     ) -> dict[str, Any] | None:
+        cid = int(customer_id)
+        current = self.get_customer_public(cid)
+        if not current:
+            return None
+        uid = validate_username(user_id) if (user_id is not None and user_id.strip()) else current["user_id"]
+        fname = sanitize_plain_text(full_name, max_len=120) if (full_name is not None and full_name.strip()) else current["full_name"]
+        ph = sanitize_plain_text(phone, max_len=40) if phone is not None else current["phone"]
+        em = sanitize_plain_text(email, max_len=120) if email is not None else current["email"]
+        addr = sanitize_plain_text(address, max_len=240) if address is not None else current["address"]
+        dbv = sanitize_plain_text(dob, max_len=24) if dob is not None else current["dob"]
+        bg = sanitize_plain_text(blood_group, max_len=16) if blood_group is not None else current["blood_group"]
+        tr = sanitize_plain_text(tier, max_len=40) if (tier is not None and tier.strip()) else current["tier"]
+        cf = validate_custom_fields(custom_fields) if custom_fields is not None else current.get("custom_fields", [])
+
+        ctx = f"cust:{cid}"
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM customers WHERE id = ?", (int(customer_id),)).fetchone()
-            if not row:
-                return None
-            uid = (user_id.strip().upper() if user_id is not None and user_id.strip() else row["user_id"])
-            fname = (full_name.strip() if full_name is not None and full_name.strip() else row["full_name"])
-            ph = phone.strip() if phone is not None else row["phone"]
-            em = email.strip() if email is not None else row["email"]
-            addr = address.strip() if address is not None else row["address"]
-            dbv = dob.strip() if dob is not None else row["dob"]
-            bg = blood_group.strip() if blood_group is not None else row["blood_group"]
-            tr = (tier.strip() if tier is not None and tier.strip() else row["tier"])
             conn.execute(
                 """
                 UPDATE customers
-                SET user_id = ?, full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, tier = ?
+                SET user_id = ?, full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, tier = ?, custom_fields_json = ?
                 WHERE id = ?
                 """,
-                (uid, fname, ph, em, addr, dbv, bg, tr, int(customer_id)),
+                (
+                    uid,
+                    fname,
+                    self._enc_pii(ph, ctx),
+                    self._enc_pii(em, ctx),
+                    self._enc_pii(addr, ctx),
+                    self._enc_pii(dbv, ctx),
+                    self._enc_pii(bg, ctx),
+                    tr,
+                    self._enc_pii(json.dumps(cf, ensure_ascii=False), ctx) if cf else "",
+                    cid,
+                ),
             )
             if new_password:
                 conn.execute(
-                    "UPDATE customers SET password_hash = ? WHERE id = ?",
-                    (hash_password(new_password), int(customer_id)),
+                    "UPDATE customers SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                    (hash_password(new_password), cid),
                 )
-        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
-        return self.get_customer_public(int(customer_id))
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{cid}", f"cust_boot:{cid}")
+        return self.get_customer_public(cid)
 
     def list_categories(self) -> list[str]:
         cached = self._cache_get("categories")
@@ -804,9 +1100,7 @@ class PortalDatabase:
         return self._cache_set("categories", [str(r["name"]) for r in rows])
 
     def add_category(self, name: str) -> str:
-        clean = (name or "").strip()[:40]
-        if not clean:
-            raise ValueError("Category name is required.")
+        clean = validate_category_name(name)
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO categories (name, parent_name, created_at) VALUES (?, '', ?)",
@@ -814,6 +1108,86 @@ class PortalDatabase:
             )
         self._cache_invalidate("categories", "admin_boot", "cust_boot:")
         return clean
+
+    def delete_category(self, name: str) -> bool:
+        clean = sanitize_plain_text(name, max_len=40)
+        if clean.lower() == "general":
+            raise ValueError("Default 'General' category cannot be deleted.")
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM categories WHERE LOWER(name) = LOWER(?)", (clean,))
+        self._cache_invalidate("categories", "admin_boot", "cust_boot:")
+        return cur.rowcount > 0
+
+    def list_all_categories_union(self) -> list[str]:
+        """Collect global + all customer categories so ADMIN-2 can add sub-categories inside any of them."""
+        seen: dict[str, str] = {}
+        with self._connect() as conn:
+            for sql in (
+                "SELECT name FROM categories ORDER BY id ASC",
+                "SELECT name FROM customer_categories ORDER BY id ASC",
+                "SELECT DISTINCT category_name AS name FROM sub_categories ORDER BY id ASC",
+            ):
+                for r in conn.execute(sql).fetchall():
+                    n = str(r["name"] or "").strip()
+                    if n and n.lower() not in seen:
+                        seen[n.lower()] = n
+        return list(seen.values())
+
+    def list_sub_categories_map(self) -> dict[str, list[str]]:
+        cached = self._cache_get("sub_cats_map")
+        if cached is not None:
+            return cached
+        out: dict[str, list[str]] = {}
+        with self._connect() as conn:
+            rows = conn.execute("SELECT category_name, name FROM sub_categories ORDER BY id ASC").fetchall()
+        for r in rows:
+            cat = str(r["category_name"] or "").strip()
+            sub = str(r["name"] or "").strip()
+            if cat and sub:
+                out.setdefault(cat, []).append(sub)
+        return self._cache_set("sub_cats_map", out)
+
+    def add_sub_category(self, category_name: str, sub_name: str) -> dict[str, list[str]]:
+        cat_clean = validate_category_name(category_name)
+        sub_clean = validate_category_name(sub_name)
+        with self._connect() as conn:
+            # Reuse canonical casing of parent category if already present
+            row = conn.execute(
+                "SELECT name FROM categories WHERE LOWER(name) = LOWER(?)",
+                (cat_clean,),
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    "SELECT name FROM customer_categories WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                    (cat_clean,),
+                ).fetchone()
+            canonical_cat = str(row["name"]) if row else cat_clean
+            existing = conn.execute(
+                "SELECT id FROM sub_categories WHERE LOWER(category_name) = LOWER(?) AND LOWER(name) = LOWER(?)",
+                (canonical_cat, sub_clean),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO sub_categories (category_name, name, created_at) VALUES (?, ?, ?)",
+                    (canonical_cat, sub_clean, utc_now_iso()),
+                )
+        self._cache_invalidate("sub_cats_map", "admin_boot", "cust_boot:", "cust_cats:")
+        return self.list_sub_categories_map()
+
+    def delete_sub_category(self, category_name: str, sub_name: str) -> dict[str, list[str]]:
+        cat_clean = sanitize_plain_text(category_name, max_len=40)
+        sub_clean = sanitize_plain_text(sub_name, max_len=40)
+        if not cat_clean or not sub_clean:
+            raise ValueError("Category and Sub-Category name are required.")
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM sub_categories WHERE LOWER(category_name) = LOWER(?) AND LOWER(name) = LOWER(?)",
+                (cat_clean, sub_clean),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"Sub-category '{sub_clean}' not found in '{cat_clean}'.")
+        self._cache_invalidate("sub_cats_map", "admin_boot", "cust_boot:", "cust_cats:")
+        return self.list_sub_categories_map()
 
     def update_document_meta(
         self,
@@ -829,11 +1203,25 @@ class PortalDatabase:
             row = conn.execute("SELECT * FROM documents WHERE doc_uid = ?", (doc_uid.strip().upper(),)).fetchone()
             if not row:
                 return None
-            new_title = (title.strip()[:120] if title is not None and title.strip() else row["title"])
-            new_cat = (category.strip()[:40] if category is not None and category.strip() else row["category"])
-            new_sub = (sub_category.strip()[:40] if sub_category is not None else row["sub_category"])
-            new_issue = (issue_date.strip()[:20] if issue_date is not None else row["issue_date"])
-            new_exp = (expiry_date.strip()[:20] if expiry_date is not None else row["expiry_date"])
+            cid = int(row["customer_id"])
+            new_title = sanitize_plain_text(title, max_len=120) if (title is not None and title.strip()) else row["title"]
+            new_cat = sanitize_plain_text(category, max_len=40) if (category is not None and category.strip()) else row["category"]
+            if new_cat:
+                self._seed_customer_categories_conn(conn, cid)
+                existing_cat = conn.execute(
+                    "SELECT name FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                    (cid, new_cat),
+                ).fetchone()
+                if existing_cat:
+                    new_cat = str(existing_cat["name"])
+                else:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO customer_categories (customer_id, name, created_at) VALUES (?, ?, ?)",
+                        (cid, new_cat, utc_now_iso()),
+                    )
+            new_sub = sanitize_plain_text(sub_category, max_len=40) if sub_category is not None else row["sub_category"]
+            new_issue = sanitize_plain_text(issue_date, max_len=20) if issue_date is not None else row["issue_date"]
+            new_exp = sanitize_plain_text(expiry_date, max_len=20) if expiry_date is not None else row["expiry_date"]
             conn.execute(
                 """
                 UPDATE documents
@@ -844,22 +1232,19 @@ class PortalDatabase:
             )
             updated = conn.execute("SELECT * FROM documents WHERE doc_uid = ?", (doc_uid.strip().upper(),)).fetchone()
         if updated:
-            self._cache_invalidate("docs:", "cust_boot:")
+            self._cache_invalidate("docs:", "cust_boot:", f"cust_cats:{int(updated['customer_id'])}")
         return self._doc_dict(updated) if updated else None
 
     def set_customer_photo(self, customer_id: int, photo_base64: str) -> None:
+        cid = int(customer_id)
+        ctx = f"cust:{cid}"
+        enc_photo = self._enc_pii((photo_base64 or "").strip(), ctx) if (photo_base64 or "").strip() else ""
         with self._connect() as conn:
             conn.execute(
                 "UPDATE customers SET photo_base64 = ? WHERE id = ?",
-                ((photo_base64 or "").strip(), int(customer_id)),
+                (enc_photo, cid),
             )
-        self._cache_invalidate("admin_boot", "customers_list", f"cust:{int(customer_id)}", f"cust_boot:{int(customer_id)}")
-
-    def delete_category(self, name: str) -> bool:
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM categories WHERE LOWER(name) = LOWER(?)", ((name or "").strip(),))
-        self._cache_invalidate("categories", "admin_boot", "cust_boot:")
-        return cur.rowcount > 0
+        self._cache_invalidate("admin_boot", "customers_list", f"cust:{cid}", f"cust_boot:{cid}")
 
     def add_task(
         self,
@@ -871,7 +1256,7 @@ class PortalDatabase:
         gst_pct: float = 0.0,
         customer_id: int | None = None,
     ) -> dict[str, Any]:
-        clean = (title or "").strip()[:160]
+        clean = sanitize_plain_text(title, max_len=160)
         if not clean:
             raise ValueError("Task title is required.")
         base = max(0.0, float(amount or 0.0))
@@ -885,7 +1270,7 @@ class PortalDatabase:
                 INSERT INTO tasks (customer_id, title, due_date, amount, discount, gst_pct, total_payable, status, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
-                (customer_id, clean, (due_date or "").strip()[:20], base, disc, float(gst_pct or 0.0), total_payable, utc_now_iso()),
+                (customer_id, clean, sanitize_plain_text(due_date, max_len=20), base, disc, float(gst_pct or 0.0), total_payable, utc_now_iso()),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
         self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
@@ -893,7 +1278,7 @@ class PortalDatabase:
 
     def complete_task(self, task_id: int, status: str = "completed") -> bool:
         with self._connect() as conn:
-            cur = conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, int(task_id)))
+            cur = conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (sanitize_plain_text(status, max_len=24), int(task_id)))
         self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
         return cur.rowcount > 0
 
@@ -941,7 +1326,7 @@ class PortalDatabase:
         with self._connect() as conn:
             cur = conn.execute(
                 "INSERT INTO payments (customer_id, amount, note, paid_date, created_at) VALUES (?, ?, ?, ?, ?)",
-                (customer_id, float(amount), (note or "").strip()[:160], (paid_date or "").strip()[:20], utc_now_iso()),
+                (customer_id, float(amount), sanitize_plain_text(note, max_len=160), sanitize_plain_text(paid_date, max_len=20), utc_now_iso()),
             )
             row = conn.execute("SELECT * FROM payments WHERE id = ?", (cur.lastrowid,)).fetchone()
         self._cache_invalidate("admin_boot", "cust_boot:", "ledger:")
@@ -960,19 +1345,33 @@ class PortalDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    @staticmethod
-    def _public_customer_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _public_customer_dict(self, row: sqlite3.Row, *, include_photo: bool = True) -> dict[str, Any]:
+        cid = int(row["id"])
+        ctx = f"cust:{cid}"
+        keys = row.keys()
+        raw_cf = self._dec_pii(str(row["custom_fields_json"] or ""), ctx) if "custom_fields_json" in keys else ""
+        try:
+            custom_fields = json.loads(raw_cf) if raw_cf else []
+            if not isinstance(custom_fields, list):
+                custom_fields = []
+        except Exception:
+            custom_fields = []
+        photo_val = ""
+        if include_photo and "photo_base64" in keys and row["photo_base64"]:
+            photo_val = self._dec_pii(str(row["photo_base64"]), ctx)
         return {
-            "id": int(row["id"]),
+            "id": cid,
             "user_id": row["user_id"],
             "full_name": row["full_name"],
-            "phone": row["phone"] or "",
-            "email": row["email"] or "",
-            "address": row["address"] or "",
-            "dob": row["dob"] or "",
-            "blood_group": row["blood_group"] or "",
+            "phone": self._dec_pii(str(row["phone"] or ""), ctx),
+            "email": self._dec_pii(str(row["email"] or ""), ctx),
+            "address": self._dec_pii(str(row["address"] or ""), ctx),
+            "dob": self._dec_pii(str(row["dob"] or ""), ctx),
+            "blood_group": self._dec_pii(str(row["blood_group"] or ""), ctx),
             "tier": row["tier"] or "VERIFIED MEMBER",
-            "photo_base64": row["photo_base64"] if "photo_base64" in row.keys() and row["photo_base64"] else "",
+            "custom_fields": custom_fields,
+            "photo_base64": photo_val,
+            "token_version": int(row["token_version"]) if "token_version" in keys and row["token_version"] else 1,
             "is_active": bool(row["is_active"]),
             "created_at": row["created_at"],
         }

@@ -5,21 +5,24 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 /**
- * Local-First Offline Vault Cache & Session Store for Android.
- * Persists Customer, ADMIN-1, and ADMIN-2 sessions, offline files, PDF previews,
- * metadata, billing ledger, 5 theme preferences, and folder password locks.
+ * Local-First Offline Vault Cache & Session Store for Android (v3.0).
+ * Protected by hardware-backed AndroidKeyStore AES-256-GCM encryption at rest.
  */
 class LocalVaultCache(context: Context) {
 
@@ -30,24 +33,45 @@ class LocalVaultCache(context: Context) {
 
     private fun safeKey(raw: String): String = raw.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
-    // ── Session & Theme Persistence ──────────────────────────────────────────
+    var portalBaseUrl: String
+        get() = prefs.getString("portal_base_url", PortalApiClient.DEFAULT_PORTAL_URL)
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: PortalApiClient.DEFAULT_PORTAL_URL
+        set(value) {
+            val clean = value.trim().trimEnd('/')
+            if (clean.startsWith("http://") || clean.startsWith("https://")) {
+                prefs.edit().putString("portal_base_url", clean).apply()
+            }
+        }
+
+    // ── Session & Theme Persistence (AES-256-GCM Encrypted Token) ────────────
 
     fun saveSession(role: String, token: String, userJson: JSONObject) {
+        val encTok = CryptoVaultAndroid.encryptText(token, "session_token")
+        val encUser = CryptoVaultAndroid.encryptText(userJson.toString(), "session_user")
         prefs.edit()
             .putString("session_role", role)
-            .putString("session_token", token)
-            .putString("session_user", userJson.toString())
+            .putString("session_token", encTok)
+            .putString("session_user", encUser)
             .apply()
     }
 
+    fun updateSessionToken(token: String) {
+        val encTok = CryptoVaultAndroid.encryptText(token, "session_token")
+        prefs.edit().putString("session_token", encTok).apply()
+    }
+
     fun updateSessionUser(userJson: JSONObject) {
-        prefs.edit().putString("session_user", userJson.toString()).apply()
+        val encUser = CryptoVaultAndroid.encryptText(userJson.toString(), "session_user")
+        prefs.edit().putString("session_user", encUser).apply()
     }
 
     fun loadSession(): Triple<String, String, JSONObject>? {
         val role = prefs.getString("session_role", null) ?: return null
-        val token = prefs.getString("session_token", null) ?: return null
-        val userStr = prefs.getString("session_user", null) ?: return null
+        val tokRaw = prefs.getString("session_token", null) ?: return null
+        val userRaw = prefs.getString("session_user", null) ?: return null
+        val token = CryptoVaultAndroid.decryptText(tokRaw, "session_token") ?: return null
+        val userStr = CryptoVaultAndroid.decryptText(userRaw, "session_user") ?: return null
         return try {
             Triple(role, token, JSONObject(userStr))
         } catch (_: Exception) {
@@ -73,23 +97,41 @@ class LocalVaultCache(context: Context) {
             themeName = if (value) "midnight" else "daylight"
         }
 
-    // ── Binary File & Preview Cache ──────────────────────────────────────────
+    // ── AES-256-GCM Binary File & Preview Cache ──────────────────────────────
 
     private fun docFile(docUid: String) = File(docsDir, "${safeKey(docUid)}.bin")
     private fun previewFile(docUid: String, page: Int) = File(previewsDir, "${safeKey(docUid)}_p$page.png")
+
+    private fun sealFile(f: File, plain: ByteArray, ctx: String) {
+        val enc = try {
+            CryptoVaultAndroid.encryptBytes(plain, ctx.toByteArray(Charsets.UTF_8))
+        } catch (_: Exception) {
+            plain
+        }
+        f.writeBytes(enc)
+    }
+
+    private fun openFile(f: File, ctx: String): ByteArray? {
+        if (!f.isFile || f.length() <= 0) return null
+        return try {
+            CryptoVaultAndroid.decryptBytes(f.readBytes(), ctx.toByteArray(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun hasDocCached(docUid: String): Boolean = docFile(docUid).let { it.isFile && it.length() > 0 }
 
     fun hasPreviewCached(docUid: String, page: Int = 1): Boolean = previewFile(docUid, page).let { it.isFile && it.length() > 0 }
 
-    fun getDocOrNull(docUid: String): ByteArray? = docFile(docUid).takeIf { it.isFile && it.length() > 0 }?.readBytes()
+    fun getDocOrNull(docUid: String): ByteArray? = openFile(docFile(docUid), "doc:${safeKey(docUid)}")
 
     fun putDoc(docUid: String, bytes: ByteArray) {
-        docFile(docUid).writeBytes(bytes)
+        sealFile(docFile(docUid), bytes, "doc:${safeKey(docUid)}")
     }
 
     fun putPreview(docUid: String, page: Int, bytes: ByteArray) {
-        previewFile(docUid, page).writeBytes(bytes)
+        sealFile(previewFile(docUid, page), bytes, "prev:${safeKey(docUid)}:$page")
     }
 
     fun getDocOrFetch(docUid: String, api: PortalApiClient): ByteArray {
@@ -100,10 +142,9 @@ class LocalVaultCache(context: Context) {
     }
 
     fun getPreviewOrFetch(docUid: String, page: Int, api: PortalApiClient): ByteArray {
-        val f = previewFile(docUid, page)
-        if (f.isFile && f.length() > 0) return f.readBytes()
+        openFile(previewFile(docUid, page), "prev:${safeKey(docUid)}:$page")?.let { return it }
         val fresh = api.downloadPreviewImageBytes(docUid, page)
-        f.writeBytes(fresh)
+        putPreview(docUid, page, fresh)
         return fresh
     }
 
@@ -112,26 +153,26 @@ class LocalVaultCache(context: Context) {
         previewsDir.listFiles()?.forEach { it.delete() }
     }
 
-    // ── JSON Metadata Caches ─────────────────────────────────────────────────
+    // ── AES-256-GCM JSON Metadata Caches ─────────────────────────────────────
 
     private fun metaFile(key: String) = File(metaDir, "${safeKey(key)}.json")
 
     fun saveJsonArray(key: String, arr: JSONArray) {
-        metaFile(key).writeText(arr.toString())
+        sealFile(metaFile(key), arr.toString().toByteArray(Charsets.UTF_8), "meta:${safeKey(key)}")
     }
 
     fun loadJsonArray(key: String): JSONArray? {
-        val f = metaFile(key)
-        return if (f.isFile) try { JSONArray(f.readText()) } catch (_: Exception) { null } else null
+        val raw = openFile(metaFile(key), "meta:${safeKey(key)}") ?: return null
+        return try { JSONArray(raw.toString(Charsets.UTF_8)) } catch (_: Exception) { null }
     }
 
     fun saveJsonObject(key: String, obj: JSONObject) {
-        metaFile(key).writeText(obj.toString())
+        sealFile(metaFile(key), obj.toString().toByteArray(Charsets.UTF_8), "meta:${safeKey(key)}")
     }
 
     fun loadJsonObject(key: String): JSONObject? {
-        val f = metaFile(key)
-        return if (f.isFile) try { JSONObject(f.readText()) } catch (_: Exception) { null } else null
+        val raw = openFile(metaFile(key), "meta:${safeKey(key)}") ?: return null
+        return try { JSONObject(raw.toString(Charsets.UTF_8)) } catch (_: Exception) { null }
     }
 
     // ── Persistent Customer Profile, Sync Cooldown & Local Backup Archive ────
@@ -229,11 +270,20 @@ class LocalVaultCache(context: Context) {
         }
     }
 
-    // ── Custom Folders + Optional Password Lock ──────────────────────────────
+    // ── Custom Folders + PBKDF2-HMAC-SHA256 Password Lock ──────────────────
 
     private fun sha256(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun pbkdf2FolderHash(password: String, saltBytes: ByteArray? = null): String {
+        val salt = saltBytes ?: ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val spec = PBEKeySpec(password.toCharArray(), salt, 65_536, 256)
+        val key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        val sb = Base64.encodeToString(salt, Base64.NO_WRAP)
+        val kb = Base64.encodeToString(key, Base64.NO_WRAP)
+        return "pbkdf2$$sb$$kb"
     }
 
     fun addCustomFolder(userId: String, folderName: String, password: String?) {
@@ -241,7 +291,7 @@ class LocalVaultCache(context: Context) {
         if (clean.isEmpty()) return
         val key = "folders_${userId.uppercase()}"
         val obj = loadJsonObject(key) ?: JSONObject()
-        val hash = if (!password.isNullOrBlank()) sha256("${userId.uppercase()}|$clean|$password") else ""
+        val hash = if (!password.isNullOrBlank()) pbkdf2FolderHash(password) else ""
         obj.put(clean, hash)
         saveJsonObject(key, obj)
     }
@@ -263,6 +313,12 @@ class LocalVaultCache(context: Context) {
         val obj = loadJsonObject(key) ?: return true
         val stored = obj.optString(folderName)
         if (stored.isEmpty()) return true
+        if (stored.startsWith("pbkdf2$")) {
+            val parts = stored.split("$")
+            if (parts.size != 3) return false
+            val salt = Base64.decode(parts[1], Base64.NO_WRAP)
+            return MessageDigest.isEqual(stored.toByteArray(), pbkdf2FolderHash(password, salt).toByteArray())
+        }
         return stored == sha256("${userId.uppercase()}|$folderName|$password")
     }
 }
