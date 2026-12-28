@@ -79,20 +79,21 @@ class CloudAndUpdaterDialog(QDialog):
         cloud_form.addRow(test_btn, self.conn_status)
         root.addWidget(cloud_box)
 
-        # ── Dual Admin Recovery ─────────────────────────────────────────────
-        rec_box = QGroupBox("Admin Password Recovery")
+        # ── Account Recovery ────────────────────────────────────────────────
+        rec_box = QGroupBox("Account Recovery")
         rec_form = QFormLayout(rec_box)
-        self.rec_admin_id = QLineEdit("ADMIN-1")
+        self.rec_admin_id = QLineEdit()
+        self.rec_admin_id.setPlaceholderText("Account ID")
         self.rec_code = QLineEdit()
-        self.rec_code.setPlaceholderText("Private recovery code")
+        self.rec_code.setPlaceholderText("Recovery key or registered phone")
         self.rec_new_pw = QLineEdit()
         self.rec_new_pw.setEchoMode(QLineEdit.Password)
         self.rec_new_pw.setPlaceholderText("New password (min 8 chars)")
         rec_btn = QPushButton("Reset Password")
         rec_btn.setIcon(svg_icon("key", "#38BDF8", 16))
         rec_btn.clicked.connect(self._recover_admin)
-        rec_form.addRow("Admin ID:", self.rec_admin_id)
-        rec_form.addRow("Recovery Code:", self.rec_code)
+        rec_form.addRow("Account ID:", self.rec_admin_id)
+        rec_form.addRow("Recovery Key:", self.rec_code)
         rec_form.addRow("New Password:", self.rec_new_pw)
         rec_form.addRow("", rec_btn)
         root.addWidget(rec_box)
@@ -168,12 +169,12 @@ class CloudAndUpdaterDialog(QDialog):
     def _recover_admin(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
         payload = json.dumps({
-            "admin_id": self.rec_admin_id.text().strip(),
-            "recovery_code": self.rec_code.text().strip(),
+            "account_id": self.rec_admin_id.text().strip(),
+            "proof": self.rec_code.text().strip(),
             "new_password": self.rec_new_pw.text(),
         }).encode("utf-8")
         req = urllib.request.Request(
-            f"{base}/api/admin/recover",
+            f"{base}/api/auth/unified-recover",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",

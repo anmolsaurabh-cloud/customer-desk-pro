@@ -534,10 +534,13 @@ QPushButton {{
 }}
 QPushButton:hover {{
     border-color: {t['accent']};
+    background-color: {t['accent']}22;
 }}
 QPushButton:pressed {{
     padding-top: 8px;
     padding-bottom: 6px;
+    background-color: {t['accent']}55;
+    border-color: {t['accent']};
 }}
 QPushButton[accent="primary"], QPushButton[accent="cyan"] {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t['accent']}, stop:1 {t['accent2']});

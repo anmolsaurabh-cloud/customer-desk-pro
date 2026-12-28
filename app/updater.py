@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "4.0.0"
+CURRENT_VERSION = "4.1.0"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 
@@ -57,7 +57,7 @@ def check_latest_release(
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.0"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -110,7 +110,7 @@ def download_file_with_progress(
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.1"})
     downloaded = 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         total = int(resp.headers.get("Content-Length") or 0)

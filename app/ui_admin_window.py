@@ -137,17 +137,10 @@ class AdminPortalWindow(QDialog):
         hdr.setSpacing(8)
         title = QLabel(
             f"<b style='font-size:15px'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
-            f" &nbsp; <span style='color:#7DD3FC'>[{html.escape(role_lbl)}]</span>"
+            f" &nbsp; <span style='color:#7DD3FC'>v4.1.0</span>"
         )
         title.setStyleSheet("border:none;background:transparent;")
         hdr.addWidget(title)
-
-        sec_badge = QLabel("AES-256-GCM")
-        sec_badge.setStyleSheet(
-            "background:rgba(52,211,153,0.14); color:#6EE7B7; border:1px solid #10B981; "
-            "border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;"
-        )
-        hdr.addWidget(sec_badge)
 
         self.sync_status_lbl = QLabel("Ready")
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;border:none;background:transparent;")
@@ -258,9 +251,8 @@ class AdminPortalWindow(QDialog):
             cat_tab = QWidget()
             cat_lay = QVBoxLayout(cat_tab)
             cat_hdr = QLabel(
-                "<b>Categories &amp; Unlimited Sub-Categories (ADMIN-2 Only)</b><br>"
-                "<span style='color:#94A3B8;font-size:12px'>Customers can add/delete top-level categories in their own vault, "
-                "while ONLY ADMIN-2 can add or remove sub-categories inside any category.</span>"
+                "<b>Categories &amp; Sub-Categories</b><br>"
+                "<span style='color:#94A3B8;font-size:12px'>Manage global categories and sub-categories across vaults.</span>"
             )
             cat_hdr.setWordWrap(True)
             cat_lay.addWidget(cat_hdr)
@@ -297,7 +289,7 @@ class AdminPortalWindow(QDialog):
             b_del_sub.clicked.connect(self._admin_delete_sub_category)
             cat_lay.addWidget(b_del_sub)
 
-            tabs.addTab(cat_tab, "Sub-Categories (ADMIN-2)")
+            tabs.addTab(cat_tab, "Sub-Categories")
 
         # ── Tab 5: Old Local Customers (Assign ID/PW & Sync to Cloud) ───────
         old_tab = QWidget()
@@ -797,7 +789,7 @@ class AdminPortalWindow(QDialog):
                 QMessageBox.warning(dlg, "Mismatch", "Password and Confirm Password do not match.")
                 return
             if existing_match and pw and not self.is_owner:
-                QMessageBox.warning(dlg, "Existing Cloud ID", f"'{uid}' already exists on Cloud. Only ADMIN-2 can reset its password.")
+                QMessageBox.warning(dlg, "Existing Cloud ID", f"'{uid}' already exists on Cloud. Owner permission is required to reset its password.")
                 return
 
             docs_total = len([d for d in lc.get("documents", []) if Path(str(d.get("file_path") or "")).is_file()]) if chk_docs.isChecked() else 0
@@ -964,7 +956,7 @@ class AdminPortalWindow(QDialog):
 
     def open_manage_admins(self) -> None:
         dlg = QDialog(self)
-        dlg.setWindowTitle("Master Admin — Manage ADMIN-1 / ADMIN-2")
+        dlg.setWindowTitle("Manage Admin Accounts")
         dlg.setMinimumWidth(460)
         form = QFormLayout(dlg)
         cb_target = QComboBox()
@@ -1144,7 +1136,7 @@ class AdminPortalWindow(QDialog):
         addr = QLineEdit(str(cust.get("address", "")))
         bg = QLineEdit(str(cust.get("blood_group", "")))
         pw = QLineEdit(); pw.setEchoMode(QLineEdit.Password); pw.setPlaceholderText("Leave blank to keep current (min 8 chars)")
-        form.addRow("Username (ADMIN-2):", u)
+        form.addRow("User ID:", u)
         form.addRow("Full Name (Constant):", n)
         form.addRow("Mobile (Constant):", ph)
         form.addRow("DOB (Constant):", dob)

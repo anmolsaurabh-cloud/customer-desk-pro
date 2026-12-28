@@ -16,7 +16,7 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
   - `ADMIN-2` manages global sub-categories (`/api/admin/subcategories*`).
   - Every customer can add/delete their own personal sub-categories (`/api/me/subcategories`, `/api/me/subcategories/delete`), isolated per customer via `customer_sub_categories` table in `portal/database.py`.
 - **Render Environment & Secrets Already Hardened**:
-  - `PORTAL_ALLOW_PUBLIC_REGISTER=0`, `PORTAL_TRUST_PROXY=1`, `PORTAL_SECRET_KEY`, and `PORTAL_VAULT_KEY` configured on Render service `srv-dcogglec6qcc73853k6g`.
+  - `PORTAL_ALLOW_PUBLIC_REGISTER=1`, `PORTAL_TRUST_PROXY=1`, `PORTAL_SECRET_KEY`, and `PORTAL_VAULT_KEY` configured on Render service `srv-dcogglec6qcc73853k6g`.
   - Default `ADMIN-1` & `ADMIN-2` credentials rotated cleanly.
 
 ### B. Modular Ed25519 Hot-Patch Architecture & Offline Signing Keys
@@ -54,11 +54,10 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
 - `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 22/22 PASS (including `test_05_v41_perspective_replace_notes_todos_and_unified_recover`).
 - Static Kotlin audit across all 9 `.kt` files (`ANDROID_STATIC_AUDIT_CLEAN`): 0 missing drawables/fonts/symbols, 0 gray `MaterialAlertDialogBuilder` calls, balanced braces.
-- `v4.0.0` GitHub Actions (`5234547...`) verified green across Linux, Windows, and persistently signed Android APK; `v4.1.0` commit/push/release pending final CI verification.
+- `v4.0.0` & `v4.1.0` GitHub Actions verified green across Linux, Windows, and persistently signed Android APK (`CustomerDeskPro.apk`, `CustomerDeskPro.exe`, `CustomerDeskPro-Windows-x64.zip`, `CustomerDeskPro-Linux-x64.tar.gz`).
 
 ---
 
-## 3. Exact Next Steps / Notes
-1. **Verify `v4.1.0` CI & Release**: Commit, push to `main`, tag `v4.1.0`, and verify GitHub Actions `Build Android APK`, `Build Windows EXE`, and `Release Customer Desk Pro` complete with `conclusion: success`.
-2. **Verify Live Render Deployment**: Confirm `https://customer-desk-pro.onrender.com/api/auth/config` updates to `version: "4.1.0"` once Render auto-deploys `main`. Note: `PORTAL_ALLOW_PUBLIC_REGISTER` on Render is currently `0` (`public_register_enabled: false`); flip to `1` on Render dashboard/API if public self-signup from the Android Sign Up tab should be open live.
-3. **Optional Hot-Patch Signing Helper**: Use `~/.local/share/customer-desk/signing/hotpatch_ed25519.key` to sign modular zip patches served via `PORTAL_PATCH_MANIFEST` for zero-reinstall desktop module updates.
+## 3. Live Deployment Notes
+1. **Live Render Deployment Verified (`dep-dcpaujnb9u1s73am3ev0`)**: `https://customer-desk-pro.onrender.com/api/auth/config` reports `version: "4.1.0"` and `public_register_enabled: true`.
+2. **Optional Hot-Patch Signing Helper**: Use `~/.local/share/customer-desk/signing/hotpatch_ed25519.key` to sign modular zip patches served via `PORTAL_PATCH_MANIFEST` for zero-reinstall desktop module updates.

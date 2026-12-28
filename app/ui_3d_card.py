@@ -1,7 +1,7 @@
-"""Native PySide6 Interactive 3D CR80 (85.6x54mm) ID Card Widget (Linux & Windows).
+"""Native PySide6 Interactive 3D Frosted Glass ID Card Widget (Linux & Windows).
 
-Zero webview: pure Qt6 QPainter with dynamic holographic sheen, EMV chip,
-mouse-follow 3D tilt, Front/Back flip, and high-res PNG export.
+Zero webview: pure Qt6 QPainter with dynamic holographic sheen,
+circular avatar, click-to-flip Front/Back, and crisp QR + adaptive address.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout, QWidget
 
 try:
     from qr_wifi_engine import render_qr_image
@@ -49,8 +49,10 @@ class CR80CardCanvas(QWidget):
         self.tilt_x = 0.0  # -1..1
         self.tilt_y = 0.0  # -1..1
         self.photo_pixmap: QPixmap | None = None
+        self._press_pos: QPointF | None = None
         self.setMinimumSize(420, 265)
         self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
 
     def set_customer(self, customer: dict, photo_path: str | Path | None = None) -> None:
         self.customer = dict(customer)
@@ -62,6 +64,43 @@ class CR80CardCanvas(QWidget):
         self.flipped = not self.flipped
         self.update()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.position()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._press_pos is not None:
+            delta = (event.position() - self._press_pos).manhattanLength()
+            self._press_pos = None
+            if delta < 12.0:
+                self.flip()
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._open_portrait_dialog()
+        super().mouseDoubleClickEvent(event)
+
+    def _open_portrait_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Digital ID Card")
+        dlg.resize(460, 560)
+        lay = QVBoxLayout(dlg)
+        big = CR80CardCanvas(self.customer, dlg)
+        big.photo_pixmap = self.photo_pixmap
+        big.flipped = self.flipped
+        big.setMinimumSize(420, 280)
+        lay.addWidget(big, 1)
+        hint = QLabel("Click card to flip Front / Back")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet("color:#94A3B8;font-size:12px;border:none;background:transparent;")
+        lay.addWidget(hint)
+        close_btn = QPushButton("Done")
+        close_btn.setProperty("accent", "primary")
+        close_btn.clicked.connect(dlg.accept)
+        lay.addWidget(close_btn)
+        dlg.exec()
     def mouseMoveEvent(self, event) -> None:
         w = max(1.0, float(self.width()))
         h = max(1.0, float(self.height()))
@@ -143,98 +182,81 @@ class CR80CardCanvas(QWidget):
 
         s = rect.height() / 240.0
         if not self.flipped:
-            # Top brand bar
-            p.setPen(QColor("#e2e8f0"))
-            p.setFont(QFont("Plus Jakarta Sans", int(10 * s), QFont.Bold))
-            p.drawText(rect.adjusted(22 * s, 18 * s, -22 * s, 0), Qt.AlignLeft | Qt.AlignTop, "CUSTOMER DESK PRO")
-
-            # Tier badge
-            p.setPen(QColor("#fde68a"))
-            p.setFont(QFont("Plus Jakarta Sans", int(8.5 * s), QFont.Bold))
-            p.drawText(rect.adjusted(22 * s, 18 * s, -22 * s, 0), Qt.AlignRight | Qt.AlignTop, str(self.customer.get("tier", "VERIFIED MEMBER")))
-
-            # Avatar box
-            av = QRectF(rect.left() + 22 * s, rect.top() + 72 * s, 72 * s, 72 * s)
+            # Front Face: Circular Photo + Name, User ID, Mobile, DOB, Email
+            av = QRectF(rect.left() + 24 * s, rect.center().y() - 44 * s, 88 * s, 88 * s)
             ring = QLinearGradient(av.topLeft(), av.bottomRight())
             ring.setColorAt(0.0, QColor("#38bdf8"))
-            ring.setColorAt(0.5, QColor("#a78bfa"))
-            ring.setColorAt(1.0, QColor("#f472b6"))
+            ring.setColorAt(0.5, QColor("#818cf8"))
+            ring.setColorAt(1.0, QColor("#34d399"))
             p.setBrush(ring)
             p.setPen(Qt.NoPen)
-            p.drawRoundedRect(av, 14 * s, 14 * s)
+            p.drawEllipse(av)
 
-            inner = av.adjusted(3 * s, 3 * s, -3 * s, -3 * s)
+            inner = av.adjusted(3.5 * s, 3.5 * s, -3.5 * s, -3.5 * s)
             if self.photo_pixmap and not self.photo_pixmap.isNull():
                 clip_av = QPainterPath()
-                clip_av.addRoundedRect(inner, 11 * s, 11 * s)
+                clip_av.addEllipse(inner)
                 p.save()
                 p.setClipPath(clip_av)
                 p.drawPixmap(inner.toRect(), self.photo_pixmap)
                 p.restore()
             else:
                 p.setBrush(QColor("#0f172a"))
-                p.drawRoundedRect(inner, 11 * s, 11 * s)
+                p.drawEllipse(inner)
                 name = str(self.customer.get("full_name", "CD"))
                 initials = "".join(w[0].upper() for w in name.split()[:2]) or "CD"
                 p.setPen(QColor("#e0f2fe"))
-                p.setFont(QFont("Plus Jakarta Sans", int(20 * s), QFont.Bold))
+                p.setFont(QFont("Plus Jakarta Sans", int(22 * s), QFont.Bold))
                 p.drawText(inner, Qt.AlignCenter, initials)
 
-            # Identity text
-            tx = av.right() + 18 * s
+            tx = av.right() + 20 * s
+            tw = rect.right() - tx - 20 * s
             p.setPen(QColor("#ffffff"))
-            p.setFont(QFont("Plus Jakarta Sans", int(15 * s), QFont.Bold))
-            p.drawText(QRectF(tx, av.top() + 4 * s, rect.right() - tx - 18 * s, 28 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("full_name", "Customer")))
+            p.setFont(QFont("Plus Jakarta Sans", int(15.5 * s), QFont.Bold))
+            p.drawText(QRectF(tx, rect.top() + 44 * s, tw, 28 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("full_name", "Customer")))
 
             p.setPen(QColor("#7dd3fc"))
-            p.setFont(QFont("JetBrains Mono", int(11 * s), QFont.Bold))
-            p.drawText(QRectF(tx, av.top() + 30 * s, rect.right() - tx - 18 * s, 22 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("user_id", "CUST-0000")))
+            p.setFont(QFont("JetBrains Mono", int(11.5 * s), QFont.Bold))
+            p.drawText(QRectF(tx, rect.top() + 74 * s, tw, 22 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("user_id", "")))
 
-            p.setPen(QColor("#cbd5e1"))
-            p.setFont(QFont("Plus Jakarta Sans", int(9.5 * s)))
-            p.drawText(QRectF(tx, av.top() + 52 * s, rect.right() - tx - 18 * s, 20 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("phone", "")))
-
-            # EMV Chip
-            chip = QRectF(rect.left() + 22 * s, rect.bottom() - 52 * s, 46 * s, 32 * s)
-            cg = QLinearGradient(chip.topLeft(), chip.bottomRight())
-            cg.setColorAt(0.0, QColor("#fde68a"))
-            cg.setColorAt(1.0, QColor("#d97706"))
-            p.setBrush(cg)
-            p.setPen(QPen(QColor(255, 255, 255, 130), 1.2 * s))
-            p.drawRoundedRect(chip, 6 * s, 6 * s)
-
-            # Bottom meta
-            p.setPen(QColor("#94a3b8"))
-            p.setFont(QFont("Plus Jakarta Sans", int(7.5 * s)))
-            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 48 * s, 120 * s, 14 * s), Qt.AlignLeft, "DATE OF BIRTH")
-            p.drawText(QRectF(rect.right() - 95 * s, rect.bottom() - 48 * s, 72 * s, 14 * s), Qt.AlignRight, "BLOOD")
-            p.setPen(QColor("#f8fafc"))
-            p.setFont(QFont("Plus Jakarta Sans", int(10 * s), QFont.Bold))
-            p.drawText(QRectF(rect.left() + 90 * s, rect.bottom() - 34 * s, 120 * s, 18 * s), Qt.AlignLeft, str(self.customer.get("dob") or self.customer.get("since", "2026")))
-            p.drawText(QRectF(rect.right() - 95 * s, rect.bottom() - 34 * s, 72 * s, 18 * s), Qt.AlignRight, str(self.customer.get("blood_group", "O+")))
+            y_cur = rect.top() + 106 * s
+            for val, col in (
+                (str(self.customer.get("phone") or "").strip(), "#e2e8f0"),
+                (f"DOB: {self.customer.get('dob')}" if str(self.customer.get("dob") or "").strip() else "", "#94a3b8"),
+                (str(self.customer.get("email") or "").strip(), "#94a3b8"),
+            ):
+                if val:
+                    p.setPen(QColor(col))
+                    p.setFont(QFont("Plus Jakarta Sans", int(9.5 * s)))
+                    p.drawText(QRectF(tx, y_cur, tw, 20 * s), Qt.AlignLeft | Qt.AlignVCenter, val)
+                    y_cur += 22 * s
         else:
-            # Back face: magstripe + details + crisp scannable ISO-18004 QR code
-            p.fillRect(QRectF(rect.left(), rect.top() + 26 * s, rect.width(), 36 * s), QColor("#020617"))
-            p.setPen(QColor("#cbd5e1"))
-            p.setFont(QFont("Plus Jakarta Sans", int(9.0 * s)))
-            info_rect = QRectF(rect.left() + 22 * s, rect.top() + 82 * s, rect.width() - 130 * s, 118 * s)
-            txt = (
-                f"EMAIL: {self.customer.get('email', '—')}\n"
-                f"DOB: {self.customer.get('dob', '—')}\n"
-                f"ADDRESS: {self.customer.get('address', '—')}\n"
-                f"ID: {self.customer.get('user_id', 'CUST-0000')}\n"
-                "AES-256-GCM Encrypted Identity"
-            )
-            p.drawText(info_rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, txt)
+            # Back Face: Adaptive Auto-Wrapped Full Address (Left) + Crisp QR Code (Right)
+            qr_sz = 104 * s
+            qr_rect = QRectF(rect.right() - qr_sz - 22 * s, rect.center().y() - qr_sz / 2.0, qr_sz, qr_sz)
+
+            p.setPen(QColor("#38bdf8"))
+            p.setFont(QFont("Plus Jakarta Sans", int(8.5 * s), QFont.Bold))
+            p.drawText(QRectF(rect.left() + 24 * s, rect.top() + 34 * s, qr_rect.left() - rect.left() - 40 * s, 18 * s), Qt.AlignLeft | Qt.AlignVCenter, "ADDRESS")
+
+            addr_txt = str(self.customer.get("address") or "").strip() or "Address not added"
+            addr_rect = QRectF(rect.left() + 24 * s, rect.top() + 56 * s, qr_rect.left() - rect.left() - 40 * s, rect.height() - 84 * s)
+            font_sz = 11.0 if len(addr_txt) < 70 else (9.5 if len(addr_txt) < 130 else 8.2)
+            p.setPen(QColor("#f8fafc"))
+            p.setFont(QFont("Plus Jakarta Sans", int(font_sz * s), QFont.DemiBold))
+            p.drawText(addr_rect, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, addr_txt)
 
             if render_qr_image is not None:
                 try:
-                    qr_im = render_qr_image(f"CDP:{self.customer.get('user_id', '')}:{self.customer.get('full_name', '')}", box_size=4, border=2).convert("RGBA")
+                    qr_im = render_qr_image(
+                        f"CDP:{self.customer.get('user_id', '')}:{self.customer.get('full_name', '')}:{self.customer.get('phone', '')}",
+                        box_size=4,
+                        border=2,
+                    ).convert("RGBA")
                     qimg = QImage(qr_im.tobytes("raw", "RGBA"), qr_im.width, qr_im.height, qr_im.width * 4, QImage.Format.Format_RGBA8888)
-                    qr_rect = QRectF(rect.right() - 102 * s, rect.bottom() - 114 * s, 80 * s, 80 * s)
                     p.setBrush(QColor("#FFFFFF"))
                     p.setPen(Qt.NoPen)
-                    p.drawRoundedRect(qr_rect.adjusted(-4 * s, -4 * s, 4 * s, 4 * s), 8 * s, 8 * s)
+                    p.drawRoundedRect(qr_rect.adjusted(-5 * s, -5 * s, 5 * s, 5 * s), 10 * s, 10 * s)
                     p.drawPixmap(qr_rect.toRect(), QPixmap.fromImage(qimg))
                 except Exception:
                     pass
@@ -247,26 +269,16 @@ class CR80CardCanvas(QWidget):
 
 
 class CR80CardWidget(QWidget):
-    """Complete 3D ID Card panel with Flip & Export PNG buttons."""
+    """Complete 3D Frosted ID Card panel (click to flip, double-click for portrait preview)."""
 
     def __init__(self, customer: dict | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.canvas = CR80CardCanvas(customer, self)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
         root.addWidget(self.canvas)
-
-        row = QHBoxLayout()
-        flip_btn = QPushButton("Flip Card (Front / Back)")
-        flip_btn.clicked.connect(self.canvas.flip)
-        exp_btn = QPushButton("Export High-Res PNG")
-        exp_btn.clicked.connect(self._export_png)
-        row.addWidget(flip_btn)
-        row.addWidget(exp_btn)
-        root.addLayout(row)
-
-    def _export_png(self) -> None:
-        uid = str(self.canvas.customer.get("user_id", "CARD"))
-        path, _ = QFileDialog.getSaveFileName(self, "Save 3D ID Card PNG", f"{uid}_ID_Card.png", "PNG Images (*.png)")
-        if path:
-            self.canvas.render_card_pixmap(1012, 638).save(path, "PNG")
+        hint = QLabel("Click card to flip · Double-click to expand")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet("color:#94A3B8;font-size:11px;border:none;background:transparent;")
+        root.addWidget(hint)

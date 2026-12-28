@@ -1,4 +1,4 @@
-"""Polished PySide6 Login Dialog for Customer Desk Pro (Customer / ADMIN-1 / ADMIN-2)."""
+"""Polished PySide6 Login & Sign-Up Dialog for Customer Desk Pro (v4.1.0)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 try:
@@ -98,11 +100,15 @@ class PortalLoginDialog(QDialog):
         title_col = QVBoxLayout()
         title = QLabel("Customer Desk Pro")
         title.setStyleSheet("font-size: 20px; font-weight: 800; border:none; background:transparent;")
-        sub = QLabel("AES-256-GCM Vault · v4.0")
+        sub = QLabel("v4.1.0")
         sub.setStyleSheet("font-size: 12px; color: #7DD3FC; border:none; background:transparent;")
         title_col.addWidget(title)
         title_col.addWidget(sub)
         hdr.addLayout(title_col, 1)
+
+        btn_about = QPushButton("About")
+        btn_about.clicked.connect(self._show_about)
+        hdr.addWidget(btn_about, 0, Qt.AlignTop)
 
         self.theme_btn = QPushButton()
         self.theme_btn.setIcon(svg_icon("palette", "#38BDF8", 16))
@@ -111,11 +117,18 @@ class PortalLoginDialog(QDialog):
         hdr.addWidget(self.theme_btn, 0, Qt.AlignTop)
         clay.addLayout(hdr)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        # Side-by-side Sign In | Sign Up switcher
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self.tab_signin_btn = QPushButton("Sign In")
+        self.tab_signin_btn.setProperty("accent", "cyan")
+        self.tab_signup_btn = QPushButton("Sign Up")
+        mode_row.addWidget(self.tab_signin_btn, 1)
+        mode_row.addWidget(self.tab_signup_btn, 1)
+        clay.addLayout(mode_row)
 
         self.url_edit = QLineEdit(default_url or load_saved_portal_url())
-        self.url_edit.setPlaceholderText("https://customer-desk-pro.onrender.com or http://127.0.0.1:8080")
+        self.url_edit.setPlaceholderText("https://customer-desk-pro.onrender.com")
         self.url_row = QFrame()
         url_lay = QHBoxLayout(self.url_row)
         url_lay.setContentsMargins(0, 0, 0, 0)
@@ -124,15 +137,24 @@ class PortalLoginDialog(QDialog):
         self.url_lbl = QLabel("Server URL:")
         self.url_lbl.setVisible(False)
 
+        self.auth_stack = QStackedWidget()
+
+        # Page 0: Sign In
+        signin_w = QWidget()
+        signin_lay = QVBoxLayout(signin_w)
+        signin_lay.setContentsMargins(0, 4, 0, 0)
+        form = QFormLayout()
+        form.setSpacing(10)
+
         self.uid_edit = QLineEdit()
-        self.uid_edit.setPlaceholderText("User ID (Customer, ADMIN-1 or ADMIN-2)")
+        self.uid_edit.setPlaceholderText("User ID")
         self.uid_edit.setMinimumHeight(38)
 
         pw_row = QHBoxLayout()
         pw_row.setSpacing(6)
         self.pw_edit = QLineEdit()
         self.pw_edit.setEchoMode(QLineEdit.Password)
-        self.pw_edit.setPlaceholderText("Enter your password")
+        self.pw_edit.setPlaceholderText("Password")
         self.pw_edit.setMinimumHeight(38)
         self.pw_edit.returnPressed.connect(self._do_login)
         self.toggle_pw_btn = QPushButton("Show")
@@ -145,25 +167,63 @@ class PortalLoginDialog(QDialog):
         form.addRow(self.url_lbl, self.url_row)
         form.addRow("User ID:", self.uid_edit)
         form.addRow("Password:", pw_row)
-        clay.addLayout(form)
+        signin_lay.addLayout(form)
 
         self.login_btn = QPushButton("Sign In Securely")
         self.login_btn.setProperty("accent", "cyan")
         self.login_btn.setMinimumHeight(42)
         self.login_btn.clicked.connect(self._do_login)
-        clay.addWidget(self.login_btn)
+        signin_lay.addWidget(self.login_btn)
+        self.auth_stack.addWidget(signin_w)
+
+        # Page 1: Sign Up
+        signup_w = QWidget()
+        signup_lay = QVBoxLayout(signup_w)
+        signup_lay.setContentsMargins(0, 4, 0, 0)
+        su_form = QFormLayout()
+        su_form.setSpacing(8)
+        self.su_uid = QLineEdit(); self.su_uid.setPlaceholderText("User ID")
+        self.su_name = QLineEdit(); self.su_name.setPlaceholderText("Full Name")
+        self.su_phone = QLineEdit(); self.su_phone.setPlaceholderText("Mobile Number")
+        self.su_email = QLineEdit(); self.su_email.setPlaceholderText("Email (optional)")
+        self.su_pw = QLineEdit(); self.su_pw.setEchoMode(QLineEdit.Password); self.su_pw.setPlaceholderText("Min 8 chars (mix letters/numbers)")
+        su_form.addRow("User ID:", self.su_uid)
+        su_form.addRow("Full Name:", self.su_name)
+        su_form.addRow("Mobile:", self.su_phone)
+        su_form.addRow("Email:", self.su_email)
+        su_form.addRow("Password:", self.su_pw)
+        signup_lay.addLayout(su_form)
+
+        self.signup_btn = QPushButton("Sign Up Securely")
+        self.signup_btn.setProperty("accent", "primary")
+        self.signup_btn.setMinimumHeight(42)
+        self.signup_btn.clicked.connect(self._do_signup)
+        signup_lay.addWidget(self.signup_btn)
+        self.auth_stack.addWidget(signup_w)
+
+        def _set_auth_tab(idx: int) -> None:
+            self.auth_stack.setCurrentIndex(idx)
+            self.tab_signin_btn.setProperty("accent", "cyan" if idx == 0 else "")
+            self.tab_signup_btn.setProperty("accent", "primary" if idx == 1 else "")
+            for b in (self.tab_signin_btn, self.tab_signup_btn):
+                b.style().unpolish(b)
+                b.style().polish(b)
+
+        self.tab_signin_btn.clicked.connect(lambda: _set_auth_tab(0))
+        self.tab_signup_btn.clicked.connect(lambda: _set_auth_tab(1))
+        clay.addWidget(self.auth_stack)
 
         util_row = QHBoxLayout()
         util_row.setSpacing(8)
-        btn_srv = QPushButton("Server / Updates")
-        btn_srv.clicked.connect(self._toggle_server_or_tools)
         btn_fg = QPushButton("Forgot Password?")
         btn_fg.clicked.connect(self._open_forgot_dialog)
+        btn_srv = QPushButton("Settings / Updates")
+        btn_srv.clicked.connect(self._toggle_server_or_tools)
         btn_exit = QPushButton("Exit")
         btn_exit.setProperty("accent", "danger")
         btn_exit.clicked.connect(self.reject)
-        util_row.addWidget(btn_srv)
         util_row.addWidget(btn_fg)
+        util_row.addWidget(btn_srv)
         util_row.addStretch()
         util_row.addWidget(btn_exit)
         clay.addLayout(util_row)
@@ -197,46 +257,103 @@ class PortalLoginDialog(QDialog):
             if dlg.url_edit.text().strip():
                 self.url_edit.setText(dlg.url_edit.text().strip())
 
+    def _show_about(self) -> None:
+        QMessageBox.information(
+            self,
+            "About Customer Desk Pro — v4.1.0",
+            "Customer Desk Pro (v4.1.0)\n\n"
+            "• End-to-End AES-256-GCM (CDP2) Encrypted Document Vault & Disk Cache\n"
+            "• Frosted Glass UI with 4 Themes (Frost Obsidian, Crystal Mist, Aurora Velvet, Emerald Glass)\n"
+            "• Interactive 3D Glass ID Card with Scannable QR Code\n"
+            "• Document Studio with 4-Corner Perspective Align, Crop & Flexible Save\n"
+            "• Encrypted Personal Notes & To-Do Checklist synced across devices",
+        )
+
     def _open_forgot_dialog(self) -> None:
         dlg = QDialog(self)
-        dlg.setWindowTitle("Forgot Password / Admin Recovery")
+        dlg.setWindowTitle("Account Recovery")
         dlg.setMinimumWidth(420)
         lay = QVBoxLayout(dlg)
+        info = QLabel("Enter your Account ID and registered Mobile Number or Backup Recovery Key.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#94A3B8;font-size:12px;")
+        lay.addWidget(info)
         form = QFormLayout()
         ed_uid = QLineEdit(self.uid_edit.text().strip())
-        ed_phone = QLineEdit()
-        ed_phone.setPlaceholderText("Registered mobile (Customer reset request)")
-        form.addRow("User ID:", ed_uid)
-        form.addRow("Phone:", ed_phone)
+        ed_proof = QLineEdit()
+        ed_proof.setPlaceholderText("Registered Mobile or Recovery Key")
+        ed_new_pw = QLineEdit()
+        ed_new_pw.setEchoMode(QLineEdit.Password)
+        ed_new_pw.setPlaceholderText("New Password (optional with Recovery Key)")
+        form.addRow("Account ID:", ed_uid)
+        form.addRow("Phone / Key:", ed_proof)
+        form.addRow("New Password:", ed_new_pw)
         lay.addLayout(form)
-        row = QHBoxLayout()
-        btn_req = QPushButton("Send Customer Reset Request")
-        btn_req.setProperty("accent", "primary")
-        btn_adm = QPushButton("Admin Recovery / Updates")
-        row.addWidget(btn_req)
-        row.addWidget(btn_adm)
-        lay.addLayout(row)
+        btn_req = QPushButton("Continue")
+        btn_req.setProperty("accent", "cyan")
+        lay.addWidget(btn_req)
 
         def _send() -> None:
             base = self.url_edit.text().strip().rstrip("/")
             try:
                 res = KeepAliveHttpClient(base).request_json(
                     "POST",
-                    "/api/auth/forgot",
-                    {"user_id": ed_uid.text().strip(), "phone": ed_phone.text().strip()},
+                    "/api/auth/unified-recover",
+                    {
+                        "account_id": ed_uid.text().strip(),
+                        "proof": ed_proof.text().strip(),
+                        "new_password": ed_new_pw.text(),
+                    },
                 )
-                QMessageBox.information(dlg, "Request Sent", str(res.get("message", "Reset request logged.")))
+                QMessageBox.information(dlg, "Account Recovery", str(res.get("message", "Recovery request submitted.")))
                 dlg.accept()
             except Exception as exc:
                 QMessageBox.warning(dlg, "Error", str(exc))
 
-        def _open_adm_tools() -> None:
-            dlg.accept()
-            CloudAndUpdaterDialog(self, default_portal_url=self.url_edit.text().strip() or DEFAULT_PORTAL_URL).exec()
-
         btn_req.clicked.connect(_send)
-        btn_adm.clicked.connect(_open_adm_tools)
         dlg.exec()
+
+    def _do_signup(self) -> None:
+        base = self.url_edit.text().strip().rstrip("/")
+        uid = self.su_uid.text().strip()
+        fname = self.su_name.text().strip()
+        pw = self.su_pw.text()
+        if not base or not uid or not fname or len(pw) < 8:
+            QMessageBox.warning(self, "Sign Up", "Enter User ID, Full Name, and a Password of at least 8 characters.")
+            return
+        save_portal_url(base)
+        self.signup_btn.setEnabled(False)
+        self.signup_btn.setText("Creating Account...")
+        client = KeepAliveHttpClient(base)
+
+        def _work() -> dict:
+            return client.request_json(
+                "POST",
+                "/api/auth/register",
+                {
+                    "user_id": uid,
+                    "full_name": fname,
+                    "phone": self.su_phone.text().strip(),
+                    "email": self.su_email.text().strip(),
+                    "password": pw,
+                },
+                timeout=18.0,
+            )
+
+        def _ok(res: dict) -> None:
+            self.signup_btn.setEnabled(True)
+            self.signup_btn.setText("Sign Up Securely")
+            self.session_token = str(res.get("token", ""))
+            self.user_info = dict(res.get("customer") or {})
+            self.role_mode = "customer"
+            self.accept()
+
+        def _err(msg: str) -> None:
+            self.signup_btn.setEnabled(True)
+            self.signup_btn.setText("Sign Up Securely")
+            QMessageBox.warning(self, "Sign Up Failed", msg)
+
+        run_bg(self, _work, _ok, _err)
 
     def _do_login(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
@@ -279,20 +396,20 @@ class PortalLoginDialog(QDialog):
                 adm_info = data.get("admin", {})
                 if data.get("requires_password2") or bool(adm_info.get("is_owner")):
                     p2_dlg = QDialog(self)
-                    p2_dlg.setWindowTitle("ADMIN-2 — 2nd Master Password Required")
+                    p2_dlg.setWindowTitle("Secondary Verification")
                     p2_dlg.setMinimumWidth(380)
                     p2_form = QFormLayout(p2_dlg)
                     ed_p2 = QLineEdit()
                     ed_p2.setEchoMode(QLineEdit.Password)
-                    ed_p2.setPlaceholderText("Enter 2nd Master Password")
-                    p2_form.addRow("Password 2:", ed_p2)
-                    p2_btn = QPushButton("Verify & Unlock ADMIN-2")
+                    ed_p2.setPlaceholderText("Security Verification Key")
+                    p2_form.addRow("Verification Key:", ed_p2)
+                    p2_btn = QPushButton("Unlock")
                     p2_btn.setProperty("accent", "emerald")
                     p2_form.addRow("", p2_btn)
                     p2_btn.clicked.connect(p2_dlg.accept)
                     ed_p2.returnPressed.connect(p2_dlg.accept)
                     if not p2_dlg.exec() or not ed_p2.text().strip():
-                        QMessageBox.warning(self, "Cancelled", "2nd Master Password is required for ADMIN-2.")
+                        QMessageBox.warning(self, "Cancelled", "Secondary verification is required.")
                         return
                     try:
                         verified = client.request_json(
