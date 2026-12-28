@@ -774,6 +774,9 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                     customer={"id": 1, "user_id": "CUST-1", "full_name": "Test User", "categories": ["General"], "custom_fields": []},
                 )
                 self.assertIsNotNone(cw)
+                for w_sz, h_sz in ((1400, 860), (820, 620), (580, 480)):
+                    cw.resize(w_sz, h_sz)
+                    app.processEvents()
 
                 aw = ui_admin_window.AdminPortalWindow(
                     base_url=stub_url,
@@ -781,6 +784,9 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                     admin_info={"id": 2, "admin_id": "ADMIN-2", "role": "backup_admin", "is_owner": True},
                 )
                 self.assertIsNotNone(aw)
+                for w_sz, h_sz in ((1300, 800), (760, 560), (580, 480)):
+                    aw.resize(w_sz, h_sz)
+                    app.processEvents()
 
                 for w in (cw, aw):
                     for th in list(getattr(w, "_bg_workers", [])):

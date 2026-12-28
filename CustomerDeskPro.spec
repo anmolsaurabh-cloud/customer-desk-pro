@@ -5,6 +5,7 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH)
 APP_DIR = ROOT / "app"
+ICO_FILE = ROOT / "installer" / "app_icon.ico"
 
 a = Analysis(
     [str(APP_DIR / "main.py")],
@@ -84,4 +85,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(ICO_FILE) if ICO_FILE.is_file() else None,
 )

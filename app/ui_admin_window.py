@@ -25,6 +25,7 @@ try:
     from ui_icons import svg_icon
     from ui_theme import (
         FROST_THEMES,
+        FlowLayout,
         GlowCard,
         apply_app_theme,
         paint_aurora_backdrop,
@@ -43,6 +44,7 @@ except ImportError:
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
     from app.ui_theme import (  # type: ignore[no-redef]
         FROST_THEMES,
+        FlowLayout,
         GlowCard,
         apply_app_theme,
         paint_aurora_backdrop,
@@ -125,6 +127,7 @@ class AdminPortalWindow(QDialog):
 
         role_lbl = "Full Owner Access" if self.is_owner else "Support Mode"
         self.setWindowTitle(f"Customer Desk Pro — {self.admin_id} ({role_lbl})")
+        self.setMinimumSize(560, 440)
         self.resize(1220, 760)
 
         root = QVBoxLayout(self)
@@ -132,20 +135,26 @@ class AdminPortalWindow(QDialog):
         root.setSpacing(10)
 
         hdr_frame = GlowCard(self)
-        hdr = QHBoxLayout(hdr_frame)
-        hdr.setContentsMargins(14, 9, 14, 9)
-        hdr.setSpacing(8)
+        hdr_col = QVBoxLayout(hdr_frame)
+        hdr_col.setContentsMargins(14, 9, 14, 9)
+        hdr_col.setSpacing(6)
+
+        hdr_top = QHBoxLayout()
+        hdr_top.setContentsMargins(0, 0, 0, 0)
+        hdr_top.setSpacing(8)
         title = QLabel(
             f"<b style='font-size:15px'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
             f" &nbsp; <span style='color:#7DD3FC'>v4.1.0</span>"
         )
         title.setStyleSheet("border:none;background:transparent;")
-        hdr.addWidget(title)
+        hdr_top.addWidget(title)
 
         self.sync_status_lbl = QLabel("Ready")
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;border:none;background:transparent;")
-        hdr.addWidget(self.sync_status_lbl, 1)
+        hdr_top.addWidget(self.sync_status_lbl, 1)
+        hdr_col.addLayout(hdr_top)
 
+        hdr = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         self.btn_theme = QPushButton("Theme")
         self.btn_theme.setIcon(svg_icon("palette", "#38BDF8", 16))
         self.btn_theme.clicked.connect(self._toggle_theme)
@@ -163,6 +172,7 @@ class AdminPortalWindow(QDialog):
 
         for b in (self.btn_theme, btn_upd, btn_ref, btn_out):
             hdr.addWidget(b)
+        hdr_col.addLayout(hdr)
         root.addWidget(hdr_frame)
 
         self.warn_banner = QLabel("")
@@ -193,7 +203,7 @@ class AdminPortalWindow(QDialog):
             lambda _it: self.open_vault_direct() if self.is_owner else self.unlock_customer()
         )
         cl.addWidget(self.cust_list, 1)
-        c_btns = QHBoxLayout()
+        c_btns = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         if self.is_owner:
             b_new = QPushButton("+ New Customer"); b_new.setProperty("accent", "emerald"); b_new.clicked.connect(self.new_customer)
             b_edit = QPushButton("Edit / Assign Username & PW"); b_edit.setProperty("accent", "primary"); b_edit.clicked.connect(self.edit_customer)
@@ -210,7 +220,6 @@ class AdminPortalWindow(QDialog):
             b_trash = QPushButton("Trash / Recover"); b_trash.clicked.connect(self.open_trash_dialog)
             for b in (b_new1, b_unlock, b_del, b_trash):
                 c_btns.addWidget(b)
-        c_btns.addStretch()
         cl.addLayout(c_btns)
         tabs.addTab(cust_tab, "Customers")
 
@@ -219,7 +228,7 @@ class AdminPortalWindow(QDialog):
         tl = QVBoxLayout(task_tab)
         self.task_list = QListWidget()
         tl.addWidget(self.task_list, 1)
-        t_btns = QHBoxLayout()
+        t_btns = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         b_add_t = QPushButton("+ Add Task (Calendar / GST / Discount)")
         b_add_t.setProperty("accent", "cyan")
         b_add_t.clicked.connect(self.add_task)
@@ -228,7 +237,6 @@ class AdminPortalWindow(QDialog):
         b_done_t.clicked.connect(self.complete_selected_task)
         t_btns.addWidget(b_add_t)
         t_btns.addWidget(b_done_t)
-        t_btns.addStretch()
         tl.addLayout(t_btns)
         tabs.addTab(task_tab, "Tasks & Calendar")
 
@@ -294,10 +302,10 @@ class AdminPortalWindow(QDialog):
         # ── Tab 5: Old Local Customers (Assign ID/PW & Sync to Cloud) ───────
         old_tab = QWidget()
         ol = QVBoxLayout(old_tab)
-        db_hdr = QHBoxLayout()
+        db_hdr = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         self.legacy_db_lbl = QLabel(f"Local DB: {self.legacy_db_path or 'Not detected'}")
         self.legacy_db_lbl.setStyleSheet("color:#94a3b8;font-size:12px;")
-        db_hdr.addWidget(self.legacy_db_lbl, 1)
+        db_hdr.addWidget(self.legacy_db_lbl)
         b_pick_db = QPushButton("Choose .db File...")
         b_pick_db.clicked.connect(self.choose_legacy_db)
         b_ref_old = QPushButton("Rescan Local")

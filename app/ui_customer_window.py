@@ -23,6 +23,7 @@ try:
     from ui_icons import svg_icon
     from ui_theme import (
         FROST_THEMES,
+        FlowLayout,
         GlowCard,
         STUDIO_QSS,
         apply_app_theme,
@@ -38,6 +39,7 @@ except ImportError:
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
     from app.ui_theme import (  # type: ignore[no-redef]
         FROST_THEMES,
+        FlowLayout,
         GlowCard,
         STUDIO_QSS,
         apply_app_theme,
@@ -92,6 +94,7 @@ class CustomerPortalWindow(QDialog):
         self.workspace_items: list[dict] = []
         self.selected_sub_cat = "ALL"
         self._preview_cache: dict[str, bytes] = {}
+        self._inline_pm: QPixmap | None = None
         self._http = KeepAliveHttpClient(self.base_url)
         self._cache = DesktopDiskCache()
         self._preview_gen = 0
@@ -104,28 +107,35 @@ class CustomerPortalWindow(QDialog):
         self.setWindowTitle(
             f"Customer Desk Pro — {self.customer.get('full_name', '')} ({self.customer.get('user_id', '')})"
         )
+        self.setMinimumSize(560, 440)
         self.resize(1340, 820)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(10)
 
-        # ── Top Frosted Glass Header Bar ────────────────────────────────────
+        # ── Top Frosted Glass Header Bar (Responsive Flow) ──────────────────
         hdr_frame = GlowCard(self)
-        hdr = QHBoxLayout(hdr_frame)
-        hdr.setContentsMargins(14, 9, 14, 9)
-        hdr.setSpacing(8)
+        hdr_col = QVBoxLayout(hdr_frame)
+        hdr_col.setContentsMargins(14, 9, 14, 9)
+        hdr_col.setSpacing(6)
 
+        hdr_top = QHBoxLayout()
+        hdr_top.setContentsMargins(0, 0, 0, 0)
+        hdr_top.setSpacing(8)
         self.hdr_title = QLabel(
             f"<b style='font-size:15px'>{html.escape(str(self.customer.get('full_name', '')))}</b>"
             f" &nbsp; <span style='color:#7DD3FC;font-family:JetBrains Mono, monospace'>{html.escape(str(self.customer.get('user_id', '')))}</span>"
         )
         self.hdr_title.setStyleSheet("border:none;background:transparent;")
-        hdr.addWidget(self.hdr_title)
+        hdr_top.addWidget(self.hdr_title)
 
         self.sync_status_lbl = QLabel("Ready")
         self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 8px;border:none;background:transparent;")
-        hdr.addWidget(self.sync_status_lbl, 1)
+        hdr_top.addWidget(self.sync_status_lbl, 1)
+        hdr_col.addLayout(hdr_top)
+
+        hdr = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
 
         btn_edit_prof = QPushButton("Profile")
         btn_edit_prof.setIcon(svg_icon("edit", "#FFFFFF", 15))
@@ -159,15 +169,16 @@ class CustomerPortalWindow(QDialog):
 
         for b in (btn_edit_prof, btn_sec, self.btn_theme, btn_upd, btn_about, btn_ref, btn_signout):
             hdr.addWidget(b)
+        hdr_col.addLayout(hdr)
         outer.addWidget(hdr_frame)
 
-        # ── Main Body Splitter (Scrollable Left Sidebar + Right Vault) ──────
-        main_split = QSplitter(Qt.Horizontal)
+        # ── Main Body Splitter (Auto-Stacks Vertically on Narrow Windows) ────
+        self.main_split = QSplitter(Qt.Horizontal)
 
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.NoFrame)
-        left_scroll.setMinimumWidth(445)
+        left_scroll.setMinimumWidth(250)
         left_host = QWidget()
         left = QVBoxLayout(left_host)
         left.setContentsMargins(0, 0, 6, 0)
@@ -217,26 +228,35 @@ class CustomerPortalWindow(QDialog):
         left.addStretch()
 
         left_scroll.setWidget(left_host)
-        main_split.addWidget(left_scroll)
+        self.main_split.addWidget(left_scroll)
 
-        # ── Right Panel: Search / Categories & Sub-Categories / Grid-Tile-List Vault
+        # ── Right Panel: Responsive Search / Categories & Sub-Categories / Gallery
         right_w = QWidget()
         right = QVBoxLayout(right_w)
         right.setContentsMargins(6, 0, 0, 0)
         right.setSpacing(8)
 
-        bar = QHBoxLayout()
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_edit = QLineEdit()
+        self.search_edit.setMinimumWidth(140)
         self.search_edit.setPlaceholderText("Search documents...")
         self.search_edit.textChanged.connect(self._render_docs)
 
         self.cat_combo = QComboBox()
+        self.cat_combo.setMinimumWidth(110)
         self.cat_combo.currentTextChanged.connect(self._on_category_filter_changed)
 
         self.sort_combo = QComboBox()
+        self.sort_combo.setMinimumWidth(100)
         self.sort_combo.addItems(["Newest", "Name A-Z", "Category", "Largest"])
         self.sort_combo.currentTextChanged.connect(self._render_docs)
+        search_row.addWidget(self.search_edit, 2)
+        search_row.addWidget(self.cat_combo, 1)
+        search_row.addWidget(self.sort_combo, 1)
+        right.addLayout(search_row)
 
+        bar = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         self._view_btns = {}
         for vmode, vicon, vtip in (
             ("grid", "grid", "Grid View"),
@@ -260,42 +280,37 @@ class CustomerPortalWindow(QDialog):
         btn_del_cat.setProperty("accent", "danger")
         btn_del_cat.clicked.connect(self.delete_selected_category)
 
-        bar.addWidget(self.search_edit, 2)
-        bar.addWidget(self.cat_combo, 1)
-        bar.addWidget(self.sort_combo, 1)
         for vb in self._view_btns.values():
             bar.addWidget(vb)
         bar.addWidget(btn_add_cat)
         bar.addWidget(btn_del_cat)
         right.addLayout(bar)
 
-        # Sub-category filter bar (Customer & ADMIN-2 can both Add/Delete!)
+        # Sub-category filter bar (Wraps automatically on resize)
         self.subcat_bar = QFrame()
         self.subcat_bar.setProperty("glass", True)
-        self.subcat_lay = QHBoxLayout(self.subcat_bar)
-        self.subcat_lay.setContentsMargins(10, 6, 10, 6)
-        self.subcat_lay.setSpacing(6)
+        self.subcat_lay = FlowLayout(self.subcat_bar, margin=8, h_spacing=6, v_spacing=6)
         self.subcat_bar.setVisible(False)
         right.addWidget(self.subcat_bar)
 
-        vault_split = QSplitter(Qt.Horizontal)
+        self.vault_split = QSplitter(Qt.Horizontal)
         self.doc_gallery = VaultDocGallery(self._on_gallery_menu_action)
         self.doc_gallery.docSelected.connect(self._update_inline_preview)
         self.doc_gallery.docActivated.connect(lambda d: (setattr(self, "_active_doc", d), self.view_selected()))
         self.doc_gallery.batchAction.connect(self._on_batch_action)
-        vault_split.addWidget(self.doc_gallery)
+        self.vault_split.addWidget(self.doc_gallery)
 
         self.inline_preview = QLabel("Select a document to preview\n(Double-click to zoom)")
         self.inline_preview.setProperty("glass", True)
         self.inline_preview.setAlignment(Qt.AlignCenter)
-        self.inline_preview.setMinimumWidth(280)
+        self.inline_preview.setMinimumSize(160, 140)
         self.inline_preview.setStyleSheet("color:#94a3b8;padding:10px;border-radius:14px;")
-        vault_split.addWidget(self.inline_preview)
-        vault_split.setStretchFactor(0, 3)
-        vault_split.setStretchFactor(1, 2)
-        right.addWidget(vault_split, 1)
+        self.vault_split.addWidget(self.inline_preview)
+        self.vault_split.setStretchFactor(0, 3)
+        self.vault_split.setStretchFactor(1, 2)
+        right.addWidget(self.vault_split, 1)
 
-        acts = QHBoxLayout()
+        acts = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         for label, icon_name, accent, fn in (
             ("Upload", "upload", "cyan", self.upload_doc),
             ("View", "eye", "primary", self.view_selected),
@@ -312,15 +327,27 @@ class CustomerPortalWindow(QDialog):
             acts.addWidget(b)
         right.addLayout(acts)
 
-        main_split.addWidget(right_w)
-        main_split.setStretchFactor(0, 1)
-        main_split.setStretchFactor(1, 2)
-        outer.addWidget(main_split, 1)
+        self.main_split.addWidget(right_w)
+        self.main_split.setStretchFactor(0, 1)
+        self.main_split.setStretchFactor(1, 2)
+        outer.addWidget(self.main_split, 1)
 
         self._switch_view_mode("grid")
         self._sync_category_combo()
         self._load_cached_first()
         self.refresh_all(silent=True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "main_split"):
+            target_main = Qt.Vertical if self.width() < 860 else Qt.Horizontal
+            if self.main_split.orientation() != target_main:
+                self.main_split.setOrientation(target_main)
+        if hasattr(self, "vault_split"):
+            target_vault = Qt.Vertical if self.vault_split.width() < 560 else Qt.Horizontal
+            if self.vault_split.orientation() != target_vault:
+                self.vault_split.setOrientation(target_vault)
+        self._rescale_inline_preview()
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -475,7 +502,6 @@ class CustomerPortalWindow(QDialog):
                 btn.setProperty("accent", "cyan")
             btn.clicked.connect(lambda _c=False, sub=s: self._select_sub_cat(sub))
             self.subcat_lay.addWidget(btn)
-        self.subcat_lay.addStretch()
 
         b_add_sub = QPushButton("+ Sub-Cat")
         b_add_sub.setIcon(svg_icon("plus", "#34D399", 13))
@@ -1014,12 +1040,21 @@ class CustomerPortalWindow(QDialog):
         up_btn.clicked.connect(_go)
         dlg.exec()
 
+    def _rescale_inline_preview(self) -> None:
+        if self._inline_pm is None or self._inline_pm.isNull() or not hasattr(self, "inline_preview"):
+            return
+        w = max(140, self.inline_preview.width() - 18)
+        h = max(120, self.inline_preview.height() - 18)
+        self.inline_preview.setPixmap(self._inline_pm.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
     def _set_inline_pixmap(self, raw: bytes) -> None:
         pm = QPixmap()
         if pm.loadFromData(raw):
-            self.inline_preview.setPixmap(pm.scaled(320, 440, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self._inline_pm = pm
+            self._rescale_inline_preview()
             self.inline_preview.setText("")
         else:
+            self._inline_pm = None
             self.inline_preview.setPixmap(QPixmap())
             self.inline_preview.setText("Preview unavailable")
 
@@ -1030,14 +1065,16 @@ class CustomerPortalWindow(QDialog):
         self._preview_gen += 1
         gen = self._preview_gen
         if not isinstance(doc, dict):
+            self._inline_pm = None
             self.inline_preview.setPixmap(QPixmap())
-            self.inline_preview.setText("Expand a folder & select a document")
+            self.inline_preview.setText("Select a document to preview")
             return
         path = f"/api/documents/{doc['doc_uid']}/preview-image"
         cached = self._cached_bytes_or_none(path)
         if cached is not None:
             self._set_inline_pixmap(cached)
             return
+        self._inline_pm = None
         self.inline_preview.setPixmap(QPixmap())
         self.inline_preview.setText("⏳ Loading preview...")
 
@@ -1209,9 +1246,11 @@ class CustomerPortalWindow(QDialog):
         dlg = QDialog(self)
         dlg.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
         dlg.setWindowTitle(f"Document Studio — {doc.get('title', '')}")
+        dlg.setMinimumSize(560, 420)
         dlg.resize(980, 640)
-        outer = QHBoxLayout(dlg)
-        outer.setSpacing(16)
+        studio_root = QVBoxLayout(dlg)
+        studio_split = QSplitter(Qt.Horizontal)
+        studio_root.addWidget(studio_split, 1)
 
         class _CropPreviewLabel(QLabel):
             def __init__(self, on_crop) -> None:
@@ -1223,7 +1262,13 @@ class CustomerPortalWindow(QDialog):
                 )
                 self._origin = None
                 self._on_crop = on_crop
+                self.on_resized = None
                 self.setCursor(Qt.CrossCursor)
+
+            def resizeEvent(self, ev) -> None:
+                super().resizeEvent(ev)
+                if callable(self.on_resized):
+                    self.on_resized()
 
             def mousePressEvent(self, ev) -> None:
                 if ev.button() == Qt.LeftButton:
@@ -1262,11 +1307,15 @@ class CustomerPortalWindow(QDialog):
         pending_crop = {"box": None}
         preview_lbl = _CropPreviewLabel(lambda l, t, r, b: pending_crop.update(box=(l, t, r, b)))
         preview_lbl.setAlignment(Qt.AlignCenter)
-        preview_lbl.setMinimumSize(460, 520)
+        preview_lbl.setMinimumSize(220, 220)
         preview_lbl.setStyleSheet("background:#0b1222; border:1px solid #1e2d4a; border-radius:12px; padding:8px;")
-        outer.addWidget(preview_lbl, 3)
+        studio_split.addWidget(preview_lbl)
 
-        form_w = QVBoxLayout()
+        ctrl_scroll = QScrollArea()
+        ctrl_scroll.setWidgetResizable(True)
+        ctrl_scroll.setFrameShape(QFrame.NoFrame)
+        ctrl_host = QWidget()
+        form_w = QVBoxLayout(ctrl_host)
         form = QFormLayout()
         cb_fmt = QComboBox()
         cb_fmt.addItems(["jpg", "png", "pdf"])
@@ -1350,7 +1399,10 @@ class CustomerPortalWindow(QDialog):
         save_btn.setMinimumHeight(40)
         form_w.addWidget(save_btn)
         form_w.addStretch()
-        outer.addLayout(form_w, 2)
+        ctrl_scroll.setWidget(ctrl_host)
+        studio_split.addWidget(ctrl_scroll)
+        studio_split.setStretchFactor(0, 3)
+        studio_split.setStretchFactor(1, 2)
 
         pending_quad: dict = {"pts": None}
 
@@ -1386,7 +1438,11 @@ class CustomerPortalWindow(QDialog):
             im.save(buf, format="PNG")
             pm = QPixmap()
             pm.loadFromData(buf.getvalue())
-            preview_lbl.setPixmap(pm.scaled(preview_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            pw = max(180, preview_lbl.width() - 16)
+            ph = max(180, preview_lbl.height() - 16)
+            preview_lbl.setPixmap(pm.scaled(pw, ph, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+        preview_lbl.on_resized = _refresh_preview
 
         def _do_crop_click() -> None:
             preview_lbl._rb.hide()

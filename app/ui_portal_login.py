@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -75,7 +76,8 @@ class PortalLoginDialog(QDialog):
     def __init__(self, parent=None, default_url: str | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Customer Desk Pro — Secure Sign In")
-        self.setMinimumWidth(460)
+        self.setMinimumSize(340, 380)
+        self.resize(470, 560)
         self.session_token: str = ""
         self.user_info: dict = {}
         self.role_mode: str = "customer"
@@ -84,10 +86,14 @@ class PortalLoginDialog(QDialog):
         try_apply_win_acrylic(self)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 22, 22, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(0)
 
-        card = GlowCard(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        card = GlowCard(scroll)
         clay = QVBoxLayout(card)
         clay.setContentsMargins(22, 22, 22, 20)
         clay.setSpacing(12)
@@ -228,7 +234,8 @@ class PortalLoginDialog(QDialog):
         util_row.addWidget(btn_exit)
         clay.addLayout(util_row)
 
-        root.addWidget(card)
+        scroll.setWidget(card)
+        root.addWidget(scroll)
         QApplication.processEvents()
 
     def paintEvent(self, event) -> None:

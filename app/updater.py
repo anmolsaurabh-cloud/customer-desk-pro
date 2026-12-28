@@ -70,14 +70,14 @@ def check_latest_release(
         return None
 
     assets = data.get("assets") or []
-    match = None
-    for a in assets:
-        name = str(a.get("name") or "")
-        if asset_keyword.lower() in name.lower():
-            match = a
-            break
-    if not match:
+    matches = [a for a in assets if asset_keyword.lower() in str(a.get("name") or "").lower()]
+    if not matches:
         return None
+    # Prefer proper Windows Setup installer (.exe) over portable zip when checking Windows updates
+    match = next(
+        (a for a in matches if "setup" in str(a.get("name") or "").lower() and str(a.get("name") or "").lower().endswith(".exe")),
+        matches[0],
+    )
 
     return ReleaseInfo(
         tag=tag,

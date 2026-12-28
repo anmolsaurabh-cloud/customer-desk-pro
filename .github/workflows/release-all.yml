@@ -38,16 +38,42 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-windows.txt
-      - name: Build Windows Executable
-        run: pyinstaller --noconfirm CustomerDeskPro.spec
-      - name: Package Windows Release
+      - name: Generate Icon & Build Windows Executable
+        run: |
+          python installer/make_ico.py
+          pyinstaller --noconfirm --clean CustomerDeskPro.spec
+      - name: Build Windows Installer & Portable Package
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "4.1.0" }
+          & $iscc "/DAppVersion=$ver" installer\CustomerDeskPro.iss
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          Copy-Item dist\CustomerDeskPro.exe release-out\CustomerDeskPro.exe -Force
-          Compress-Archive -Path dist\CustomerDeskPro.exe, README.md, MASTER_PLAN_V2.md -DestinationPath release-out\CustomerDeskPro-Windows-x64.zip -Force
-          $hash = (Get-FileHash release-out\CustomerDeskPro.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  CustomerDeskPro.exe" | Out-File -Encoding ascii release-out\SHA256SUMS-windows.txt
+          Copy-Item dist\CustomerDeskPro-Windows-Setup.exe release-out\CustomerDeskPro-Windows-Setup.exe -Force
+          Compress-Archive -Path dist\CustomerDeskPro.exe, README.md, MASTER_PLAN_V2.md -DestinationPath release-out\CustomerDeskPro-Portable-Windows-x64.zip -Force
+          $h1 = (Get-FileHash release-out\CustomerDeskPro-Windows-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash release-out\CustomerDeskPro-Portable-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$h1  CustomerDeskPro-Windows-Setup.exe",
+            "$h2  CustomerDeskPro-Portable-Windows-x64.zip"
+          ) | Out-File -Encoding ascii release-out\SHA256SUMS-windows.txt
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

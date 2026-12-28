@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui_icons import svg_icon, svg_pixmap
-from ui_theme import GlowCard
+from ui_theme import FlowLayout, GlowCard
 
 
 class _DocCardTile(GlowCard):
@@ -161,6 +161,7 @@ class VaultDocGallery(QWidget):
         self.docs: list[dict[str, Any]] = []
         self.selected_uids: set[str] = set()
         self.current_doc: dict[str, Any] | None = None
+        self._last_cols = 0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -168,12 +169,10 @@ class VaultDocGallery(QWidget):
 
         self.batch_bar = QFrame()
         self.batch_bar.setProperty("glass", True)
-        b_lay = QHBoxLayout(self.batch_bar)
-        b_lay.setContentsMargins(10, 6, 10, 6)
+        b_lay = FlowLayout(self.batch_bar, margin=8, h_spacing=6, v_spacing=6)
         self.lbl_sel = QLabel("0 selected")
         self.lbl_sel.setStyleSheet("font-weight:700;border:none;background:transparent;")
         b_lay.addWidget(self.lbl_sel)
-        b_lay.addStretch()
         for label, key, accent in (
             ("All", "select_all", ""),
             ("Move", "move", ""),
@@ -201,6 +200,20 @@ class VaultDocGallery(QWidget):
         self.scroll.setWidget(self.host)
         outer.addWidget(self.scroll, 1)
 
+    def _compute_cols(self) -> int:
+        w = max(240, self.scroll.viewport().width() if self.scroll.viewport() else self.width())
+        if self.view_mode == "list":
+            return 1
+        if self.view_mode == "tile":
+            return max(1, min(4, w // 320))
+        return max(1, min(6, w // 210))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        cols = self._compute_cols()
+        if cols != self._last_cols and self.docs:
+            self.set_docs(self.docs)
+
     def set_view_mode(self, mode: str) -> None:
         self.view_mode = mode if mode in ("grid", "tile", "list") else "grid"
         self.set_docs(self.docs)
@@ -224,7 +237,8 @@ class VaultDocGallery(QWidget):
             self._update_batch_bar()
             return
 
-        cols = 3 if self.view_mode == "grid" else (2 if self.view_mode == "tile" else 1)
+        cols = self._compute_cols()
+        self._last_cols = cols
         for idx, doc in enumerate(self.docs):
             uid = str(doc.get("doc_uid") or "")
             card = _DocCardTile(

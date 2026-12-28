@@ -32,23 +32,43 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
 
-      - name: Build standalone CustomerDeskPro.exe
+      - name: Generate Windows Icon & Build Executable
         run: |
+          python installer/make_ico.py
           pyinstaller --noconfirm --clean CustomerDeskPro.spec
 
-      - name: Package portable Windows ZIP
+      - name: Build Windows Installer (CustomerDeskPro-Windows-Setup.exe) & Portable ZIP
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          & $iscc /DAppVersion=4.1.0 installer\CustomerDeskPro.iss
           New-Item -ItemType Directory -Force -Path release_pkg | Out-Null
           Copy-Item dist\CustomerDeskPro.exe release_pkg\CustomerDeskPro.exe
           Copy-Item README.md release_pkg\README.md
-          Compress-Archive -Path release_pkg\* -DestinationPath CustomerDeskPro-Windows-x64.zip -Force
+          Compress-Archive -Path release_pkg\* -DestinationPath CustomerDeskPro-Portable-Windows-x64.zip -Force
 
-      - name: Upload Windows EXE & Portable ZIP artifact
+      - name: Upload Windows Installer & Portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: CustomerDeskPro-Windows-x64
           path: |
-            dist/CustomerDeskPro.exe
-            CustomerDeskPro-Windows-x64.zip
+            dist/CustomerDeskPro-Windows-Setup.exe
+            CustomerDeskPro-Portable-Windows-x64.zip
           retention-days: 30

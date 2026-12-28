@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 try:
     from qr_wifi_engine import render_qr_image
@@ -50,9 +50,18 @@ class CR80CardCanvas(QWidget):
         self.tilt_y = 0.0  # -1..1
         self.photo_pixmap: QPixmap | None = None
         self._press_pos: QPointF | None = None
-        self.setMinimumSize(420, 265)
+        self.setMinimumSize(250, 158)
+        sp = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return max(158, int(round(max(220, width) * (54.0 / 85.6))) + 24)
 
     def set_customer(self, customer: dict, photo_path: str | Path | None = None) -> None:
         self.customer = dict(customer)

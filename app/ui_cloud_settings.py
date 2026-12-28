@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -13,6 +14,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -20,7 +22,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
+    QWidget,
 )
 
 try:
@@ -53,11 +57,19 @@ class CloudAndUpdaterDialog(QDialog):
     def __init__(self, parent=None, default_portal_url: str = "https://customer-desk-pro.onrender.com") -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Updates & Recovery — v{CURRENT_VERSION}")
-        self.setMinimumWidth(520)
+        self.setMinimumSize(360, 380)
+        self.resize(520, 560)
         self._cancel_dl = False
         self._latest_release = None
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        host = QWidget()
+        root = QVBoxLayout(host)
         root.setSpacing(12)
 
         # ── Cloud Portal Connection ─────────────────────────────────────────
@@ -143,6 +155,8 @@ class CloudAndUpdaterDialog(QDialog):
         close_btn.clicked.connect(self._handle_close)
         close_row.addWidget(close_btn)
         root.addLayout(close_row)
+        scroll.setWidget(host)
+        outer.addWidget(scroll)
 
     def _handle_close(self) -> None:
         self._cancel_dl = True
@@ -271,7 +285,16 @@ class CloudAndUpdaterDialog(QDialog):
             elif st == "downloaded":
                 fpath = str(res.get("file") or dest_file)
                 self.upd_status.setText(f"Downloaded to {fpath}")
-                QMessageBox.information(self, "Update Ready", f"Downloaded cleanly:\n{fpath}")
+                if sys.platform == "win32" and fpath.lower().endswith(".exe"):
+                    ans = QMessageBox.question(
+                        self,
+                        "Installer Ready",
+                        f"Downloaded installer:\n{fpath}\n\nLaunch Customer Desk Pro Setup now?",
+                    )
+                    if ans == QMessageBox.Yes:
+                        subprocess.Popen([fpath], close_fds=True)
+                else:
+                    QMessageBox.information(self, "Update Ready", f"Downloaded cleanly:\n{fpath}")
             else:
                 self.upd_status.setText(str(res.get("reason") or "Update rolled back safely."))
 
