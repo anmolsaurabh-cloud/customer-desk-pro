@@ -548,6 +548,10 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
 
         code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
         self.assertEqual(code, 200)
+
+        # Ensure PostgreSQL compatibility: no SELECT DISTINCT with unprojected ORDER BY id
+        db_src = (Path(__file__).resolve().parent.parent / "portal" / "database.py").read_text(encoding="utf-8")
+        self.assertNotRegex(db_src, r"SELECT\s+DISTINCT\s+category_name\s+AS\s+name\s+FROM\s+sub_categories\s+ORDER\s+BY\s+id")
         self.assertTrue(rt.get("ok"))
 
         code, pm, _ = self.http.request("GET", "/api/desktop/patch-manifest")

@@ -1403,7 +1403,7 @@ class PortalDatabase:
             for sql in (
                 "SELECT name FROM categories ORDER BY id ASC",
                 "SELECT name FROM customer_categories ORDER BY id ASC",
-                "SELECT DISTINCT category_name AS name FROM sub_categories ORDER BY id ASC",
+                "SELECT category_name AS name FROM sub_categories ORDER BY id ASC",
             ):
                 for r in conn.execute(sql).fetchall():
                     n = str(r["name"] or "").strip()
