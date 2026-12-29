@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Customer Desk Pro
-Comment=Frosted Vault, 3D ID Card, Document Studio & Encrypted Workspace (v4.2.2)
+Comment=Frosted Vault, 3D ID Card, Document Studio & Encrypted Workspace (v4.2.3)
 Exec=/home/yuvarudransh/Projects/customer-desk/launch.sh
 Icon=customer-desk-pro
 Terminal=false

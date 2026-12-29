@@ -1,8 +1,8 @@
-# Project State: Customer Desk Pro (v4.2.2 Resilient In-App Updater Release)
+# Project State: Customer Desk Pro (v4.2.3 Resilient In-App Updater Release)
 
-Last updated: 2026-12-29 (v4.2.2 Crash-Proof Desktop & Android In-App Updater)
+Last updated: 2026-12-29 (v4.2.3 Crash-Proof Desktop & Android In-App Updater)
 Workspace: `/home/yuvarudransh/Projects/customer-desk`
-GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`, `v4.2.0`, `v4.2.1`, `v4.2.2`)
+GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`, `v4.2.0`, `v4.2.1`, `v4.2.3`)
 Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service ID: `srv-dcogglec6qcc73853k6g`)
 
 ---
@@ -62,8 +62,8 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
 - `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 25/25 PASS (including `test_07_v42_target_kb_compression_and_profile_order`).
 - Static JS (`node --check`) & Kotlin brace/paren audit across all 9 `.kt` files: PASS.
-- **Crash-Proof In-App Updater (`v4.2.2`)**: Fixed `run_bg()` QThread lifetime cleanup (`w.finished` vs `done`/`fail` so `QThread: Destroyed while thread is still running` never aborts Desktop), wired live `CloudAndUpdaterDialog` progress & `closeEvent`/`reject` waits, fixed `apply_update_with_rollback()` to merge safely without overwriting `portal/data` or `.venv`, and hardened Android `InAppUpdater.kt` (`unwrapActivity`, explicit redirect loop, `Handler` UI updates, APK verification, `Throwable` catch, and `"Open in Browser"` fallback).
-- Linux tarball `dist/CustomerDeskPro-Linux-x64.tar.gz` + GitHub Actions release `v4.2.2` across Linux, Windows (`Setup.exe` & portable `.zip`), and Android (`CustomerDeskPro.apk`).
+- **Crash-Proof In-App Updater (`v4.2.3`)**: Fixed `run_bg()` QThread lifetime cleanup (`w.finished` vs `done`/`fail` so `QThread: Destroyed while thread is still running` never aborts Desktop), wired live `CloudAndUpdaterDialog` progress & `closeEvent`/`reject` waits, fixed `apply_update_with_rollback()` to merge safely without overwriting `portal/data` or `.venv`, and hardened Android `InAppUpdater.kt` (`unwrapActivity`, `AtomicBoolean` cancel, explicit redirect loop, `Handler` UI updates, APK verification, `Throwable` catch, and `"Open in Browser"` fallback).
+- Linux tarball `dist/CustomerDeskPro-Linux-x64.tar.gz` + GitHub Actions release `v4.2.3` across Linux, Windows (`Setup.exe` & portable `.zip`), and Android (`CustomerDeskPro.apk`).
 
 ---
 

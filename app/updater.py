@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "4.2.2"
+CURRENT_VERSION = "4.2.3"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 _SKIP_UPD_NAMES = frozenset({".update_backup", ".update_tmp", "__pycache__", ".venv", "venv", ".git", "dist", "build", ".pytest_cache"})
 
@@ -304,6 +304,7 @@ def apply_update_with_rollback(
             return {"status": "rolled_back", "reason": "Post-update health check failed; previous version restored."}
 
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(backup_dir, ignore_errors=True)
         return {"status": "updated", "reason": "Update applied and verified successfully."}
     except Exception as exc:
         rollback_from_backup(app_dir, backup_dir)

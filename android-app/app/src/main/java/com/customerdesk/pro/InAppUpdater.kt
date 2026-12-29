@@ -24,13 +24,14 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Direct In-App APK Downloader & Installer (Crash-proof Redirects, Verified APK, Browser Fallback).
  */
 object InAppUpdater {
 
-    const val CURRENT_APP_VERSION = "4.2.2"
+    const val CURRENT_APP_VERSION = "4.2.3"
 
     private fun unwrapActivity(ctx: Context): Activity? {
         var cur: Context? = ctx
@@ -134,7 +135,7 @@ object InAppUpdater {
         if (isUiDead(hostCtx)) return
         val mainHandler = Handler(Looper.getMainLooper())
         val d = { v: Int -> UiKit.dp(hostCtx, v) }
-        @Volatile var cancelled = false
+        val cancelled = AtomicBoolean(false)
         var indeterminateApplied = false
 
         val box = LinearLayout(hostCtx).apply {
@@ -167,7 +168,7 @@ object InAppUpdater {
                 title = "Downloading ${rel.tag}",
                 body = box,
                 actions = listOf(
-                    UiKit.FrostedAction("Cancel", palette.rose) { cancelled = true },
+                    UiKit.FrostedAction("Cancel", palette.rose) { cancelled.set(true) },
                 ),
                 cancelable = false,
             )
@@ -184,16 +185,16 @@ object InAppUpdater {
                         urlStr = rel.downloadUrl,
                         expectedSize = rel.sizeBytes,
                         onStage = { stageMsg ->
-                            if (!cancelled) {
+                            if (!cancelled.get()) {
                                 mainHandler.post {
-                                    if (!cancelled && dlg.isShowing) statusTxt.text = stageMsg
+                                    if (!cancelled.get() && dlg.isShowing) statusTxt.text = stageMsg
                                 }
                             }
                         },
                         onProgress = { got, total ->
-                            if (cancelled) throw InterruptedException("Cancelled")
+                            if (cancelled.get()) throw InterruptedException("Cancelled")
                             mainHandler.post {
-                                if (cancelled || !dlg.isShowing) return@post
+                                if (cancelled.get() || !dlg.isShowing) return@post
                                 if (total > 0L) {
                                     if (prog.isIndeterminate) prog.isIndeterminate = false
                                     val pct = ((got * 100L) / total).toInt().coerceIn(0, 100)

@@ -256,7 +256,7 @@ class PortalApiClient(
     }
 
     fun checkLatestApkReleaseDetailed(
-        currentVersion: String = "4.2.2",
+        currentVersion: String = "4.2.3",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): ApkReleaseInfo? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
@@ -314,7 +314,7 @@ class PortalApiClient(
     }
 
     fun checkLatestApkRelease(
-        currentVersion: String = "4.2.2",
+        currentVersion: String = "4.2.3",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): Pair<String, String>? {
         val rel = checkLatestApkReleaseDetailed(currentVersion, repo) ?: return null

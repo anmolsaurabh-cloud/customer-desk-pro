@@ -1924,8 +1924,8 @@ class CustomerPortalWindow(QDialog):
     def open_about_dialog(self) -> None:
         QMessageBox.information(
             self,
-            "About Customer Desk Pro — v4.2.2",
-            "Customer Desk Pro (v4.2.2)\n\n"
+            "About Customer Desk Pro — v4.2.3",
+            "Customer Desk Pro (v4.2.3)\n\n"
             "• End-to-End AES-256-GCM (CDP2) Encrypted Document Vault & Disk Cache\n"
             "• Frosted Glass UI with 4 Themes (Frost Obsidian, Crystal Mist, Aurora Velvet, Emerald Glass)\n"
             "• Interactive 3D Glass ID Card with Father/Mother Details & Scannable QR Code\n"

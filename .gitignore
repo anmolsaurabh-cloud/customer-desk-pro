@@ -8,6 +8,8 @@ build/
 dist/
 release_pkg/
 *.spec.bak
+.update_backup/
+.update_tmp/
 *.db
 *.db-wal
 *.db-shm

@@ -1,6 +1,6 @@
 ; Inno Setup Script for Customer Desk Pro (Windows System Installer)
 #ifndef AppVersion
-  #define AppVersion "4.2.2"
+  #define AppVersion "4.2.3"
 #endif
 
 [Setup]

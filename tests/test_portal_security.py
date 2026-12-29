@@ -708,7 +708,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         # Runtime config, patch manifest & static JS modules (without traversal)
         code, cfg, _ = self.http.request("GET", "/api/auth/config")
         self.assertEqual(code, 200)
-        self.assertEqual(cfg.get("version"), "4.2.2")
+        self.assertEqual(cfg.get("version"), "4.2.3")
 
         code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
         self.assertEqual(code, 200)
