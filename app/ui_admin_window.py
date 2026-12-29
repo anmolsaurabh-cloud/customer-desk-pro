@@ -364,7 +364,7 @@ class AdminPortalWindow(QDialog):
         self.btn_theme.setIcon(svg_icon("palette", t["accent"], 16))
         self.hdr_title.setText(
             f"<b style='font-size:15px;color:{t['text']}'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
-            f" &nbsp; <span style='color:{t['accent']}'>v4.2.1</span>"
+            f" &nbsp; <span style='color:{t['accent']}'>v4.2.2</span>"
         )
         warn_fg = "#FDE68A" if is_dark else "#92400E"
         warn_bg = "rgba(251,191,36,0.14)" if is_dark else "rgba(245,158,11,0.14)"

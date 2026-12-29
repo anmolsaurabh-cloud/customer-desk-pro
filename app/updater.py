@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import ssl
 import tarfile
 import urllib.error
 import urllib.request
@@ -13,8 +14,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "4.2.1"
+CURRENT_VERSION = "4.2.2"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
+_SKIP_UPD_NAMES = frozenset({".update_backup", ".update_tmp", "__pycache__", ".venv", "venv", ".git", "dist", "build", ".pytest_cache"})
+
+
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 
 @dataclass
@@ -53,6 +64,8 @@ def check_latest_release(
     repo: str = DEFAULT_GITHUB_REPO,
     asset_keyword: str = "Linux",
     current_version: str = CURRENT_VERSION,
+    *,
+    raise_on_error: bool = False,
 ) -> ReleaseInfo | None:
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
@@ -60,9 +73,11 @@ def check_latest_release(
         headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.2"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=_ssl_context()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        if raise_on_error:
+            raise
         return None
 
     tag = str(data.get("tag_name") or "")
@@ -95,7 +110,7 @@ def check_latest_release(
                 str(sum_asset["browser_download_url"]),
                 headers={"User-Agent": "CustomerDeskPro-Updater/4.2"},
             )
-            with urllib.request.urlopen(sreq, timeout=10) as sresp:
+            with urllib.request.urlopen(sreq, timeout=10, context=_ssl_context()) as sresp:
                 for line in sresp.read().decode("utf-8", errors="ignore").splitlines():
                     parts = line.strip().split()
                     if len(parts) >= 2 and parts[-1].lstrip("*").endswith(asset_name) and len(parts[0]) == 64:
@@ -132,7 +147,7 @@ def download_file_with_progress(
     *,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 45.0,
 ) -> Path:
     if not str(url or "").strip().lower().startswith("https://"):
         raise ValueError("Blocked non-HTTPS update download URL.")
@@ -140,21 +155,34 @@ def download_file_with_progress(
     tmp_path = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.2"})
     downloaded = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        total = int(resp.headers.get("Content-Length") or 0)
-        with tmp_path.open("wb") as out:
-            while True:
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Download cancelled.")
-                chunk = resp.read(32768)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if progress_cb:
-                    progress_cb(downloaded, total)
-    tmp_path.replace(dest)
-    return dest
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            if progress_cb:
+                progress_cb(0, total)
+            with tmp_path.open("wb") as out:
+                while True:
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Download cancelled.")
+                    chunk = resp.read(32768)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(downloaded, total)
+        tmp_path.replace(dest)
+        return dest
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _ignore_non_app(_dir: str, names: list[str]) -> list[str]:
+    return [n for n in names if n in ("__pycache__", "data", ".venv", ".git") or n.endswith(".pyc")]
 
 
 def backup_directory(app_dir: Path, backup_dir: Path) -> Path:
@@ -162,11 +190,11 @@ def backup_directory(app_dir: Path, backup_dir: Path) -> Path:
         shutil.rmtree(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     for item in app_dir.iterdir():
-        if item.name in (".update_backup", ".update_tmp", "__pycache__"):
+        if item.name in _SKIP_UPD_NAMES or item.name.endswith(".db"):
             continue
         dest = backup_dir / item.name
         if item.is_dir():
-            shutil.copytree(item, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(item, dest, ignore=_ignore_non_app, symlinks=True)
         else:
             shutil.copy2(item, dest)
     return backup_dir
@@ -176,7 +204,16 @@ def rollback_from_backup(app_dir: Path, backup_dir: Path) -> bool:
     if not backup_dir.is_dir():
         return False
     for item in list(app_dir.iterdir()):
-        if item.name in (".update_backup", ".update_tmp"):
+        if item.name in _SKIP_UPD_NAMES or item.name.endswith(".db"):
+            continue
+        if item.name == "portal" and (item / "data").exists():
+            for child in list(item.iterdir()):
+                if child.name == "data":
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
             continue
         if item.is_dir():
             shutil.rmtree(item, ignore_errors=True)
@@ -188,10 +225,22 @@ def rollback_from_backup(app_dir: Path, backup_dir: Path) -> bool:
     for item in backup_dir.iterdir():
         dest = app_dir / item.name
         if item.is_dir():
-            shutil.copytree(item, dest)
+            shutil.copytree(item, dest, dirs_exist_ok=True)
         else:
             shutil.copy2(item, dest)
     return True
+
+
+def _merge_tree(src: Path, dst: Path) -> None:
+    if src.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+        for child in src.iterdir():
+            if child.name in ("__pycache__", "data") and src.name == "portal":
+                continue
+            _merge_tree(child, dst / child.name)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
 
 def _safe_member_path(base_dir: Path, member_name: str) -> Path:
@@ -246,15 +295,9 @@ def apply_update_with_rollback(
         _extract_archive(archive_path, tmp_dir)
 
         for item in tmp_dir.iterdir():
-            dest = app_dir / item.name
-            if dest.is_dir():
-                shutil.rmtree(dest)
-            elif dest.exists():
-                dest.unlink()
-            if item.is_dir():
-                shutil.copytree(item, dest)
-            else:
-                shutil.copy2(item, dest)
+            if item.name in _SKIP_UPD_NAMES:
+                continue
+            _merge_tree(item, app_dir / item.name)
 
         if verify_fn is not None and not verify_fn(app_dir):
             rollback_from_backup(app_dir, backup_dir)

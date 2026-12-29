@@ -110,7 +110,7 @@ class PortalLoginDialog(QDialog):
         title_col = QVBoxLayout()
         title = QLabel("Customer Desk Pro")
         title.setStyleSheet("font-size: 20px; font-weight: 800; border:none; background:transparent;")
-        self._sub_lbl = QLabel("v4.2.1")
+        self._sub_lbl = QLabel("v4.2.2")
         self._sub_lbl.setStyleSheet("font-size: 12px; border:none; background:transparent;")
         title_col.addWidget(title)
         title_col.addWidget(self._sub_lbl)
@@ -267,20 +267,18 @@ class PortalLoginDialog(QDialog):
         self.toggle_pw_btn.setText("Hide" if is_pw else "Show")
 
     def _toggle_server_or_tools(self) -> None:
-        vis = not self.url_row.isVisible()
-        self.url_row.setVisible(vis)
-        self.url_lbl.setVisible(vis)
-        if not vis:
-            dlg = CloudAndUpdaterDialog(self, default_portal_url=self.url_edit.text().strip() or DEFAULT_PORTAL_URL)
-            dlg.exec()
-            if dlg.url_edit.text().strip():
-                self.url_edit.setText(dlg.url_edit.text().strip())
+        self.url_row.setVisible(True)
+        self.url_lbl.setVisible(True)
+        dlg = CloudAndUpdaterDialog(self, default_portal_url=self.url_edit.text().strip() or DEFAULT_PORTAL_URL)
+        dlg.exec()
+        if dlg.url_edit.text().strip():
+            self.url_edit.setText(dlg.url_edit.text().strip())
 
     def _show_about(self) -> None:
         QMessageBox.information(
             self,
-            "About Customer Desk Pro — v4.2.1",
-            "Customer Desk Pro (v4.2.1)\n\n"
+            "About Customer Desk Pro — v4.2.2",
+            "Customer Desk Pro (v4.2.2)\n\n"
             "• End-to-End AES-256-GCM (CDP2) Encrypted Document Vault & Disk Cache\n"
             "• Frosted Glass UI with 4 Themes (Frost Obsidian, Crystal Mist, Aurora Velvet, Emerald Glass)\n"
             "• Interactive 3D Glass ID Card with Father/Mother Details & Scannable QR Code\n"

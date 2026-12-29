@@ -11,8 +11,8 @@ android {
         applicationId = "com.customerdesk.pro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "4.2.1"
+        versionCode = 14
+        versionName = "4.2.2"
     }
 
     val ksPath = System.getenv("ANDROID_KEYSTORE_PATH") ?: ""

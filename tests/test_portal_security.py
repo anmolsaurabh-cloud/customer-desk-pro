@@ -279,6 +279,7 @@ class CryptoAndDesktopHardeningTests(unittest.TestCase):
                 srv.server_close()
 
     def test_updater_zip_slip_blocked(self) -> None:
+        import tarfile
         import updater
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,6 +291,28 @@ class CryptoAndDesktopHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 updater._extract_archive(zpath, out_dir)
             self.assertFalse((Path(tmp) / "escaped.txt").exists())
+
+            # apply_update_with_rollback must preserve portal/data and .venv while updating app files
+            app_root = Path(tmp) / "app_root"
+            (app_root / "app").mkdir(parents=True)
+            (app_root / "app" / "main.py").write_text("v1", encoding="utf-8")
+            (app_root / "portal" / "data").mkdir(parents=True)
+            (app_root / "portal" / "data" / "portal.db").write_text("keep-db", encoding="utf-8")
+            (app_root / ".venv").mkdir()
+            (app_root / ".venv" / "marker.txt").write_text("keep-venv", encoding="utf-8")
+
+            src_pkg = Path(tmp) / "pkg_src"
+            (src_pkg / "app").mkdir(parents=True)
+            (src_pkg / "app" / "main.py").write_text("v2", encoding="utf-8")
+            tgz_path = Path(tmp) / "update.tar.gz"
+            with tarfile.open(tgz_path, "w:gz") as tf:
+                tf.add(src_pkg / "app", arcname="app")
+
+            res = updater.apply_update_with_rollback(app_dir=app_root, archive_path=tgz_path)
+            self.assertEqual(res.get("status"), "updated")
+            self.assertEqual((app_root / "app" / "main.py").read_text(encoding="utf-8"), "v2")
+            self.assertEqual((app_root / "portal" / "data" / "portal.db").read_text(encoding="utf-8"), "keep-db")
+            self.assertEqual((app_root / ".venv" / "marker.txt").read_text(encoding="utf-8"), "keep-venv")
 
     def test_csv_formula_injection_escaped(self) -> None:
         import vault_ops_engine
@@ -685,7 +708,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         # Runtime config, patch manifest & static JS modules (without traversal)
         code, cfg, _ = self.http.request("GET", "/api/auth/config")
         self.assertEqual(code, 200)
-        self.assertEqual(cfg.get("version"), "4.2.1")
+        self.assertEqual(cfg.get("version"), "4.2.2")
 
         code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
         self.assertEqual(code, 200)
@@ -1370,6 +1393,10 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                 self.assertEqual(qr_im.size, (1050, 640))
 
                 cloud_dlg = ui_cloud_settings.CloudAndUpdaterDialog(default_portal_url=stub_url)
+                cloud_dlg._dlProgressSig.emit(48, "Downloading 48%...")
+                app.processEvents()
+                self.assertEqual(cloud_dlg.progress.value(), 48)
+                cloud_dlg.reject()
                 cloud_dlg.close()
 
                 app.processEvents()

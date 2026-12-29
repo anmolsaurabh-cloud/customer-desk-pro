@@ -382,7 +382,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "customer-desk-portal",
-                    "version": "4.2.1",
+                    "version": "4.2.2",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -394,7 +394,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "public_register_enabled": ALLOW_PUBLIC_REGISTER,
-                    "version": "4.2.1",
+                    "version": "4.2.2",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -405,7 +405,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "version": "4.2.1",
+                    "version": "4.2.2",
                     "themes": [
                         {"id": "frost-obsidian", "name": "Frost Obsidian", "dark": True},
                         {"id": "crystal-mist", "name": "Crystal Mist", "dark": False},
@@ -441,7 +441,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "manifest": {
-                        "app_version": "4.2.1",
+                        "app_version": "4.2.2",
                         "patches": [],
                     },
                 },
@@ -464,7 +464,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             boot["owner_unlocked_all"] = owner_all
             boot["folder_locks"] = boot.get("folder_locks") or PORTAL_DB.get_customer_folder_locks(cust["id"])
             boot["ok"] = True
-            boot["version"] = "4.2.1"
+            boot["version"] = "4.2.2"
             boot["encryption"] = encryption_backend_info()
             self._send_json(200, boot)
             return

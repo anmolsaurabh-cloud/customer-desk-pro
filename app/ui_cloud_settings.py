@@ -7,9 +7,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFormLayout,
     QFrame,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 
 try:
     from hotpatch import fetch_and_apply_portal_hotpatch
-    from net_client import KeepAliveHttpClient, run_bg
+    from net_client import KeepAliveHttpClient, run_bg, wait_bg_workers
     from ui_icons import svg_icon
     from ui_theme import load_saved_theme_id, paint_aurora_backdrop, theme_tokens
     from updater import (
@@ -40,7 +41,7 @@ try:
     )
 except ImportError:  # pragma: no cover
     from app.hotpatch import fetch_and_apply_portal_hotpatch  # type: ignore[no-redef]
-    from app.net_client import KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
+    from app.net_client import KeepAliveHttpClient, run_bg, wait_bg_workers  # type: ignore[no-redef]
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
     from app.ui_theme import load_saved_theme_id, paint_aurora_backdrop, theme_tokens  # type: ignore[no-redef]
     from app.updater import (  # type: ignore[no-redef]
@@ -56,6 +57,8 @@ except ImportError:  # pragma: no cover
 class CloudAndUpdaterDialog(QDialog):
     """Connects the native Desktop App to Cloud Portal, Ed25519 Hot-Patches & In-App Progress Updater."""
 
+    _dlProgressSig = Signal(int, str)
+
     def __init__(self, parent=None, default_portal_url: str = "https://customer-desk-pro.onrender.com") -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Updates & Recovery — v{CURRENT_VERSION}")
@@ -63,6 +66,7 @@ class CloudAndUpdaterDialog(QDialog):
         self.resize(520, 560)
         self._cancel_dl = False
         self._latest_release = None
+        self._dlProgressSig.connect(self._on_dl_progress)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -166,9 +170,25 @@ class CloudAndUpdaterDialog(QDialog):
         paint_aurora_backdrop(self, p, load_saved_theme_id())
         p.end()
 
+    def _on_dl_progress(self, pct: int, note: str) -> None:
+        self.progress.setValue(max(0, min(100, int(pct))))
+        if note:
+            self.upd_status.setText(note)
+
     def _handle_close(self) -> None:
         self._cancel_dl = True
+        wait_bg_workers(self, 3000)
         self.accept()
+
+    def reject(self) -> None:
+        self._cancel_dl = True
+        wait_bg_workers(self, 3000)
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_dl = True
+        wait_bg_workers(self, 3000)
+        super().closeEvent(event)
 
     def _test_portal(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
@@ -247,7 +267,17 @@ class CloudAndUpdaterDialog(QDialog):
             self.chk_btn.setEnabled(True)
             self.upd_status.setText(f"Update check failed: {msg}")
 
-        run_bg(self, lambda: check_latest_release(repo=repo, asset_keyword=kw, current_version=CURRENT_VERSION), _ok, _err)
+        run_bg(
+            self,
+            lambda: check_latest_release(
+                repo=repo,
+                asset_keyword=kw,
+                current_version=CURRENT_VERSION,
+                raise_on_error=True,
+            ),
+            _ok,
+            _err,
+        )
 
     def _download_and_install(self) -> None:
         rel = self._latest_release
@@ -255,20 +285,35 @@ class CloudAndUpdaterDialog(QDialog):
             return
         self._cancel_dl = False
         self.dl_btn.setEnabled(False)
+        self.chk_btn.setEnabled(False)
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setVisible(True)
-        self.upd_status.setText(f"Downloading {rel.asset_name}...")
+        self.upd_status.setText(f"Connecting to download {rel.asset_name}...")
 
         dest_dir = Path(tempfile.gettempdir()) / "customer_desk_updates"
         dest_file = dest_dir / rel.asset_name
+
+        def _emit_prog(got: int, tot: int) -> None:
+            mb_got = got / (1024.0 * 1024.0)
+            if tot > 0:
+                pct = max(0, min(100, int((got * 100) / tot)))
+                mb_tot = tot / (1024.0 * 1024.0)
+                txt = f"Downloading {rel.tag} · {pct}% ({mb_got:.1f} / {mb_tot:.1f} MB)"
+            else:
+                pct = min(95, int(got / 65536))
+                txt = f"Downloading {rel.tag} · {mb_got:.1f} MB..."
+            self._dlProgressSig.emit(pct, txt)
 
         def _work() -> dict:
             download_file_with_progress(
                 rel.asset_url,
                 dest_file,
-                progress_cb=lambda got, tot: None,
+                progress_cb=_emit_prog,
                 cancel_check=lambda: self._cancel_dl,
+                timeout=45.0,
             )
+            self._dlProgressSig.emit(100, "Verifying SHA-256 package signature...")
             if rel.asset_name.lower().endswith((".tar.gz", ".tgz", ".zip")) and not getattr(sys, "frozen", False):
                 app_root = Path(__file__).resolve().parent.parent
                 return apply_update_with_rollback(
@@ -284,13 +329,14 @@ class CloudAndUpdaterDialog(QDialog):
         def _ok(res: dict) -> None:
             self.progress.setValue(100)
             self.dl_btn.setEnabled(True)
+            self.chk_btn.setEnabled(True)
             st = res.get("status")
             if st == "updated":
                 self.upd_status.setText("Update applied cleanly. Restart app to use new version.")
-                QMessageBox.information(self, "Update Complete", "App updated & verified! Please restart.")
+                QMessageBox.information(self, "Update Complete", "App updated & verified! Please restart Customer Desk Pro.")
             elif st == "downloaded":
                 fpath = str(res.get("file") or dest_file)
-                self.upd_status.setText(f"Downloaded to {fpath}")
+                self.upd_status.setText(f"Downloaded cleanly to {fpath}")
                 if sys.platform == "win32" and fpath.lower().endswith(".exe"):
                     ans = QMessageBox.question(
                         self,
@@ -298,7 +344,17 @@ class CloudAndUpdaterDialog(QDialog):
                         f"Downloaded installer:\n{fpath}\n\nLaunch Customer Desk Pro Setup now?",
                     )
                     if ans == QMessageBox.Yes:
-                        subprocess.Popen([fpath], close_fds=True)
+                        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+                        )
+                        try:
+                            subprocess.Popen([fpath], creationflags=flags, close_fds=True)
+                        except Exception as launch_exc:
+                            QMessageBox.warning(
+                                self,
+                                "Launch Installer Manually",
+                                f"Downloaded successfully, but could not auto-launch:\n{launch_exc}\n\nRun manually:\n{fpath}",
+                            )
                 else:
                     QMessageBox.information(self, "Update Ready", f"Downloaded cleanly:\n{fpath}")
             else:
@@ -306,6 +362,7 @@ class CloudAndUpdaterDialog(QDialog):
 
         def _err(msg: str) -> None:
             self.dl_btn.setEnabled(True)
+            self.chk_btn.setEnabled(True)
             self.progress.setVisible(False)
             self.upd_status.setText(f"Download failed: {msg}")
 

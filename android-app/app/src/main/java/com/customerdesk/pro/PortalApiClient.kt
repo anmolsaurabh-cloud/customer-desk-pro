@@ -256,58 +256,65 @@ class PortalApiClient(
     }
 
     fun checkLatestApkReleaseDetailed(
-        currentVersion: String = "4.2.1",
+        currentVersion: String = "4.2.2",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): ApkReleaseInfo? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 15_000
+            readTimeout = 20_000
             setRequestProperty("Accept", "application/vnd.github+json")
             setRequestProperty("User-Agent", USER_AGENT)
         }
-        if (conn.responseCode !in 200..299) return null
-        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        val json = JSONObject(text)
-        val tag = json.optString("tag_name").trim()
-        val remoteVer = tag.trimStart('v', 'V')
-        if (remoteVer.isBlank() || remoteVer == currentVersion) return null
-        val rParts = remoteVer.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val cParts = currentVersion.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val maxLen = maxOf(rParts.size, cParts.size)
-        var newer = false
-        for (i in 0 until maxLen) {
-            val rv = rParts.getOrElse(i) { 0 }
-            val cv = cParts.getOrElse(i) { 0 }
-            if (rv > cv) { newer = true; break }
-            if (rv < cv) return null
-        }
-        if (!newer) return null
-        val assets = json.optJSONArray("assets") ?: return null
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            val name = a.optString("name")
-            if (name.endsWith(".apk", ignoreCase = true)) {
-                val cleanNotes = json.optString("body")
-                    .lines()
-                    .map { it.trim().trimStart('#', '*', '-', '•').trim() }
-                    .filter { it.isNotBlank() && !it.startsWith("<!--") }
-                    .take(5)
-                    .joinToString("\n• ", prefix = "• ")
-                return ApkReleaseInfo(
-                    tag = tag,
-                    version = remoteVer,
-                    notes = cleanNotes.ifBlank { "• Security, speed, and Frosted UI updates." },
-                    downloadUrl = a.optString("browser_download_url"),
-                    sizeBytes = a.optLong("size", 0L),
-                )
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw HttpStatusException(code, "GitHub release check HTTP $code")
             }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(text)
+            val tag = json.optString("tag_name").trim()
+            val remoteVer = tag.trimStart('v', 'V')
+            if (remoteVer.isBlank() || remoteVer == currentVersion) return null
+            val rParts = remoteVer.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+            val cParts = currentVersion.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+            val maxLen = maxOf(rParts.size, cParts.size)
+            var newer = false
+            for (i in 0 until maxLen) {
+                val rv = rParts.getOrElse(i) { 0 }
+                val cv = cParts.getOrElse(i) { 0 }
+                if (rv > cv) { newer = true; break }
+                if (rv < cv) return null
+            }
+            if (!newer) return null
+            val assets = json.optJSONArray("assets") ?: return null
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                val name = a.optString("name")
+                if (name.endsWith(".apk", ignoreCase = true)) {
+                    val cleanNotes = json.optString("body")
+                        .lines()
+                        .map { it.trim().trimStart('#', '*', '-', '•').trim() }
+                        .filter { it.isNotBlank() && !it.startsWith("<!--") }
+                        .take(5)
+                        .joinToString("\n• ", prefix = "• ")
+                    return ApkReleaseInfo(
+                        tag = tag,
+                        version = remoteVer,
+                        notes = cleanNotes.ifBlank { "• Security, speed, and Frosted UI updates." },
+                        downloadUrl = a.optString("browser_download_url"),
+                        sizeBytes = a.optLong("size", 0L),
+                    )
+                }
+            }
+            return null
+        } finally {
+            try { conn.disconnect() } catch (_: Throwable) {}
         }
-        return null
     }
 
     fun checkLatestApkRelease(
-        currentVersion: String = "4.2.1",
+        currentVersion: String = "4.2.2",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): Pair<String, String>? {
         val rel = checkLatestApkReleaseDetailed(currentVersion, repo) ?: return null

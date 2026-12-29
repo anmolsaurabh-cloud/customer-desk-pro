@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    from PySide6.QtCore import QThread, Signal
+    from PySide6.QtCore import QThread, Qt, Signal
 except ImportError:  # pragma: no cover - headless non-GUI usage
     QThread = object  # type: ignore[assignment,misc]
+    Qt = None  # type: ignore[assignment]
     Signal = lambda *_a, **_kw: None  # type: ignore[assignment]
 
 try:
@@ -482,8 +483,21 @@ class _BgWorker(QThread):
             self.fail.emit(str(exc))
 
 
+def wait_bg_workers(owner: Any, timeout_ms: int = 3000) -> None:
+    """Wait cleanly for active background QThreads on owner before teardown."""
+    pool = getattr(owner, "_bg_workers", None)
+    if not pool:
+        return
+    for w in list(pool):
+        try:
+            if hasattr(w, "isRunning") and w.isRunning():
+                w.wait(max(100, int(timeout_ms)))
+        except RuntimeError:
+            pass
+
+
 def run_bg(owner: Any, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None] | None = None) -> None:
-    """Execute `fn` on a background QThread without blocking the Qt UI."""
+    """Execute `fn` on a background QThread without blocking or destroying the Qt thread early."""
     pool = getattr(owner, "_bg_workers", None)
     if pool is None:
         pool = set()
@@ -491,10 +505,34 @@ def run_bg(owner: Any, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_e
     w = _BgWorker(fn)
     pool.add(w)
 
-    def _cleanup() -> None:
+    def _finish_cleanup() -> None:
         pool.discard(w)
-        w.deleteLater()
+        try:
+            w.deleteLater()
+        except RuntimeError:
+            pass
 
-    w.done.connect(lambda res: (_cleanup(), on_ok(res)))
-    w.fail.connect(lambda msg: (_cleanup(), on_err(msg) if on_err else None))
+    def _deliver_ok(res: Any) -> None:
+        try:
+            on_ok(res)
+        except RuntimeError:
+            pass
+
+    def _deliver_err(msg: str) -> None:
+        if on_err is None:
+            return
+        try:
+            on_err(msg)
+        except RuntimeError:
+            pass
+
+    conn_type = Qt.ConnectionType.QueuedConnection if Qt is not None else None
+    if conn_type is not None:
+        w.done.connect(_deliver_ok, conn_type)
+        w.fail.connect(_deliver_err, conn_type)
+        w.finished.connect(_finish_cleanup, conn_type)
+    else:
+        w.done.connect(_deliver_ok)
+        w.fail.connect(_deliver_err)
+        w.finished.connect(_finish_cleanup)
     w.start()
