@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "4.2.0"
+CURRENT_VERSION = "4.2.1"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 

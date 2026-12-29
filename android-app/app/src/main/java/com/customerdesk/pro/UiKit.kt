@@ -835,7 +835,7 @@ object UiKit {
         currentPalette = p
     }
 
-    fun showAboutDialog(ctx: Context, p: Palette, version: String = "4.2.0") {
+    fun showAboutDialog(ctx: Context, p: Palette, version: String = "4.2.1") {
         val d = { v: Int -> dp(ctx, v) }
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val points = listOf(

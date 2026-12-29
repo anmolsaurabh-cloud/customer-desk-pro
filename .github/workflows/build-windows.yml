@@ -58,7 +58,8 @@ jobs:
               if (Test-Path $cand) { $iscc = $cand; break }
             }
           }
-          & $iscc /DAppVersion=4.1.0 installer\CustomerDeskPro.iss
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "4.2.1" }
+          & $iscc "/DAppVersion=$ver" installer\CustomerDeskPro.iss
           New-Item -ItemType Directory -Force -Path release_pkg | Out-Null
           Copy-Item dist\CustomerDeskPro.exe release_pkg\CustomerDeskPro.exe
           Copy-Item README.md release_pkg\README.md

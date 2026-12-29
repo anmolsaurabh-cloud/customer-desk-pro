@@ -23,7 +23,7 @@ import java.net.URL
  */
 object InAppUpdater {
 
-    const val CURRENT_APP_VERSION = "4.2.0"
+    const val CURRENT_APP_VERSION = "4.2.1"
 
     fun checkAndPrompt(
         context: Context,

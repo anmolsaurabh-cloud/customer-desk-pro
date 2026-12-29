@@ -98,7 +98,24 @@ def _apply_quad_perspective(img: Image.Image, quad_pct: list[tuple[float, float]
 
 
 def render_pdf_page_png(pdf_bytes: bytes, page: int = 1, dpi: int = 140) -> bytes:
-    """Render a single PDF page to PNG bytes using pdftoppm."""
+    """Render a single PDF page to PNG bytes using pypdfium2 or pdftoppm fallback."""
+    if _HAS_PYPDFIUM and pdfium is not None:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            n_pages = len(doc)
+            if n_pages <= 0:
+                raise ValueError("PDF has no pages.")
+            idx = max(0, min(n_pages - 1, int(page) - 1))
+            scale = float(dpi) / 72.0
+            im = doc[idx].render(scale=scale).to_pil().convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+        finally:
+            doc.close()
+
+    if not shutil.which("pdftoppm"):
+        raise ValueError("Could not render PDF page (install pypdfium2 or poppler).")
     with tempfile.TemporaryDirectory() as tmp:
         pdf_path = Path(tmp) / "in.pdf"
         out_prefix = Path(tmp) / "page"

@@ -1,8 +1,8 @@
-# Project State: Customer Desk Pro (v4.2.0 Cyber Cafe Studio & Live Progress Edition)
+# Project State: Customer Desk Pro (v4.2.1 Cyber Cafe Studio & Live Progress Edition)
 
-Last updated: 2026-12-29 (v4.2.0 Cyber Cafe Compression + Family ID Card + Live Progress Release)
+Last updated: 2026-12-29 (v4.2.1 Cross-Platform Windows PDF Fallback + Release Edition)
 Workspace: `/home/yuvarudransh/Projects/customer-desk`
-GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`, `v4.2.0`)
+GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`, `v4.2.0`, `v4.2.1`)
 Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service ID: `srv-dcogglec6qcc73853k6g`)
 
 ---
@@ -62,7 +62,8 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
 - `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 25/25 PASS (including `test_07_v42_target_kb_compression_and_profile_order`).
 - Static JS (`node --check`) & Kotlin brace/paren audit across all 9 `.kt` files: PASS.
-- Linux tarball `dist/CustomerDeskPro-Linux-x64.tar.gz` + GitHub Actions release `v4.2.0` across Linux, Windows (`Setup.exe` & portable `.zip`), and Android (`CustomerDeskPro.apk`).
+- **Cross-Platform PDF Page Render (`v4.2.1`)**: Fixed `portal/doc_processor.py` `render_pdf_page_png` to use `pypdfium2` (`_HAS_PYPDFIUM`) before `pdftoppm` fallback so Windows installations/CI (`windows-latest` without Poppler) render & test cleanly alongside `.github/workflows/build-windows.yml`.
+- Linux tarball `dist/CustomerDeskPro-Linux-x64.tar.gz` + GitHub Actions release `v4.2.1` across Linux, Windows (`Setup.exe` & portable `.zip`), and Android (`CustomerDeskPro.apk`).
 
 ---
 

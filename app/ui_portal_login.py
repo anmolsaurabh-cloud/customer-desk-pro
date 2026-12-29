@@ -110,7 +110,7 @@ class PortalLoginDialog(QDialog):
         title_col = QVBoxLayout()
         title = QLabel("Customer Desk Pro")
         title.setStyleSheet("font-size: 20px; font-weight: 800; border:none; background:transparent;")
-        self._sub_lbl = QLabel("v4.2.0")
+        self._sub_lbl = QLabel("v4.2.1")
         self._sub_lbl.setStyleSheet("font-size: 12px; border:none; background:transparent;")
         title_col.addWidget(title)
         title_col.addWidget(self._sub_lbl)
@@ -279,8 +279,8 @@ class PortalLoginDialog(QDialog):
     def _show_about(self) -> None:
         QMessageBox.information(
             self,
-            "About Customer Desk Pro — v4.2.0",
-            "Customer Desk Pro (v4.2.0)\n\n"
+            "About Customer Desk Pro — v4.2.1",
+            "Customer Desk Pro (v4.2.1)\n\n"
             "• End-to-End AES-256-GCM (CDP2) Encrypted Document Vault & Disk Cache\n"
             "• Frosted Glass UI with 4 Themes (Frost Obsidian, Crystal Mist, Aurora Velvet, Emerald Glass)\n"
             "• Interactive 3D Glass ID Card with Father/Mother Details & Scannable QR Code\n"
