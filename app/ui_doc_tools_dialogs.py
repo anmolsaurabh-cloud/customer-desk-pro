@@ -55,13 +55,13 @@ from pdf_toolkit_engine import (
     unlock_pdf,
 )
 from qr_wifi_engine import WifiUploadServer, render_qr_image
-from ui_theme import STUDIO_QSS, AnimatedButton, animate_window_entrance, apply_glow_shadow
+from ui_theme import AnimatedButton, animate_window_entrance, apply_app_theme, apply_glow_shadow, load_saved_theme_id
 
 
 def _ensure_studio_qss(widget: QWidget) -> None:
     app = QApplication.instance()
     if app is None or not app.styleSheet():
-        widget.setStyleSheet(STUDIO_QSS)
+        apply_app_theme(load_saved_theme_id(), persist=False)
 
 
 def _pil_to_qpixmap(im: Image.Image) -> QPixmap:

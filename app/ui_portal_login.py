@@ -31,7 +31,9 @@ try:
         FROST_THEMES,
         GlowCard,
         apply_app_theme,
+        load_saved_theme_id,
         paint_aurora_backdrop,
+        theme_tokens,
         try_apply_win_acrylic,
     )
 except ImportError:
@@ -42,7 +44,9 @@ except ImportError:
         FROST_THEMES,
         GlowCard,
         apply_app_theme,
+        load_saved_theme_id,
         paint_aurora_backdrop,
+        theme_tokens,
         try_apply_win_acrylic,
     )
 
@@ -83,8 +87,7 @@ class PortalLoginDialog(QDialog):
         self.session_token: str = ""
         self.user_info: dict = {}
         self.role_mode: str = "customer"
-        self._theme_id = "frost-obsidian"
-        apply_app_theme(self._theme_id)
+        self._theme_id = apply_app_theme(load_saved_theme_id())
         try_apply_win_acrylic(self)
 
         root = QVBoxLayout(self)
@@ -101,17 +104,16 @@ class PortalLoginDialog(QDialog):
         clay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        logo_lbl = QLabel()
-        logo_lbl.setPixmap(svg_pixmap("shield", "#38BDF8", 34))
-        logo_lbl.setStyleSheet("border:none;background:transparent;")
-        hdr.addWidget(logo_lbl)
+        self._logo_lbl = QLabel()
+        self._logo_lbl.setStyleSheet("border:none;background:transparent;")
+        hdr.addWidget(self._logo_lbl)
         title_col = QVBoxLayout()
         title = QLabel("Customer Desk Pro")
         title.setStyleSheet("font-size: 20px; font-weight: 800; border:none; background:transparent;")
-        sub = QLabel("v4.1.0")
-        sub.setStyleSheet("font-size: 12px; color: #7DD3FC; border:none; background:transparent;")
+        self._sub_lbl = QLabel("v4.2.0")
+        self._sub_lbl.setStyleSheet("font-size: 12px; border:none; background:transparent;")
         title_col.addWidget(title)
-        title_col.addWidget(sub)
+        title_col.addWidget(self._sub_lbl)
         hdr.addLayout(title_col, 1)
 
         btn_about = QPushButton("About")
@@ -119,11 +121,11 @@ class PortalLoginDialog(QDialog):
         hdr.addWidget(btn_about, 0, Qt.AlignTop)
 
         self.theme_btn = QPushButton()
-        self.theme_btn.setIcon(svg_icon("palette", "#38BDF8", 16))
         self.theme_btn.setToolTip("Switch Frosted Theme")
         self.theme_btn.clicked.connect(self._cycle_theme)
         hdr.addWidget(self.theme_btn, 0, Qt.AlignTop)
         clay.addLayout(hdr)
+        self._apply_theme_colors()
 
         # Side-by-side Sign In | Sign Up switcher
         mode_row = QHBoxLayout()
@@ -245,10 +247,18 @@ class PortalLoginDialog(QDialog):
         paint_aurora_backdrop(self, p, self._theme_id)
         p.end()
 
+    def _apply_theme_colors(self) -> None:
+        t = theme_tokens(self._theme_id)
+        self._logo_lbl.setPixmap(svg_pixmap("shield", t["accent"], 34))
+        self._sub_lbl.setStyleSheet(f"font-size: 12px; color: {t['accent']}; border:none; background:transparent;")
+        self.theme_btn.setIcon(svg_icon("palette", t["accent"], 16))
+        self.theme_btn.setToolTip(f"Theme: {t['label']} (click to switch)")
+
     def _cycle_theme(self) -> None:
         keys = list(FROST_THEMES.keys())
         idx = (keys.index(self._theme_id) + 1) % len(keys) if self._theme_id in keys else 0
         self._theme_id = apply_app_theme(keys[idx])
+        self._apply_theme_colors()
         self.update()
 
     def _toggle_pw(self) -> None:
@@ -269,13 +279,13 @@ class PortalLoginDialog(QDialog):
     def _show_about(self) -> None:
         QMessageBox.information(
             self,
-            "About Customer Desk Pro — v4.1.0",
-            "Customer Desk Pro (v4.1.0)\n\n"
+            "About Customer Desk Pro — v4.2.0",
+            "Customer Desk Pro (v4.2.0)\n\n"
             "• End-to-End AES-256-GCM (CDP2) Encrypted Document Vault & Disk Cache\n"
             "• Frosted Glass UI with 4 Themes (Frost Obsidian, Crystal Mist, Aurora Velvet, Emerald Glass)\n"
-            "• Interactive 3D Glass ID Card with Scannable QR Code\n"
-            "• Document Studio with 4-Corner Perspective Align, Crop & Flexible Save\n"
-            "• Encrypted Personal Notes & To-Do Checklist synced across devices",
+            "• Interactive 3D Glass ID Card with Father/Mother Details & Scannable QR Code\n"
+            "• Arrangeable Profile Fields & Exact Target-KB Studio Compression (JPG/PNG/PDF)\n"
+            "• Live Circular Progress Indicators & Encrypted Notes/Checklist across devices",
         )
 
     def _open_forgot_dialog(self) -> None:

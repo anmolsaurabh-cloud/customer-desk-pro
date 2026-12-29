@@ -813,7 +813,51 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 0.78rem; fon
 }
 .modal-wide { width: min(860px, 100%); }
 .modal-head { display: flex; justify-content: space-between; align-items: center; }
-.cf-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; }
+.cf-row { display: grid; grid-template-columns: 1fr 1fr auto auto auto; gap: 6px; align-items: center; }
+.order-row { display: grid; grid-template-columns: 118px 1fr auto auto; gap: 6px; align-items: center; }
+.order-row label { margin: 0; font-size: 0.78rem; color: var(--muted); font-weight: 600; }
+
+/* Circular Upload/Download Progress Rings */
+.ring-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 10px 3px 5px;
+  border-radius: 999px;
+  background: var(--glass-tile);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.ring-svg { display: block; flex-shrink: 0; }
+.ring-bg { fill: none; stroke: rgba(148, 163, 184, 0.24); }
+.ring-fg {
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.14s ease, stroke 0.2s ease;
+}
+.ring-fg.done { stroke: var(--success); }
+.ring-txt {
+  fill: var(--text);
+  font-size: 8.5px;
+  font-weight: 800;
+  font-family: "JetBrains Mono", monospace;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+.up-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 11px;
+  background: var(--glass-tile);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+}
 
 /* Empty state art */
 .empty-art { padding: 38px 20px; display: grid; place-items: center; text-align: center; gap: 10px; color: var(--muted); }

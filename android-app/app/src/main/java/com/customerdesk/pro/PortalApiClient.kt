@@ -21,7 +21,7 @@ class PortalApiClient(
 
     companion object {
         const val DEFAULT_PORTAL_URL = "https://customer-desk-pro.onrender.com"
-        private const val USER_AGENT = "CustomerDeskPro-Android/4.1"
+        private const val USER_AGENT = "CustomerDeskPro-Android/4.2"
     }
 
     data class ApkReleaseInfo(
@@ -41,6 +41,9 @@ class PortalApiClient(
     @Volatile
     var sessionToken: String? = initialToken
 
+    @Volatile
+    var folderTokens: List<String> = emptyList()
+
     private fun cleanBase(): String = baseUrl.trim().trimEnd('/')
 
     private fun request(
@@ -49,6 +52,7 @@ class PortalApiClient(
         body: JSONObject? = null,
         auth: Boolean = true,
         timeoutMs: Int = 35_000,
+        onUploadProgress: ((Int) -> Unit)? = null,
     ): JSONObject {
         val conn = (URL("${cleanBase()}$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -61,9 +65,29 @@ class PortalApiClient(
             if (auth && !sessionToken.isNullOrBlank()) {
                 setRequestProperty("Authorization", "Bearer $sessionToken")
             }
+            if (auth && folderTokens.isNotEmpty()) {
+                setRequestProperty("X-Folder-Tokens", folderTokens.joinToString(","))
+            }
             if (body != null) {
                 doOutput = true
-                outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val rawBytes = body.toString().toByteArray(Charsets.UTF_8)
+                if (onUploadProgress != null && rawBytes.isNotEmpty()) {
+                    setFixedLengthStreamingMode(rawBytes.size)
+                    onUploadProgress(0)
+                    outputStream.use { out ->
+                        val chunkSz = maxOf(2048, minOf(16384, rawBytes.size / 20))
+                        var offset = 0
+                        while (offset < rawBytes.size) {
+                            val len = minOf(chunkSz, rawBytes.size - offset)
+                            out.write(rawBytes, offset, len)
+                            offset += len
+                            onUploadProgress(((offset * 100L) / rawBytes.size).toInt().coerceIn(0, 100))
+                        }
+                        out.flush()
+                    }
+                } else {
+                    outputStream.use { it.write(rawBytes) }
+                }
             }
         }
         val code = conn.responseCode
@@ -232,7 +256,7 @@ class PortalApiClient(
     }
 
     fun checkLatestApkReleaseDetailed(
-        currentVersion: String = "4.1.0",
+        currentVersion: String = "4.2.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): ApkReleaseInfo? {
         val conn = (URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection).apply {
@@ -283,33 +307,77 @@ class PortalApiClient(
     }
 
     fun checkLatestApkRelease(
-        currentVersion: String = "4.1.0",
+        currentVersion: String = "4.2.0",
         repo: String = "anmolsaurabh-cloud/customer-desk-pro",
     ): Pair<String, String>? {
         val rel = checkLatestApkReleaseDetailed(currentVersion, repo) ?: return null
         return rel.tag to rel.downloadUrl
     }
 
-    fun customerAddSubCategories(category: String, names: List<String>): Map<String, List<String>> {
-        val arr = JSONArray()
-        names.forEach { if (it.isNotBlank()) arr.put(it.trim()) }
-        val res = request(
-            "POST",
-            "/api/me/subcategories",
-            JSONObject().put("category", category.trim()).put("names", arr),
-            auth = true,
-        )
-        return parseSubCatMap(res.optJSONObject("sub_categories"))
+    fun manageFolderLock(
+        scopeType: String,
+        scopeKey: String,
+        action: String,
+        currentPassword: String = "",
+        newPassword: String = "",
+    ): JSONObject {
+        val body = JSONObject()
+            .put("scope_type", scopeType.trim().lowercase())
+            .put("scope_key", scopeKey.trim())
+            .put("action", action.trim().lowercase())
+        if (currentPassword.isNotEmpty()) body.put("current_password", currentPassword)
+        if (newPassword.isNotEmpty()) body.put("new_password", newPassword)
+        return request("POST", "/api/me/folders/lock", body, auth = true)
     }
 
-    fun customerDeleteSubCategory(category: String, name: String): Map<String, List<String>> {
+    fun unlockFolder(scopeType: String, scopeKey: String, password: String): String {
         val res = request(
             "POST",
-            "/api/me/subcategories/delete",
-            JSONObject().put("category", category.trim()).put("name", name.trim()),
+            "/api/me/folders/unlock",
+            JSONObject()
+                .put("scope_type", scopeType.trim().lowercase())
+                .put("scope_key", scopeKey.trim())
+                .put("password", password),
             auth = true,
         )
-        return parseSubCatMap(res.optJSONObject("sub_categories"))
+        return res.optString("folder_token")
+    }
+
+    fun relockFolders(tokens: List<String>) {
+        if (tokens.isEmpty()) return
+        try {
+            request(
+                "POST",
+                "/api/me/folders/relock",
+                JSONObject().put("tokens", JSONArray(tokens)),
+                auth = true,
+                timeoutMs = 8_000,
+            )
+        } catch (_: Exception) {}
+    }
+
+    fun customerAddSubCategories(
+        category: String,
+        names: List<String>,
+        folderPassword: String = "",
+    ): Pair<Map<String, List<String>>, Any?> {
+        val arr = JSONArray()
+        names.forEach { if (it.isNotBlank()) arr.put(it.trim()) }
+        val body = JSONObject().put("category", category.trim()).put("names", arr)
+        if (folderPassword.isNotEmpty()) body.put("folder_password", folderPassword)
+        val res = request("POST", "/api/me/subcategories", body, auth = true)
+        return parseSubCatMap(res.optJSONObject("sub_categories")) to res.opt("folder_locks")
+    }
+
+    fun customerDeleteSubCategory(
+        category: String,
+        name: String,
+        folderPassword: String = "",
+    ): Pair<Map<String, List<String>>, Any?> {
+        val body = JSONObject().put("category", category.trim()).put("name", name.trim())
+        if (folderPassword.isNotEmpty()) body.put("folder_password", folderPassword)
+        val res = request("POST", "/api/me/subcategories/delete", body, auth = true)
+        return parseSubCatMap(res.optJSONObject("sub_categories")) to res.opt("folder_locks")
     }
 
     private fun parseSubCatMap(obj: JSONObject?): Map<String, List<String>> {
@@ -325,18 +393,28 @@ class PortalApiClient(
         return out
     }
 
-    fun addCustomerCategory(name: String): Pair<List<String>, Map<String, List<String>>> {
-        val res = request("POST", "/api/me/categories", JSONObject().put("name", name.trim()), auth = true)
+    fun addCustomerCategory(
+        name: String,
+        folderPassword: String = "",
+    ): Triple<List<String>, Map<String, List<String>>, Any?> {
+        val body = JSONObject().put("name", name.trim())
+        if (folderPassword.isNotEmpty()) body.put("folder_password", folderPassword)
+        val res = request("POST", "/api/me/categories", body, auth = true)
         val arr = res.optJSONArray("categories")
         val cats = if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } else emptyList()
-        return cats to parseSubCatMap(res.optJSONObject("sub_categories"))
+        return Triple(cats, parseSubCatMap(res.optJSONObject("sub_categories")), res.opt("folder_locks"))
     }
 
-    fun deleteCustomerCategory(name: String): Pair<List<String>, Map<String, List<String>>> {
-        val res = request("POST", "/api/me/categories/delete", JSONObject().put("name", name.trim()), auth = true)
+    fun deleteCustomerCategory(
+        name: String,
+        folderPassword: String = "",
+    ): Triple<List<String>, Map<String, List<String>>, Any?> {
+        val body = JSONObject().put("name", name.trim())
+        if (folderPassword.isNotEmpty()) body.put("folder_password", folderPassword)
+        val res = request("POST", "/api/me/categories/delete", body, auth = true)
         val arr = res.optJSONArray("categories")
         val cats = if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } else emptyList()
-        return cats to parseSubCatMap(res.optJSONObject("sub_categories"))
+        return Triple(cats, parseSubCatMap(res.optJSONObject("sub_categories")), res.opt("folder_locks"))
     }
 
     fun updateMyProfile(
@@ -347,18 +425,27 @@ class PortalApiClient(
         dob: String,
         bloodGroup: String,
         customFields: JSONArray,
+        fatherName: String = "",
+        motherName: String = "",
+        profileOrder: JSONArray? = null,
     ): JSONObject {
+        val payload = JSONObject()
+            .put("full_name", fullName.trim())
+            .put("phone", phone.trim())
+            .put("email", email.trim())
+            .put("address", address.trim())
+            .put("dob", dob.trim())
+            .put("blood_group", bloodGroup.trim())
+            .put("father_name", fatherName.trim())
+            .put("mother_name", motherName.trim())
+            .put("custom_fields", customFields)
+        if (profileOrder != null) {
+            payload.put("profile_order", profileOrder)
+        }
         val res = request(
             "PUT",
             "/api/me/profile",
-            JSONObject()
-                .put("full_name", fullName.trim())
-                .put("phone", phone.trim())
-                .put("email", email.trim())
-                .put("address", address.trim())
-                .put("dob", dob.trim())
-                .put("blood_group", bloodGroup.trim())
-                .put("custom_fields", customFields),
+            payload,
             auth = true,
         )
         return res.getJSONObject("customer")
@@ -392,6 +479,7 @@ class PortalApiClient(
         subCategory: String = "",
         issueDate: String = "",
         expiryDate: String = "",
+        onProgress: ((Int) -> Unit)? = null,
     ): JSONObject {
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val res = request(
@@ -407,6 +495,7 @@ class PortalApiClient(
                 .put("content_base64", b64),
             auth = true,
             timeoutMs = 60_000,
+            onUploadProgress = onProgress,
         )
         return res.getJSONObject("document")
     }
@@ -473,6 +562,7 @@ class PortalApiClient(
         sharpness: Double,
         smooth: Double,
         grayscale: Boolean,
+        ops: JSONArray? = null,
     ): JSONObject {
         val body = JSONObject()
             .put("format", format)
@@ -488,16 +578,20 @@ class PortalApiClient(
             .put("smooth", smooth)
             .put("grayscale", grayscale)
         if (targetKb != null && targetKb > 0) body.put("target_kb", targetKb)
-        if (cropPct != null && cropPct.size == 4) {
-            body.put(
-                "crop_pct",
-                JSONArray().put(cropPct[0].toDouble()).put(cropPct[1].toDouble()).put(cropPct[2].toDouble()).put(cropPct[3].toDouble()),
-            )
-        }
-        if (quadPct != null && quadPct.size == 4) {
-            val qArr = JSONArray()
-            quadPct.forEach { (qx, qy) -> qArr.put(JSONArray().put(qx.toDouble()).put(qy.toDouble())) }
-            body.put("quad_pct", qArr)
+        if (ops != null && ops.length() > 0) {
+            body.put("ops", ops)
+        } else {
+            if (cropPct != null && cropPct.size == 4) {
+                body.put(
+                    "crop_pct",
+                    JSONArray().put(cropPct[0].toDouble()).put(cropPct[1].toDouble()).put(cropPct[2].toDouble()).put(cropPct[3].toDouble()),
+                )
+            }
+            if (quadPct != null && quadPct.size == 4) {
+                val qArr = JSONArray()
+                quadPct.forEach { (qx, qy) -> qArr.put(JSONArray().put(qx.toDouble()).put(qy.toDouble())) }
+                body.put("quad_pct", qArr)
+            }
         }
         return request("POST", "/api/documents/$docUid/process", body, auth = true, timeoutMs = 60_000)
             .getJSONObject("document")
@@ -507,7 +601,7 @@ class PortalApiClient(
         request("DELETE", "/api/documents/$docUid", auth = true)
     }
 
-    fun downloadBytes(path: String): ByteArray {
+    fun downloadBytes(path: String, onProgress: ((Int) -> Unit)? = null): ByteArray {
         val conn = (URL("${cleanBase()}$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -516,14 +610,37 @@ class PortalApiClient(
             if (!sessionToken.isNullOrBlank()) {
                 setRequestProperty("Authorization", "Bearer $sessionToken")
             }
+            if (folderTokens.isNotEmpty()) {
+                setRequestProperty("X-Folder-Tokens", folderTokens.joinToString(","))
+            }
         }
         if (conn.responseCode !in 200..299) {
             throw HttpStatusException(conn.responseCode, "Download failed: HTTP ${conn.responseCode}")
         }
-        return conn.inputStream.use { it.readBytes() }
+        if (onProgress == null) {
+            return conn.inputStream.use { it.readBytes() }
+        }
+        val total = conn.contentLengthLong
+        onProgress(0)
+        return conn.inputStream.use { inp ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var got = 0L
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                got += n
+                val pct = if (total > 0L) ((got * 100L) / total).toInt().coerceIn(0, 99) else minOf(95, (got / 4096L).toInt())
+                onProgress(pct)
+            }
+            onProgress(100)
+            out.toByteArray()
+        }
     }
 
-    fun downloadDocumentBytes(docUid: String): ByteArray = downloadBytes("/api/documents/$docUid/download")
+    fun downloadDocumentBytes(docUid: String, onProgress: ((Int) -> Unit)? = null): ByteArray =
+        downloadBytes("/api/documents/$docUid/download", onProgress = onProgress)
 
     fun downloadPreviewImageBytes(docUid: String, page: Int = 1): ByteArray =
         downloadBytes("/api/documents/$docUid/preview-image?page=$page")
@@ -545,6 +662,8 @@ class PortalApiClient(
         password: String,
         dob: String = "",
         bloodGroup: String = "",
+        fatherName: String = "",
+        motherName: String = "",
     ): JSONObject {
         return request(
             "POST",
@@ -552,6 +671,8 @@ class PortalApiClient(
             JSONObject()
                 .put("user_id", userId.trim())
                 .put("full_name", fullName.trim())
+                .put("father_name", fatherName.trim())
+                .put("mother_name", motherName.trim())
                 .put("phone", phone.trim())
                 .put("email", email.trim())
                 .put("address", address.trim())
@@ -572,6 +693,8 @@ class PortalApiClient(
         newPassword: String,
         dob: String? = null,
         bloodGroup: String? = null,
+        fatherName: String? = null,
+        motherName: String? = null,
     ): JSONObject {
         val body = JSONObject()
             .put("user_id", userId.trim())
@@ -581,6 +704,8 @@ class PortalApiClient(
             .put("address", address.trim())
         if (dob != null) body.put("dob", dob.trim())
         if (bloodGroup != null) body.put("blood_group", bloodGroup.trim())
+        if (fatherName != null) body.put("father_name", fatherName.trim())
+        if (motherName != null) body.put("mother_name", motherName.trim())
         if (newPassword.isNotBlank()) body.put("new_password", newPassword)
         return request("PUT", "/api/admin/customers/$customerId", body, auth = true).getJSONObject("customer")
     }

@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -200,6 +201,18 @@ class PortalDatabase:
                     FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS customer_folder_locks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    category_name TEXT NOT NULL,
+                    sub_category_name TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(customer_id, category_name, sub_category_name),
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     customer_id INTEGER,
@@ -242,6 +255,9 @@ class PortalDatabase:
             for col_sql in (
                 "ALTER TABLE customers ADD COLUMN photo_base64 TEXT DEFAULT ''",
                 "ALTER TABLE customers ADD COLUMN custom_fields_json TEXT DEFAULT ''",
+                "ALTER TABLE customers ADD COLUMN father_name_enc TEXT DEFAULT ''",
+                "ALTER TABLE customers ADD COLUMN mother_name_enc TEXT DEFAULT ''",
+                "ALTER TABLE customers ADD COLUMN profile_order_json TEXT DEFAULT ''",
                 "ALTER TABLE customers ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE customers ADD COLUMN deleted_at TEXT DEFAULT ''",
                 "ALTER TABLE documents ADD COLUMN sub_category TEXT DEFAULT ''",
@@ -274,6 +290,7 @@ class PortalDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_portal_cust_active ON customers(is_active, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_cust_cats_cust ON customer_categories(customer_id, id ASC)",
                 "CREATE INDEX IF NOT EXISTS idx_sub_cats_parent ON sub_categories(category_name, id ASC)",
+                "CREATE INDEX IF NOT EXISTS idx_cust_folder_locks ON customer_folder_locks(customer_id, id ASC)",
             ):
                 try:
                     conn.execute(idx_sql)
@@ -319,6 +336,31 @@ class PortalDatabase:
                 (int(customer_id), c, now),
             )
 
+    @staticmethod
+    def _clean_profile_order(raw_order: Any) -> list[str]:
+        if not isinstance(raw_order, list):
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in raw_order[:40]:
+            k = sanitize_plain_text(str(item or ""), max_len=64)
+            kl = k.lower()
+            if k and kl not in seen:
+                seen.add(kl)
+                out.append(k)
+        return out
+
+    @staticmethod
+    def _fallback_relation_from_cf(custom_fields: list[dict[str, str]], aliases: tuple[str, ...]) -> str:
+        for cf in custom_fields or []:
+            if not isinstance(cf, dict):
+                continue
+            k = re.sub(r"[^a-z]+", " ", str(cf.get("key") or "").lower()).strip()
+            v = str(cf.get("value") or "").strip()
+            if v and k in aliases:
+                return v
+        return ""
+
     def create_customer(
         self,
         *,
@@ -330,13 +372,17 @@ class PortalDatabase:
         address: str = "",
         dob: str = "",
         blood_group: str = "",
+        father_name: str = "",
+        mother_name: str = "",
         tier: str = "VERIFIED MEMBER",
         custom_fields: list[dict[str, str]] | None = None,
+        profile_order: list[str] | None = None,
     ) -> dict[str, Any]:
         uid = validate_username(user_id)
         fname = sanitize_plain_text(full_name, max_len=120) or uid
         pw_hash = hash_password(password)
         cfields = validate_custom_fields(custom_fields or [])
+        porder = self._clean_profile_order(profile_order)
         now = utc_now_iso()
         with self._connect() as conn:
             cur = conn.execute(
@@ -352,7 +398,8 @@ class PortalDatabase:
             conn.execute(
                 """
                 UPDATE customers
-                SET phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, custom_fields_json = ?
+                SET phone = ?, email = ?, address = ?, dob = ?, blood_group = ?,
+                    father_name_enc = ?, mother_name_enc = ?, profile_order_json = ?, custom_fields_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -361,6 +408,9 @@ class PortalDatabase:
                     self._enc_pii(sanitize_plain_text(address, max_len=240), ctx),
                     self._enc_pii(sanitize_plain_text(dob, max_len=24), ctx),
                     self._enc_pii(sanitize_plain_text(blood_group, max_len=16), ctx),
+                    self._enc_pii(sanitize_plain_text(father_name, max_len=120), ctx),
+                    self._enc_pii(sanitize_plain_text(mother_name, max_len=120), ctx),
+                    json.dumps(porder, ensure_ascii=False) if porder else "",
                     self._enc_pii(json.dumps(cfields, ensure_ascii=False), ctx) if cfields else "",
                     cid,
                 ),
@@ -416,7 +466,8 @@ class PortalDatabase:
             rows = conn.execute(
                 """
                 SELECT c.id, c.user_id, c.full_name, c.phone, c.email, c.address,
-                       c.dob, c.blood_group, c.tier, c.custom_fields_json, c.token_version,
+                       c.dob, c.blood_group, c.tier, c.father_name_enc, c.mother_name_enc,
+                       c.profile_order_json, c.custom_fields_json, c.token_version,
                        c.is_active, c.created_at,
                        CASE WHEN COALESCE(c.photo_base64, '') != '' THEN 1 ELSE 0 END AS has_photo,
                        COUNT(d.id) AS doc_count
@@ -443,7 +494,8 @@ class PortalDatabase:
             c_rows = conn.execute(
                 """
                 SELECT c.id, c.user_id, c.full_name, c.phone, c.email, c.address,
-                       c.dob, c.blood_group, c.tier, c.custom_fields_json, c.token_version,
+                       c.dob, c.blood_group, c.tier, c.father_name_enc, c.mother_name_enc,
+                       c.profile_order_json, c.custom_fields_json, c.token_version,
                        c.is_active, c.created_at,
                        CASE WHEN COALESCE(c.photo_base64, '') != '' THEN 1 ELSE 0 END AS has_photo,
                        COUNT(d.id) AS doc_count
@@ -545,6 +597,7 @@ class PortalDatabase:
             "ledger": ledger,
             "categories": [str(r["name"]) for r in cat_rows],
             "sub_categories": self.list_customer_sub_categories_map(cid),
+            "folder_locks": self.get_customer_folder_locks(cid),
             "workspace_items": self.list_workspace_items(cid),
         }
         return self._cache_set(ckey, res)
@@ -559,9 +612,12 @@ class PortalDatabase:
         address: str | None = None,
         dob: str | None = None,
         blood_group: str | None = None,
+        father_name: str | None = None,
+        mother_name: str | None = None,
         custom_fields: list[dict[str, str]] | None = None,
+        profile_order: list[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Allow customer to edit profile & custom fields, keeping user_id read-only and core fields intact."""
+        """Allow customer to edit profile, parent names, field display order & custom fields."""
         cid = int(customer_id)
         current = self.get_customer_public(cid)
         if not current:
@@ -574,14 +630,18 @@ class PortalDatabase:
         new_addr = sanitize_plain_text(address, max_len=240) if address is not None else current["address"]
         new_dob = sanitize_plain_text(dob, max_len=24) if dob is not None else current["dob"]
         new_bg = sanitize_plain_text(blood_group, max_len=16) if blood_group is not None else current["blood_group"]
+        new_father = sanitize_plain_text(father_name, max_len=120) if father_name is not None else current.get("father_name", "")
+        new_mother = sanitize_plain_text(mother_name, max_len=120) if mother_name is not None else current.get("mother_name", "")
         new_cf = validate_custom_fields(custom_fields) if custom_fields is not None else current.get("custom_fields", [])
+        new_order = self._clean_profile_order(profile_order) if profile_order is not None else current.get("profile_order", [])
 
         ctx = f"cust:{cid}"
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE customers
-                SET full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, custom_fields_json = ?
+                SET full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?,
+                    father_name_enc = ?, mother_name_enc = ?, profile_order_json = ?, custom_fields_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -591,6 +651,9 @@ class PortalDatabase:
                     self._enc_pii(new_addr, ctx),
                     self._enc_pii(new_dob, ctx),
                     self._enc_pii(new_bg, ctx),
+                    self._enc_pii(new_father, ctx),
+                    self._enc_pii(new_mother, ctx),
+                    json.dumps(new_order, ensure_ascii=False) if new_order else "",
                     self._enc_pii(json.dumps(new_cf, ensure_ascii=False), ctx) if new_cf else "",
                     cid,
                 ),
@@ -631,7 +694,175 @@ class PortalDatabase:
         self._cache_invalidate(f"cust_cats:{cid}", f"cust_boot:{cid}", "admin_boot")
         return self.list_customer_categories(cid)
 
-    def delete_customer_category(self, customer_id: int, name: str) -> dict[str, Any]:
+    # ── Per-Customer Folder Password Protection (Categories & Sub-Categories) ─
+
+    def get_customer_folder_locks(self, customer_id: int) -> dict[str, Any]:
+        """Return locked category names and locked sub-category names (never password hashes)."""
+        cid = int(customer_id)
+        ckey = f"cust_locks:{cid}"
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+        cats: list[str] = []
+        subs: dict[str, list[str]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT category_name, sub_category_name FROM customer_folder_locks WHERE customer_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        for r in rows:
+            cat = str(r["category_name"] or "").strip()
+            sub = str(r["sub_category_name"] or "").strip()
+            if not cat:
+                continue
+            if not sub:
+                if cat.lower() not in {c.lower() for c in cats}:
+                    cats.append(cat)
+            else:
+                target_k = next((k for k in subs.keys() if k.lower() == cat.lower()), cat)
+                lst = subs.setdefault(target_k, [])
+                if sub.lower() not in {s.lower() for s in lst}:
+                    lst.append(sub)
+        return self._cache_set(ckey, {"categories": cats, "sub_categories": subs})
+
+    def is_folder_locked(self, customer_id: int, category_name: str, sub_category_name: str = "") -> bool:
+        cid = int(customer_id)
+        cat = sanitize_plain_text(category_name, max_len=40)
+        sub = sanitize_plain_text(sub_category_name, max_len=40)
+        if not cat:
+            return False
+        locks = self.get_customer_folder_locks(cid)
+        if any(c.lower() == cat.lower() for c in locks.get("categories", [])):
+            return True
+        if sub:
+            for k, vals in (locks.get("sub_categories") or {}).items():
+                if k.lower() == cat.lower() and any(s.lower() == sub.lower() for s in vals):
+                    return True
+        return False
+
+    def verify_folder_password(
+        self,
+        customer_id: int,
+        category_name: str,
+        password: str,
+        sub_category_name: str = "",
+    ) -> bool:
+        cid = int(customer_id)
+        cat = sanitize_plain_text(category_name, max_len=40)
+        sub = sanitize_plain_text(sub_category_name, max_len=40)
+        if not cat:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT password_hash FROM customer_folder_locks
+                WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(COALESCE(sub_category_name, '')) = LOWER(?)
+                """,
+                (cid, cat, sub),
+            ).fetchone()
+            if not row and sub:
+                # If sub-category has no separate lock, fall back to parent category lock if present
+                row = conn.execute(
+                    """
+                    SELECT password_hash FROM customer_folder_locks
+                    WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND COALESCE(sub_category_name, '') = ''
+                    """,
+                    (cid, cat),
+                ).fetchone()
+        if not row:
+            return True
+        return verify_password(str(password or ""), str(row["password_hash"] or ""))
+
+    def set_folder_lock(
+        self,
+        customer_id: int,
+        category_name: str,
+        *,
+        sub_category_name: str = "",
+        action: str = "set",
+        current_password: str = "",
+        new_password: str = "",
+        bypass_current: bool = False,
+    ) -> dict[str, Any]:
+        """Set, change, or remove a PBKDF2-HMAC-SHA256 folder password lock."""
+        cid = int(customer_id)
+        cat_clean = validate_category_name(category_name)
+        sub_clean = validate_category_name(sub_category_name) if str(sub_category_name or "").strip() else ""
+        act = (action or "set").strip().lower()
+        if act not in ("set", "change", "remove"):
+            raise ValueError("Action must be 'set', 'change', or 'remove'.")
+
+        def _validate_folder_pw(pw: str) -> str:
+            p = str(pw or "")
+            if len(p) < 4:
+                raise ValueError("Folder password must be at least 4 characters long.")
+            if len(p) > 128:
+                raise ValueError("Folder password must not exceed 128 characters.")
+            return p
+
+        now = utc_now_iso()
+        with self._connect() as conn:
+            self._seed_customer_categories_conn(conn, cid)
+            cat_row = conn.execute(
+                "SELECT name FROM customer_categories WHERE customer_id = ? AND LOWER(name) = LOWER(?)",
+                (cid, cat_clean),
+            ).fetchone()
+            canonical_cat = str(cat_row["name"]) if cat_row else cat_clean
+
+            existing = conn.execute(
+                """
+                SELECT id, password_hash FROM customer_folder_locks
+                WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(COALESCE(sub_category_name, '')) = LOWER(?)
+                """,
+                (cid, canonical_cat, sub_clean),
+            ).fetchone()
+
+            if act == "remove":
+                if not existing:
+                    raise ValueError("This folder is not password-protected.")
+                if not bypass_current and not verify_password(str(current_password or ""), str(existing["password_hash"] or "")):
+                    raise PermissionError("Current folder password is incorrect.")
+                conn.execute("DELETE FROM customer_folder_locks WHERE id = ?", (int(existing["id"]),))
+            elif act == "change":
+                if not existing:
+                    raise ValueError("This folder does not have a password yet. Set a password first.")
+                if not bypass_current and not verify_password(str(current_password or ""), str(existing["password_hash"] or "")):
+                    raise PermissionError("Current folder password is incorrect.")
+                pw_clean = _validate_folder_pw(new_password)
+                conn.execute(
+                    "UPDATE customer_folder_locks SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (hash_password(pw_clean), now, int(existing["id"])),
+                )
+            else:  # set
+                pw_clean = _validate_folder_pw(new_password)
+                if existing:
+                    if not bypass_current and not verify_password(str(current_password or ""), str(existing["password_hash"] or "")):
+                        raise ValueError("Folder is already locked. Provide current password to change it.")
+                    conn.execute(
+                        "UPDATE customer_folder_locks SET password_hash = ?, updated_at = ? WHERE id = ?",
+                        (hash_password(pw_clean), now, int(existing["id"])),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO customer_folder_locks
+                        (customer_id, category_name, sub_category_name, password_hash, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (cid, canonical_cat, sub_clean, hash_password(pw_clean), now, now),
+                    )
+
+        self._cache_invalidate(f"cust_locks:{cid}", f"cust_boot:{cid}")
+        return self.get_customer_folder_locks(cid)
+
+    def delete_customer_category(
+        self,
+        customer_id: int,
+        name: str,
+        *,
+        folder_password: str = "",
+        bypass_lock: bool = False,
+    ) -> dict[str, Any]:
         cid = int(customer_id)
         clean = sanitize_plain_text(name, max_len=40)
         if not clean:
@@ -640,6 +871,26 @@ class PortalDatabase:
             raise ValueError("The default 'General' category cannot be deleted.")
         with self._connect() as conn:
             self._seed_customer_categories_conn(conn, cid)
+            if not bypass_lock:
+                lock_rows = conn.execute(
+                    """
+                    SELECT sub_category_name, password_hash FROM customer_folder_locks
+                    WHERE customer_id = ? AND LOWER(category_name) = LOWER(?)
+                    """,
+                    (cid, clean),
+                ).fetchall()
+                if lock_rows:
+                    cat_lock = next((r for r in lock_rows if not str(r["sub_category_name"] or "").strip()), None)
+                    if cat_lock is not None:
+                        if not folder_password or not verify_password(folder_password, str(cat_lock["password_hash"] or "")):
+                            raise PermissionError(f"Protected folder '{clean}' requires its folder password to delete.")
+                    elif len(lock_rows) == 1:
+                        if not folder_password or not verify_password(folder_password, str(lock_rows[0]["password_hash"] or "")):
+                            sub_nm = str(lock_rows[0]["sub_category_name"])
+                            raise PermissionError(f"Folder '{clean}' contains protected sub-folder '{sub_nm}'. Enter its password to delete.")
+                    else:
+                        if not folder_password or not any(verify_password(folder_password, str(r["password_hash"] or "")) for r in lock_rows):
+                            raise PermissionError(f"Folder '{clean}' contains multiple protected sub-folders. Unlock/delete them first.")
             moved = conn.execute(
                 "UPDATE documents SET category = 'General', sub_category = '' WHERE customer_id = ? AND LOWER(category) = LOWER(?)",
                 (cid, clean),
@@ -652,10 +903,18 @@ class PortalDatabase:
                 "DELETE FROM customer_sub_categories WHERE customer_id = ? AND LOWER(category_name) = LOWER(?)",
                 (cid, clean),
             )
+            conn.execute(
+                "DELETE FROM customer_folder_locks WHERE customer_id = ? AND LOWER(category_name) = LOWER(?)",
+                (cid, clean),
+            )
             if cur.rowcount == 0 and moved == 0:
                 raise ValueError(f"Category '{clean}' not found.")
-        self._cache_invalidate(f"cust_cats:{cid}", f"cust_sub:{cid}", f"cust_boot:{cid}", f"docs:{cid}", "admin_boot")
-        return {"categories": self.list_customer_categories(cid), "moved_docs": int(moved)}
+        self._cache_invalidate(f"cust_cats:{cid}", f"cust_sub:{cid}", f"cust_locks:{cid}", f"cust_boot:{cid}", f"docs:{cid}", "admin_boot")
+        return {
+            "categories": self.list_customer_categories(cid),
+            "folder_locks": self.get_customer_folder_locks(cid),
+            "moved_docs": int(moved),
+        }
 
     def list_customer_sub_categories_map(self, customer_id: int) -> dict[str, list[str]]:
         cid = int(customer_id)
@@ -734,7 +993,15 @@ class PortalDatabase:
         self._cache_invalidate(f"cust_sub:{cid}", f"cust_cats:{cid}", f"cust_boot:{cid}")
         return self.list_customer_sub_categories_map(cid)
 
-    def delete_customer_sub_category(self, customer_id: int, category_name: str, sub_name: str) -> dict[str, Any]:
+    def delete_customer_sub_category(
+        self,
+        customer_id: int,
+        category_name: str,
+        sub_name: str,
+        *,
+        folder_password: str = "",
+        bypass_lock: bool = False,
+    ) -> dict[str, Any]:
         cid = int(customer_id)
         cat_clean = sanitize_plain_text(category_name, max_len=40)
         sub_clean = sanitize_plain_text(sub_name, max_len=40)
@@ -745,6 +1012,25 @@ class PortalDatabase:
         if not matched_cat or all(s.lower() != sub_clean.lower() for s in current_map.get(matched_cat, [])):
             raise ValueError(f"Sub-category '{sub_clean}' not found in '{cat_clean}'.")
         with self._connect() as conn:
+            if not bypass_lock:
+                sub_lock = conn.execute(
+                    """
+                    SELECT password_hash FROM customer_folder_locks
+                    WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(COALESCE(sub_category_name, '')) = LOWER(?)
+                    """,
+                    (cid, matched_cat, sub_clean),
+                ).fetchone()
+                cat_lock = conn.execute(
+                    """
+                    SELECT password_hash FROM customer_folder_locks
+                    WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND COALESCE(sub_category_name, '') = ''
+                    """,
+                    (cid, matched_cat),
+                ).fetchone()
+                target_lock = sub_lock or cat_lock
+                if target_lock is not None:
+                    if not folder_password or not verify_password(folder_password, str(target_lock["password_hash"] or "")):
+                        raise PermissionError(f"Protected sub-folder '{sub_clean}' requires folder password to delete.")
             cleared = conn.execute(
                 "UPDATE documents SET sub_category = '' WHERE customer_id = ? AND LOWER(category) = LOWER(?) AND LOWER(sub_category) = LOWER(?)",
                 (cid, matched_cat, sub_clean),
@@ -767,8 +1053,16 @@ class PortalDatabase:
                     )
             elif existing:
                 conn.execute("DELETE FROM customer_sub_categories WHERE id = ?", (int(existing["id"]),))
-        self._cache_invalidate(f"cust_sub:{cid}", f"cust_boot:{cid}", f"docs:{cid}")
-        return {"sub_categories": self.list_customer_sub_categories_map(cid), "cleared_docs": int(cleared)}
+            conn.execute(
+                "DELETE FROM customer_folder_locks WHERE customer_id = ? AND LOWER(category_name) = LOWER(?) AND LOWER(COALESCE(sub_category_name, '')) = LOWER(?)",
+                (cid, matched_cat, sub_clean),
+            )
+        self._cache_invalidate(f"cust_sub:{cid}", f"cust_locks:{cid}", f"cust_boot:{cid}", f"docs:{cid}")
+        return {
+            "sub_categories": self.list_customer_sub_categories_map(cid),
+            "folder_locks": self.get_customer_folder_locks(cid),
+            "cleared_docs": int(cleared),
+        }
 
     def soft_delete_customer(self, customer_id: int) -> bool:
         cid = int(customer_id)
@@ -1322,8 +1616,11 @@ class PortalDatabase:
         address: str | None = None,
         dob: str | None = None,
         blood_group: str | None = None,
+        father_name: str | None = None,
+        mother_name: str | None = None,
         tier: str | None = None,
         custom_fields: list[dict[str, str]] | None = None,
+        profile_order: list[str] | None = None,
         new_password: str | None = None,
     ) -> dict[str, Any] | None:
         cid = int(customer_id)
@@ -1337,15 +1634,19 @@ class PortalDatabase:
         addr = sanitize_plain_text(address, max_len=240) if address is not None else current["address"]
         dbv = sanitize_plain_text(dob, max_len=24) if dob is not None else current["dob"]
         bg = sanitize_plain_text(blood_group, max_len=16) if blood_group is not None else current["blood_group"]
+        fn_p = sanitize_plain_text(father_name, max_len=120) if father_name is not None else current.get("father_name", "")
+        mn_p = sanitize_plain_text(mother_name, max_len=120) if mother_name is not None else current.get("mother_name", "")
         tr = sanitize_plain_text(tier, max_len=40) if (tier is not None and tier.strip()) else current["tier"]
         cf = validate_custom_fields(custom_fields) if custom_fields is not None else current.get("custom_fields", [])
+        po = self._clean_profile_order(profile_order) if profile_order is not None else current.get("profile_order", [])
 
         ctx = f"cust:{cid}"
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE customers
-                SET user_id = ?, full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?, tier = ?, custom_fields_json = ?
+                SET user_id = ?, full_name = ?, phone = ?, email = ?, address = ?, dob = ?, blood_group = ?,
+                    father_name_enc = ?, mother_name_enc = ?, profile_order_json = ?, tier = ?, custom_fields_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -1356,6 +1657,9 @@ class PortalDatabase:
                     self._enc_pii(addr, ctx),
                     self._enc_pii(dbv, ctx),
                     self._enc_pii(bg, ctx),
+                    self._enc_pii(fn_p, ctx),
+                    self._enc_pii(mn_p, ctx),
+                    json.dumps(po, ensure_ascii=False) if po else "[]",
                     tr,
                     self._enc_pii(json.dumps(cf, ensure_ascii=False), ctx) if cf else "",
                     cid,
@@ -1634,6 +1938,17 @@ class PortalDatabase:
                 custom_fields = []
         except Exception:
             custom_fields = []
+        father_val = self._dec_pii(str(row["father_name_enc"] or ""), ctx) if "father_name_enc" in keys else ""
+        if not father_val:
+            father_val = self._fallback_relation_from_cf(custom_fields, ("father", "father name", "fathers name", "father s name", "s o"))
+        mother_val = self._dec_pii(str(row["mother_name_enc"] or ""), ctx) if "mother_name_enc" in keys else ""
+        if not mother_val:
+            mother_val = self._fallback_relation_from_cf(custom_fields, ("mother", "mother name", "mothers name", "mother s name", "m o"))
+        raw_order = str(row["profile_order_json"] or "") if "profile_order_json" in keys else ""
+        try:
+            profile_order = self._clean_profile_order(json.loads(raw_order)) if raw_order else []
+        except Exception:
+            profile_order = []
         photo_val = ""
         if include_photo and "photo_base64" in keys and row["photo_base64"]:
             photo_val = self._dec_pii(str(row["photo_base64"]), ctx)
@@ -1641,12 +1956,15 @@ class PortalDatabase:
             "id": cid,
             "user_id": row["user_id"],
             "full_name": row["full_name"],
+            "father_name": father_val,
+            "mother_name": mother_val,
             "phone": self._dec_pii(str(row["phone"] or ""), ctx),
             "email": self._dec_pii(str(row["email"] or ""), ctx),
             "address": self._dec_pii(str(row["address"] or ""), ctx),
             "dob": self._dec_pii(str(row["dob"] or ""), ctx),
             "blood_group": self._dec_pii(str(row["blood_group"] or ""), ctx),
             "tier": row["tier"] or "VERIFIED MEMBER",
+            "profile_order": profile_order,
             "custom_fields": custom_fields,
             "photo_base64": photo_val,
             "token_version": int(row["token_version"]) if "token_version" in keys and row["token_version"] else 1,

@@ -3,6 +3,21 @@ import { createEmptyVaultArt, docTypeArt, svgIcon } from "/modules/icons.js";
 const _thumbCache = new Map();
 let _activeMenu = null;
 
+export function invalidateThumbCache(uid) {
+  const prefix = `${uid}:`;
+  for (const k of _thumbCache.keys()) {
+    if (k.startsWith(prefix)) {
+      URL.revokeObjectURL(_thumbCache.get(k));
+      _thumbCache.delete(k);
+    }
+  }
+}
+
+export function clearThumbCache() {
+  for (const u of _thumbCache.values()) URL.revokeObjectURL(u);
+  _thumbCache.clear();
+}
+
 export function closeContextMenu() {
   if (_activeMenu) {
     _activeMenu.remove();
@@ -27,27 +42,33 @@ export function showSkeletons(container, viewMode) {
   }
 }
 
-function loadThumbnailInto(doc, imgEl) {
+function loadThumbnailInto(doc, imgEl, state) {
   const uid = doc.doc_uid;
-  const cached = _thumbCache.get(uid);
+  const ver = doc.version_num || 1;
+  const tkey = `${uid}:${ver}`;
+  const cached = _thumbCache.get(tkey);
   if (cached) {
     imgEl.src = cached;
     imgEl.classList.remove("hidden");
     return;
   }
   const low = String(doc.ext || "").toLowerCase();
-  const url = low === ".pdf"
-    ? `/api/documents/${encodeURIComponent(uid)}/preview-image?page=1`
+  const baseUrl = low === ".pdf"
+    ? `/api/documents/${encodeURIComponent(uid)}/preview-image?page=1&v=${encodeURIComponent(ver)}`
     : [".png", ".jpg", ".jpeg", ".webp", ".bmp"].includes(low)
-      ? `/api/documents/${encodeURIComponent(uid)}/file`
+      ? `/api/documents/${encodeURIComponent(uid)}/file?v=${encodeURIComponent(ver)}`
       : "";
-  if (!url) return;
-  fetch(url, { credentials: "same-origin" })
+  if (!baseUrl) return;
+  const hdrs = {};
+  if (state && state.unlockedTokens && state.unlockedTokens.size > 0) {
+    hdrs["X-Folder-Tokens"] = Array.from(state.unlockedTokens.values()).join(",");
+  }
+  fetch(baseUrl, { credentials: "same-origin", headers: hdrs })
     .then((r) => (r.ok ? r.blob() : null))
     .then((blob) => {
       if (!blob || blob.size > 4 * 1024 * 1024) return;
       const objUrl = URL.createObjectURL(blob);
-      _thumbCache.set(uid, objUrl);
+      _thumbCache.set(tkey, objUrl);
       imgEl.src = objUrl;
       imgEl.classList.remove("hidden");
     })
@@ -96,6 +117,7 @@ export function renderVaultDocs(container, docs, state, handlers) {
 
   if (!docs.length) {
     container.className = "";
+    if (handlers.onRenderLockedBanner && handlers.onRenderLockedBanner(container)) return;
     container.appendChild(createEmptyVaultArt("No documents yet", "Tap Upload or switch filters"));
     return;
   }
@@ -181,7 +203,7 @@ export function renderVaultDocs(container, docs, state, handlers) {
       img.className = "hidden";
       img.onload = () => ph.classList.add("hidden");
       thumbBox.append(ph, img, dotBtn);
-      loadThumbnailInto(doc, img);
+      loadThumbnailInto(doc, img, state);
 
       const foot = document.createElement("div");
       foot.style.display = "flex";
@@ -199,7 +221,7 @@ export function renderVaultDocs(container, docs, state, handlers) {
       img.className = "hidden";
       img.onload = () => ph.classList.add("hidden");
       thumbBox.append(ph, img, dotBtn);
-      loadThumbnailInto(doc, img);
+      loadThumbnailInto(doc, img, state);
       card.append(thumbBox, body, moreBtn);
     } else {
       const emblem = document.createElement("div");

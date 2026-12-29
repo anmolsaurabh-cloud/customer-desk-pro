@@ -48,11 +48,12 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.navigation.NavigationBarView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import org.json.JSONArray
+import org.json.JSONObject
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import eightbitlab.com.blurview.BlurTarget
 import eightbitlab.com.blurview.BlurView
-import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -834,7 +835,7 @@ object UiKit {
         currentPalette = p
     }
 
-    fun showAboutDialog(ctx: Context, p: Palette, version: String = "4.1.0") {
+    fun showAboutDialog(ctx: Context, p: Palette, version: String = "4.2.0") {
         val d = { v: Int -> dp(ctx, v) }
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val points = listOf(
@@ -1094,9 +1095,12 @@ object UiKit {
 
         private val frontFace: FrameLayout
         private val backFace: FrameLayout
+        private var frontInfoCol: LinearLayout? = null
         private var avatarHolder: FrameLayout? = null
         private var nameTv: TextView? = null
         private var uidTv: TextView? = null
+        private var fatherTv: TextView? = null
+        private var motherTv: TextView? = null
         private var dobTv: TextView? = null
         private var phoneTv: TextView? = null
         private var emailTv: TextView? = null
@@ -1192,7 +1196,25 @@ object UiKit {
                 typeface = fontMono(ctx)
                 setTextColor(p.cyan)
                 gravity = infoAlign
-                setPadding(0, d(3), 0, d(8))
+                setPadding(0, d(2), 0, d(6))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            fatherTv = TextView(ctx).apply {
+                textSize = if (portraitMode) 12.5f else if (compactMode) 10.8f else 12f
+                typeface = fontSemiBold(ctx)
+                setTextColor(p.text)
+                gravity = infoAlign
+                setPadding(0, d(1), 0, d(1))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            motherTv = TextView(ctx).apply {
+                textSize = if (portraitMode) 12.5f else if (compactMode) 10.8f else 12f
+                typeface = fontRegular(ctx)
+                setTextColor(p.muted)
+                gravity = infoAlign
+                setPadding(0, d(1), 0, d(1))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -1210,7 +1232,7 @@ object UiKit {
                 typeface = fontRegular(ctx)
                 setTextColor(p.muted)
                 gravity = infoAlign
-                setPadding(0, d(3), 0, 0)
+                setPadding(0, d(2), 0, 0)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -1219,12 +1241,15 @@ object UiKit {
                 typeface = fontRegular(ctx)
                 setTextColor(p.muted)
                 gravity = infoAlign
-                setPadding(0, d(3), 0, 0)
+                setPadding(0, d(2), 0, 0)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             }
+            frontInfoCol = infoCol
             infoCol.addView(nameTv)
             infoCol.addView(uidTv)
+            infoCol.addView(fatherTv)
+            infoCol.addView(motherTv)
             infoCol.addView(phoneTv)
             infoCol.addView(dobTv)
             infoCol.addView(emailTv)
@@ -1321,6 +1346,25 @@ object UiKit {
             }
             nameTv?.text = name
             uidTv?.text = uid
+
+            var father = customer.optString("father_name").trim()
+            var mother = customer.optString("mother_name").trim()
+            val cfArr = customer.optJSONArray("custom_fields")
+            if (cfArr != null && (father.isEmpty() || mother.isEmpty())) {
+                for (i in 0 until cfArr.length()) {
+                    val obj = cfArr.optJSONObject(i) ?: continue
+                    val ck = obj.optString("key").trim().lowercase()
+                    val cv = obj.optString("value").trim()
+                    if (cv.isEmpty()) continue
+                    if (father.isEmpty() && (ck.contains("father") || ck.contains("s/o") || ck.contains("d/o"))) father = cv
+                    else if (mother.isEmpty() && ck.contains("mother")) mother = cv
+                }
+            }
+
+            fatherTv?.text = if (father.isNotEmpty()) "Father: $father" else ""
+            fatherTv?.visibility = if (father.isNotEmpty()) View.VISIBLE else View.GONE
+            motherTv?.text = if (mother.isNotEmpty()) "Mother: $mother" else ""
+            motherTv?.visibility = if (mother.isNotEmpty()) View.VISIBLE else View.GONE
             val ph = customer.optString("phone").trim()
             phoneTv?.text = if (ph.isNotEmpty()) ph else ""
             phoneTv?.visibility = if (ph.isNotEmpty()) View.VISIBLE else View.GONE
@@ -1330,6 +1374,28 @@ object UiKit {
             val em = customer.optString("email").trim()
             emailTv?.text = em
             emailTv?.visibility = if (em.isNotEmpty()) View.VISIBLE else View.GONE
+
+            val viewMap = mapOf(
+                "father_name" to fatherTv,
+                "mother_name" to motherTv,
+                "phone" to phoneTv,
+                "dob" to dobTv,
+                "email" to emailTv,
+            )
+            val ordArr = customer.optJSONArray("profile_order")
+            if (ordArr != null && ordArr.length() > 0 && frontInfoCol != null) {
+                val ordered = mutableListOf<String>()
+                for (i in 0 until ordArr.length()) {
+                    val k = ordArr.optString(i).trim()
+                    if (k in viewMap && k !in ordered) ordered.add(k)
+                }
+                listOf("father_name", "mother_name", "phone", "dob", "email").forEach { if (it !in ordered) ordered.add(it) }
+                frontInfoCol?.apply {
+                    viewMap.values.forEach { v -> if (v != null) removeView(v) }
+                    ordered.forEach { k -> viewMap[k]?.let { addView(it) } }
+                }
+            }
+
             val addr = customer.optString("address").trim().ifEmpty { "Address not added" }
             addrTv?.text = addr
             qrIv?.setImageBitmap(encodeQrBitmap("CDP:$uid:$name:$ph", 220))
@@ -1525,6 +1591,7 @@ object UiKit {
                 invalidate()
             }
 
+        private var baseBmp: Bitmap? = null
         private var srcBmp: Bitmap? = null
         private val imgRect = RectF()
         private var cropL = 0f
@@ -1534,18 +1601,44 @@ object UiKit {
         private val quadPts = floatArrayOf(0.06f, 0.06f, 0.94f, 0.06f, 0.94f, 0.94f, 0.06f, 0.94f)
         private var quadDirty = false
         private var activeHandle = -1
+        private val opHistory = mutableListOf<JSONObject>()
 
         var brightness = 1f
         var contrast = 1f
         var saturation = 1f
         var grayscale = false
         var rotateDeg = 0f
+            set(value) {
+                if (abs(field - value) > 0.05f) {
+                    field = value
+                    rebuildRotatedPreview()
+                }
+            }
 
         private var lastX = 0f
         private var lastY = 0f
 
+        private fun rebuildRotatedPreview() {
+            val raw = baseBmp
+            if (raw == null) {
+                srcBmp = null
+                invalidate()
+                return
+            }
+            srcBmp = if (abs(rotateDeg) <= 0.1f) {
+                raw
+            } else {
+                val m = Matrix().apply { postRotate(rotateDeg) }
+                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            }
+            invalidate()
+        }
+
         fun setBitmap(bmp: Bitmap?) {
+            baseBmp = bmp
             srcBmp = bmp
+            rotateDeg = 0f
+            opHistory.clear()
             resetCrop()
         }
 
@@ -1583,8 +1676,36 @@ object UiKit {
             )
         }
 
+        fun buildOrderedOps(): JSONArray {
+            val arr = JSONArray()
+            opHistory.forEach { arr.put(JSONObject(it.toString())) }
+            val normRot = ((rotateDeg.roundToInt() % 360) + 360) % 360
+            if (normRot != 0) {
+                arr.put(JSONObject().put("op", "rotate").put("deg", normRot))
+            }
+            if (hasCustomCrop()) {
+                arr.put(
+                    JSONObject().put("op", "crop").put(
+                        "crop_pct",
+                        JSONArray()
+                            .put((cropL * 100f).toDouble())
+                            .put((cropT * 100f).toDouble())
+                            .put((cropR * 100f).toDouble())
+                            .put((cropB * 100f).toDouble()),
+                    ),
+                )
+            }
+            return arr
+        }
+
         /** Flattens the preview bitmap immediately using 4-corner perspective warp (Matrix.setPolyToPoly). */
         fun applyPerspectivePreview(): Boolean {
+            val normRot = ((rotateDeg.roundToInt() % 360) + 360) % 360
+            if (normRot != 0 && srcBmp != null) {
+                opHistory.add(JSONObject().put("op", "rotate").put("deg", normRot))
+                baseBmp = srcBmp
+                rotateDeg = 0f
+            }
             val b = srcBmp ?: return false
             val bw = b.width.toFloat()
             val bh = b.height.toFloat()
@@ -1608,14 +1729,26 @@ object UiKit {
             )
             val polyMat = Matrix()
             if (!polyMat.setPolyToPoly(src, 0, dst, 0, 4)) return false
+            val qJson = JSONArray()
+            for (i in 0..3) {
+                qJson.put(
+                    JSONArray()
+                        .put((quadPts[i * 2] * 100f).toDouble())
+                        .put((quadPts[i * 2 + 1] * 100f).toDouble()),
+                )
+            }
+            opHistory.add(JSONObject().put("op", "quad").put("quad_pct", qJson))
+
             val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             val c = Canvas(out)
             c.drawBitmap(b, polyMat, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            baseBmp = out
             srcBmp = out
-            quadPts[0] = 0f; quadPts[1] = 0f
-            quadPts[2] = 1f; quadPts[3] = 0f
-            quadPts[4] = 1f; quadPts[5] = 1f
-            quadPts[6] = 0f; quadPts[7] = 1f
+            cropL = 0f; cropT = 0f; cropR = 1f; cropB = 1f
+            quadPts[0] = 0.06f; quadPts[1] = 0.06f
+            quadPts[2] = 0.94f; quadPts[3] = 0.06f
+            quadPts[4] = 0.94f; quadPts[5] = 0.94f
+            quadPts[6] = 0.06f; quadPts[7] = 0.94f
             quadDirty = false
             editMode = EditMode.CROP_RECT
             invalidate()
@@ -1655,12 +1788,7 @@ object UiKit {
             val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = buildColorFilter()
             }
-            canvas.save()
-            if (abs(rotateDeg) > 0.1f) {
-                canvas.rotate(rotateDeg, imgRect.centerX(), imgRect.centerY())
-            }
             canvas.drawBitmap(b, null, imgRect, p)
-            canvas.restore()
 
             val boxP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -1799,6 +1927,63 @@ object UiKit {
                 }
             }
             return super.onTouchEvent(event)
+        }
+    }
+
+    /** Compact circular donut percentage ring (0%-100%) for upload & download progress. */
+    class CircularProgressRingView(
+        ctx: Context,
+        private val sizeDp: Int = 34,
+    ) : View(ctx) {
+        var palette: Palette = currentPalette
+            set(value) {
+                field = value
+                invalidate()
+            }
+        var progressPct: Int = 0
+            set(value) {
+                field = value.coerceIn(0, 100)
+                invalidate()
+            }
+
+        private val arcRect = RectF()
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val progPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val px = dp(context, sizeDp)
+            setMeasuredDimension(px, px)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val p = palette
+            val stroke = max(dpf(context, 3f), width * 0.11f)
+            val pad = stroke / 2f + dpf(context, 1.5f)
+            arcRect.set(pad, pad, width - pad, height - pad)
+
+            trackPaint.strokeWidth = stroke
+            trackPaint.color = if (p.dark) Color.argb(65, 148, 163, 184) else Color.argb(55, 100, 116, 139)
+            canvas.drawOval(arcRect, trackPaint)
+
+            if (progressPct > 0) {
+                progPaint.strokeWidth = stroke
+                progPaint.color = if (progressPct >= 100) p.emerald else p.cyan
+                canvas.drawArc(arcRect, -90f, 360f * (progressPct / 100f), false, progPaint)
+            }
+
+            txtPaint.color = if (p.dark) Color.WHITE else p.text
+            txtPaint.textSize = width * 0.27f
+            val fm = txtPaint.fontMetrics
+            val baseline = height / 2f - (fm.ascent + fm.descent) / 2f
+            canvas.drawText("$progressPct%", width / 2f, baseline, txtPaint)
         }
     }
 }

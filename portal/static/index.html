@@ -94,6 +94,7 @@
       </nav>
 
       <div class="top-right">
+        <div id="transferRingDock" class="ring-dock hidden" title="Transfer Progress"></div>
         <button type="button" id="uploadTriggerBtn" class="btn btn-primary btn-sm">Upload</button>
         <button type="button" id="themeBtn" class="btn btn-icon-sm" title="Switch Frosted Theme"></button>
         <button type="button" id="securityBtn" class="btn btn-icon-sm" title="Security"></button>
@@ -119,6 +120,8 @@
           <button type="button" class="seg-btn" data-view="tile" id="viewTileBtn" title="Tile View">Tile</button>
           <button type="button" class="seg-btn" data-view="list" id="viewListBtn" title="List View">List</button>
         </div>
+        <button type="button" id="folderLockBtn" class="btn btn-sm" title="Set, change, or remove folder password">Folder Lock</button>
+        <button type="button" id="relockFoldersBtn" class="btn btn-sm btn-danger hidden" title="Lock open protected folders immediately">Lock Now</button>
       </div>
 
       <div id="catBar" class="chip-row"></div>
@@ -145,8 +148,10 @@
             </select>
           </label>
           <label>Format<select id="studioFormat"><option value="PNG">PNG</option><option value="JPEG">JPEG</option><option value="PDF">PDF</option></select></label>
-          <label>Target Size (KB)<input id="studioTargetKb" type="number" min="0" placeholder="Optional" /></label>
-          <button type="button" id="studioApplyBtn" class="btn btn-primary w-full">Save New Version</button>
+          <label>Target Size (KB)<input id="studioTargetKb" type="number" min="0" placeholder="Optional (e.g. 150)" /></label>
+          <label>Save As<select id="studioSaveMode"><option value="new_version">Save New Version</option><option value="replace">Replace Current File</option><option value="new_file">Save Separate Copy</option></select></label>
+          <div id="studioResultInfo" class="muted" style="font-size:0.78rem;min-height:16px;"></div>
+          <button type="button" id="studioApplyBtn" class="btn btn-primary w-full">Save Document</button>
         </div>
       </div>
     </section>
@@ -199,21 +204,31 @@
   <!-- Upload Modal -->
   <div id="uploadModal" class="modal hidden">
     <form id="uploadForm" class="modal-box glass">
-      <div class="modal-head"><h3 style="margin:0;">Upload Document</h3><button type="button" class="btn btn-icon-sm" data-close="uploadModal">✕</button></div>
-      <label>Title<input id="upTitle" required placeholder="Document Title" /></label>
+      <div class="modal-head"><h3 style="margin:0;">Upload Documents</h3><button type="button" class="btn btn-icon-sm" data-close="uploadModal">✕</button></div>
+      <label>Title / Prefix<input id="upTitle" placeholder="Title (or optional prefix for multiple files)" /></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
         <label>Category<select id="upCategory"></select></label>
         <label>Sub-Category<select id="upSubCategory"></select></label>
       </div>
-      <label>File<input id="upFile" type="file" required /></label>
-      <button type="submit" class="btn btn-primary w-full">Encrypt &amp; Upload</button>
+      <label>File(s)<input id="upFile" type="file" multiple required /></label>
+      <div id="upFileSummary" class="muted" style="font-size:0.78rem;">Select one or multiple files to encrypt &amp; upload.</div>
+      <div id="upFileProgressList" style="display:grid;gap:6px;max-height:148px;overflow:auto;"></div>
+      <button type="submit" id="upSubmitBtn" class="btn btn-primary w-full">Encrypt &amp; Upload</button>
     </form>
   </div>
 
   <!-- Document Preview Modal -->
   <div id="previewModal" class="modal hidden">
     <div class="modal-box modal-wide glass">
-      <div class="modal-head"><strong id="previewTitle">Preview</strong><button type="button" class="btn btn-icon-sm" data-close="previewModal">✕</button></div>
+      <div class="modal-head" style="gap:8px;flex-wrap:wrap;">
+        <strong id="previewTitle" style="margin-right:auto;">Preview</strong>
+        <div id="previewPager" class="hidden" style="display:flex;align-items:center;gap:6px;">
+          <button type="button" id="prevPdfPageBtn" class="btn btn-sm">◀ Page</button>
+          <span id="pdfPageLbl" class="pill mono">Page 1</span>
+          <button type="button" id="nextPdfPageBtn" class="btn btn-sm">Page ▶</button>
+        </div>
+        <button type="button" class="btn btn-icon-sm" data-close="previewModal">✕</button>
+      </div>
       <div id="previewBody" class="studio-stage"></div>
     </div>
   </div>
@@ -239,18 +254,13 @@
   <!-- Edit Profile & Custom Fields Modal -->
   <div id="profileModal" class="modal hidden">
     <form id="profileForm" class="modal-box glass">
-      <div class="modal-head"><h3 style="margin:0;">Edit Profile</h3><button type="button" class="btn btn-icon-sm" data-close="profileModal">✕</button></div>
+      <div class="modal-head"><h3 style="margin:0;">Edit Profile &amp; Field Order</h3><button type="button" class="btn btn-icon-sm" data-close="profileModal">✕</button></div>
       <label>User ID (Assigned by ADMIN-2)<input id="pfUserId" readonly /></label>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <label>Full Name<input id="pfName" required /></label>
-        <label>Mobile<input id="pfPhone" /></label>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;">
+        <strong style="font-size:0.84rem;">Profile Fields</strong>
+        <span class="muted" style="font-size:0.74rem;">Use ↑ / ↓ to arrange display order</span>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <label>Date of Birth<input id="pfDob" type="date" /></label>
-        <label>Blood Group<input id="pfBlood" placeholder="O+" /></label>
-      </div>
-      <label>Email<input id="pfEmail" type="email" /></label>
-      <label>Address<input id="pfAddress" /></label>
+      <div id="coreProfileOrderEditor" style="display:grid;gap:7px;"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
         <strong style="font-size:0.84rem;">Custom Fields</strong>
         <button type="button" id="addCustomFieldBtn" class="btn btn-sm">+ Add Field</button>
@@ -272,6 +282,44 @@
       <strong style="font-size:0.84rem;">Recent Activity</strong>
       <div id="auditList" style="display:grid;gap:6px;max-height:200px;overflow:auto;"></div>
     </div>
+  </div>
+
+  <!-- Folder Lock Manager Modal -->
+  <div id="folderLockModal" class="modal hidden">
+    <form id="folderLockForm" class="modal-box glass">
+      <div class="modal-head"><h3 style="margin:0;">Folder Password Encryption</h3><button type="button" class="btn btn-icon-sm" data-close="folderLockModal">✕</button></div>
+      <label>Scope
+        <select id="flScopeType">
+          <option value="category">Category Folder</option>
+          <option value="subcategory">Sub-Category Folder</option>
+        </select>
+      </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <label>Category<select id="flCatSelect"></select></label>
+        <label id="flSubWrap" class="hidden">Sub-Category<select id="flSubSelect"></select></label>
+      </div>
+      <div id="flStatus" class="pill">Unprotected</div>
+      <label>Action
+        <select id="flActionSelect"></select>
+      </label>
+      <label id="flCurPwWrap" class="hidden">Current Folder Password<input id="flCurPw" type="password" placeholder="Current password" /></label>
+      <div id="flNewPwWrap" style="display:grid;gap:10px;">
+        <label>New Folder Password (min 4 chars)<input id="flNewPw" type="password" placeholder="Min 4 characters" /></label>
+        <label>Confirm Password<input id="flConfirmPw" type="password" placeholder="Repeat password" /></label>
+      </div>
+      <button type="submit" class="btn btn-primary w-full">Apply Folder Lock</button>
+    </form>
+  </div>
+
+  <!-- Folder Unlock / Password Verification Modal -->
+  <div id="folderUnlockModal" class="modal hidden">
+    <form id="folderUnlockForm" class="modal-box glass">
+      <div class="modal-head"><h3 id="fuTitle" style="margin:0;">Protected Folder</h3><button type="button" id="fuCancelBtn" class="btn btn-icon-sm">✕</button></div>
+      <p id="fuDesc" class="muted" style="margin:0;">Enter the folder password.</p>
+      <label>Folder Password<input id="fuPassword" type="password" required autocomplete="off" /></label>
+      <div id="fuErr" class="hidden" style="color:var(--danger);font-size:0.82rem;"></div>
+      <button type="submit" class="btn btn-primary w-full">Verify</button>
+    </form>
   </div>
 
   <div id="toastStack" class="toast-stack"></div>

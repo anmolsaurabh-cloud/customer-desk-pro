@@ -685,7 +685,7 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         # Runtime config, patch manifest & static JS modules (without traversal)
         code, cfg, _ = self.http.request("GET", "/api/auth/config")
         self.assertEqual(code, 200)
-        self.assertEqual(cfg.get("version"), "4.1.0")
+        self.assertEqual(cfg.get("version"), "4.2.0")
 
         code, rt, _ = self.http.request("GET", "/api/app/runtime-config")
         self.assertEqual(code, 200)
@@ -871,6 +871,323 @@ class PortalEndToEndSecurityTests(unittest.TestCase):
         self.assertFalse(rec_cust.get("reset"))
         self.assertNotIn("ADMIN", rec_cust.get("message", ""))
 
+    def test_06_folder_locks_rbac_zip_file_and_studio_ops(self) -> None:
+        # Login ADMIN-2 (Master) and create isolated customer CUST-LOCK
+        code, a2_l1, _ = self.http.request("POST", "/api/admin/login", json_body={"admin_id": "ADMIN-2", "password": "Admin2Strong!99"})
+        self.assertEqual(code, 200)
+        code, a2_l2, _ = self.http.request(
+            "POST",
+            "/api/admin/verify-p2",
+            json_body={"preauth_token": a2_l1["preauth_token"], "password2": "Master2Strong!99"},
+        )
+        self.assertEqual(code, 200)
+        a2_tok = a2_l2["token"]
+
+        code, cc_res, _ = self.http.request(
+            "POST",
+            "/api/admin/customers",
+            token=a2_tok,
+            json_body={"user_id": "CUST-LOCK", "full_name": "Locked Folder User", "password": "LockUser!99"},
+        )
+        self.assertEqual(code, 201)
+        cust_lock_id = cc_res["customer"]["id"]
+
+        code, cust_login, _ = self.http.request("POST", "/api/auth/login", json_body={"user_id": "CUST-LOCK", "password": "LockUser!99"})
+        self.assertEqual(code, 200)
+        ctok = cust_login["token"]
+
+        # Create password-protected category + upload docs into General & SecretFin
+        code, c_res, _ = self.http.request(
+            "POST",
+            "/api/me/categories",
+            token=ctok,
+            json_body={"name": "SecretFin", "folder_password": "fin1234"},
+        )
+        self.assertIn(code, (200, 201))
+        self.assertIn("SecretFin", c_res.get("folder_locks", {}).get("categories", []))
+
+        # Unlock SecretFin temporarily so user can upload into it
+        code, bad_u, _ = self.http.request(
+            "POST",
+            "/api/me/folders/unlock",
+            token=ctok,
+            json_body={"scope_type": "category", "scope_key": "SecretFin", "password": "wrongpw"},
+        )
+        self.assertEqual(bad_u.get("ok"), False)
+        self.assertEqual(code, 403)
+
+        code, u_res, _ = self.http.request(
+            "POST",
+            "/api/me/folders/unlock",
+            token=ctok,
+            json_body={"scope_type": "category", "scope_key": "SecretFin", "password": "fin1234"},
+        )
+        self.assertEqual(code, 200)
+        ftok = u_res["folder_token"]
+
+        png_b64 = base64.b64encode(_tiny_png_bytes()).decode("ascii")
+        code, up_pub, _ = self.http.request(
+            "POST",
+            "/api/documents/upload",
+            token=ctok,
+            json_body={"title": "Public Slip", "category": "General", "filename": "dup.png", "content_base64": png_b64},
+        )
+        self.assertEqual(code, 201)
+        pub_uid = up_pub["document"]["doc_uid"]
+
+        code, up_sec, _ = self.http.request(
+            "POST",
+            "/api/documents/upload",
+            token=ctok,
+            headers={"X-Folder-Tokens": ftok},
+            json_body={"title": "Private Tax", "category": "SecretFin", "filename": "dup.png", "content_base64": png_b64},
+        )
+        self.assertEqual(code, 201)
+        sec_uid = up_sec["document"]["doc_uid"]
+
+        # Without X-Folder-Tokens, customer bootstrap omits SecretFin docs & endpoints return 423 Locked
+        code, boot_locked, _ = self.http.request("GET", "/api/customer/bootstrap", token=ctok)
+        self.assertEqual(code, 200)
+        self.assertFalse(boot_locked.get("owner_unlocked_all"))
+        self.assertEqual([d["doc_uid"] for d in boot_locked["documents"]], [pub_uid])
+        self.assertEqual(boot_locked.get("locked_doc_counts", {}).get("SecretFin"), 1)
+
+        for ep in (f"/api/documents/{sec_uid}/file", f"/api/documents/{sec_uid}/download", f"/api/documents/{sec_uid}/preview-image"):
+            code, _, _ = self.http.request("GET", ep, token=ctok)
+            self.assertEqual(code, 423, f"Expected 423 for locked {ep}")
+
+        # With X-Folder-Tokens, /file returns 200 PNG and download-zip bundles deduplicated dup.png & dup (2).png
+        code, _, fhdrs = self.http.request(
+            "GET",
+            f"/api/documents/{sec_uid}/file?ftok={ftok}",
+            token=ctok,
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("image/png", fhdrs.get("content-type", ""))
+
+        # Download ZIP without token fails 423; with token succeeds & deduplicates collision filenames
+        code, _, _ = self.http.request(
+            "POST",
+            "/api/documents/download-zip",
+            token=ctok,
+            json_body={"doc_uids": [pub_uid, sec_uid]},
+        )
+        self.assertEqual(code, 423)
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/documents/download-zip",
+            data=json.dumps({"doc_uids": [pub_uid, sec_uid]}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {ctok}",
+                "Content-Type": "application/json",
+                "X-Folder-Tokens": ftok,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as zresp:
+            self.assertEqual(zresp.status, 200)
+            zraw = zresp.read()
+        with zipfile.ZipFile(io.BytesIO(zraw), "r") as zf:
+            names = sorted(zf.namelist())
+            self.assertEqual(len(names), 2)
+            self.assertEqual(len(set(names)), 2)
+            self.assertIn("dup.png", names)
+
+        # Auto-relock immediately invalidates ftok
+        code, rel_res, _ = self.http.request(
+            "POST",
+            "/api/me/folders/relock",
+            token=ctok,
+            json_body={"tokens": [ftok]},
+        )
+        self.assertEqual(code, 200)
+        code, _, _ = self.http.request(
+            "GET",
+            f"/api/documents/{sec_uid}/download",
+            token=ctok,
+            headers={"X-Folder-Tokens": ftok},
+        )
+        self.assertEqual(code, 423)
+
+        # Change folder password requires current password
+        code, _, _ = self.http.request(
+            "POST",
+            "/api/me/folders/lock",
+            token=ctok,
+            json_body={"scope_type": "category", "scope_key": "SecretFin", "action": "change", "current_password": "wrong", "new_password": "newfin5678"},
+        )
+        self.assertEqual(code, 403)
+        code, _, _ = self.http.request(
+            "POST",
+            "/api/me/folders/lock",
+            token=ctok,
+            json_body={"scope_type": "category", "scope_key": "SecretFin", "action": "change", "current_password": "fin1234", "new_password": "newfin5678"},
+        )
+        self.assertEqual(code, 200)
+
+        # ADMIN-1 login into customer vault MUST stay locked even when unlocking via customer login password
+        code, a1_login, _ = self.http.request("POST", "/api/admin/login", json_body={"admin_id": "ADMIN-1", "password": "Admin1Recovered!9"})
+        self.assertEqual(code, 200)
+        a1_tok = a1_login["token"]
+        code, _, _ = self.http.request("POST", "/api/admin/impersonate", token=a1_tok, json_body={"customer_id": cust_lock_id})
+        self.assertEqual(code, 403)
+
+        code, a1_cust_login, _ = self.http.request("POST", "/api/auth/login", json_body={"user_id": "CUST-LOCK", "password": "LockUser!99"})
+        self.assertEqual(code, 200)
+        code, boot_a1, _ = self.http.request("GET", "/api/customer/bootstrap", token=a1_cust_login["token"])
+        self.assertEqual(code, 200)
+        self.assertFalse(boot_a1.get("owner_unlocked_all"))
+        self.assertEqual([d["doc_uid"] for d in boot_a1["documents"]], [pub_uid])
+
+        # ADMIN-2 impersonation gets owner_unlocked_all=True and full access without folder password
+        code, imp_res, _ = self.http.request("POST", "/api/admin/impersonate", token=a2_tok, json_body={"customer_id": cust_lock_id})
+        self.assertEqual(code, 200)
+        imp_tok = imp_res["token"]
+        code, boot_a2, _ = self.http.request("GET", "/api/customer/bootstrap", token=imp_tok)
+        self.assertEqual(code, 200)
+        self.assertTrue(boot_a2.get("owner_unlocked_all"))
+        self.assertEqual({d["doc_uid"] for d in boot_a2["documents"]}, {pub_uid, sec_uid})
+        code, _, _ = self.http.request("GET", f"/api/documents/{sec_uid}/download", token=imp_tok)
+        self.assertEqual(code, 200)
+
+        # Protected folder delete denied without password for customer, allowed with new password
+        code, _, _ = self.http.request(
+            "POST",
+            "/api/me/categories/delete",
+            token=ctok,
+            json_body={"name": "SecretFin", "folder_password": "fin1234"},
+        )
+        self.assertEqual(code, 403)
+        code, del_ok, _ = self.http.request(
+            "POST",
+            "/api/me/categories/delete",
+            token=ctok,
+            json_body={"name": "SecretFin", "folder_password": "newfin5678"},
+        )
+        self.assertEqual(code, 200)
+        self.assertNotIn("SecretFin", del_ok.get("categories", []))
+
+    def test_07_v42_target_kb_compression_and_profile_order(self) -> None:
+        from PIL import Image
+        from portal.doc_processor import compress_multipage_pdf_document, render_pdf_page_png
+
+        code, a2_l1, _ = self.http.request("POST", "/api/admin/login", json_body={"admin_id": "ADMIN-2", "password": "Admin2Strong!99"})
+        self.assertEqual(code, 200)
+        code, a2_l2, _ = self.http.request(
+            "POST",
+            "/api/admin/verify-p2",
+            json_body={"preauth_token": a2_l1["preauth_token"], "password2": "Master2Strong!99"},
+        )
+        self.assertEqual(code, 200)
+        a2_tok = a2_l2["token"]
+
+        code, cc_res, _ = self.http.request(
+            "POST",
+            "/api/admin/customers",
+            token=a2_tok,
+            json_body={
+                "user_id": "CUST-V42",
+                "full_name": "Karan Sharma",
+                "phone": "+91-9811122233",
+                "email": "karan@example.com",
+                "password": "V42UserPass99",
+            },
+        )
+        self.assertEqual(code, 201)
+        code, login_res, _ = self.http.request(
+            "POST",
+            "/api/auth/login",
+            json_body={"user_id": "CUST-V42", "password": "V42UserPass99"},
+        )
+        self.assertEqual(code, 200)
+        ctok = login_res["token"]
+
+        desired_order = ["user_id", "full_name", "mother_name", "father_name", "phone", "dob", "email", "address", "blood_group"]
+        code, upd_p, _ = self.http.request(
+            "PUT",
+            "/api/me/profile",
+            token=ctok,
+            json_body={
+                "full_name": "Karan Sharma",
+                "father_name": "Rajesh Sharma",
+                "mother_name": "Meena Sharma",
+                "phone": "+91-9811122233",
+                "dob": "1999-04-10",
+                "blood_group": "B+",
+                "email": "karan@example.com",
+                "address": "Sector 14, Gurgaon",
+                "profile_order": desired_order,
+                "custom_fields": [{"key": "PAN", "value": "ABCDE1234F"}],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(upd_p["customer"].get("father_name"), "Rajesh Sharma")
+        self.assertEqual(upd_p["customer"].get("mother_name"), "Meena Sharma")
+        self.assertEqual(upd_p["customer"].get("profile_order"), desired_order)
+
+        code, boot_p, _ = self.http.request("GET", "/api/customer/bootstrap", token=ctok)
+        self.assertEqual(code, 200)
+        self.assertEqual(boot_p["customer"].get("father_name"), "Rajesh Sharma")
+        self.assertEqual(boot_p["customer"].get("mother_name"), "Meena Sharma")
+        self.assertEqual(boot_p["customer"].get("profile_order"), desired_order)
+
+        raw_noise = os.urandom(900 * 650 * 3)
+        big_im = Image.frombytes("RGB", (900, 650), raw_noise)
+        src_buf = io.BytesIO()
+        big_im.save(src_buf, format="PNG")
+        src_png_bytes = src_buf.getvalue()
+        self.assertGreater(len(src_png_bytes), 300 * 1024)
+
+        code, up_res, _ = self.http.request(
+            "POST",
+            "/api/documents/upload",
+            token=ctok,
+            json_body={
+                "title": "High Entropy Marksheet",
+                "category": "Education",
+                "filename": "marksheet.png",
+                "content_base64": base64.b64encode(src_png_bytes).decode("ascii"),
+            },
+        )
+        self.assertEqual(code, 201)
+        src_uid = up_res["document"]["doc_uid"]
+
+        for fmt, tkb in (("jpg", 150), ("png", 150), ("pdf", 150), ("jpg", 50), ("pdf", 50)):
+            code, proc_res, _ = self.http.request(
+                "POST",
+                f"/api/documents/{src_uid}/process",
+                token=ctok,
+                json_body={
+                    "format": fmt,
+                    "target_kb": tkb,
+                    "save_mode": "new_file",
+                    "brightness": 1.05,
+                    "contrast": 1.1,
+                },
+            )
+            self.assertEqual(code, 201, f"Failed for fmt={fmt} tkb={tkb}: {proc_res}")
+            doc_out = proc_res["document"]
+            self.assertLessEqual(int(doc_out["size_bytes"]), tkb * 1024, f"Exceeded {tkb}KB for {fmt}: {doc_out['size_bytes']}")
+            self.assertEqual(doc_out["ext"], f".{fmt}")
+            if fmt == "pdf":
+                req_pdf = urllib.request.Request(
+                    f"{self.base_url}/api/documents/{doc_out['doc_uid']}/download",
+                    headers={"Authorization": f"Bearer {ctok}"},
+                )
+                with urllib.request.urlopen(req_pdf, timeout=10) as p_resp:
+                    self.assertEqual(p_resp.status, 200)
+                    pdf_raw = p_resp.read()
+                rendered_png = render_pdf_page_png(pdf_raw, page=1, dpi=90)
+                self.assertTrue(rendered_png.startswith(b"\x89PNG"))
+
+        p1 = Image.frombytes("RGB", (600, 800), os.urandom(600 * 800 * 3))
+        p2 = Image.frombytes("RGB", (600, 800), os.urandom(600 * 800 * 3))
+        mp_buf = io.BytesIO()
+        p1.save(mp_buf, format="PDF", save_all=True, append_images=[p2])
+        compressed_mp = compress_multipage_pdf_document(mp_buf.getvalue(), target_kb=150)
+        self.assertLessEqual(len(compressed_mp), 150 * 1024)
+        self.assertTrue(compressed_mp.startswith(b"%PDF-"))
+
 
 class _InstantStubHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -890,6 +1207,58 @@ class _InstantStubHandler(BaseHTTPRequestHandler):
 class DesktopOffscreenQtTests(unittest.TestCase):
     def test_qt_windows_construct_cleanly(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PIL import Image
+        import net_client
+        import ui_theme
+        from portal import doc_processor
+
+        # DiskCache delete_bytes removes blob immediately (prevents stale Studio cache on Windows)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            dc = net_client.DesktopDiskCache(Path(tmp))
+            dc.put_bytes("cust_U1_/api/documents/DOC1/preview-image", b"old-bytes")
+            self.assertEqual(dc.get_bytes("cust_U1_/api/documents/DOC1/preview-image"), b"old-bytes")
+            dc.delete_bytes("cust_U1_/api/documents/DOC1/preview-image")
+            self.assertIsNone(dc.get_bytes("cust_U1_/api/documents/DOC1/preview-image"))
+
+        # apply_app_theme normalizes "light" -> "crystal-mist" internally while keeping "light" return compat
+        chosen = ui_theme.apply_app_theme("light", persist=False)
+        self.assertEqual(chosen, "light")
+        self.assertEqual(ui_theme.get_current_theme_id(), "crystal-mist")
+        self.assertEqual(ui_theme.normalize_theme_id("light"), "crystal-mist")
+        qss = ui_theme.build_frosted_qss("crystal-mist")
+        for selector in ("QScrollArea", "QComboBox QAbstractItemView", "QMenu", "QTabWidget::pane", "QListWidget"):
+            self.assertIn(selector, qss)
+
+        # EXIF orientation tag 6 (Rotate 90 CW) + ordered ops crop -> exact upright output
+        raw_im = Image.new("RGB", (80, 40), (200, 20, 20))
+        for y in range(20, 40):
+            for x in range(80):
+                raw_im.putpixel((x, y), (20, 60, 220))
+        exif = raw_im.getexif()
+        exif[274] = 6  # Rotate 90 CW -> transposed size becomes (40, 80)
+        ex_buf = io.BytesIO()
+        raw_im.save(ex_buf, format="JPEG", exif=exif.tobytes())
+        out_bytes, ext = doc_processor.process_image_document(
+            ex_buf.getvalue(),
+            output_format="png",
+            ops=[
+                {"op": "quad", "quad_pct": [[0, 0], [100, 0], [100, 100], [0, 100]]},
+                {"op": "crop", "crop_pct": [0, 0, 50, 100]},
+            ],
+        )
+        self.assertEqual(ext, ".png")
+        res_im = Image.open(io.BytesIO(out_bytes))
+        self.assertEqual(res_im.size, (20, 80))
+
+        # Windows filename sanitization & duplicate suffix dedupe
+        import ui_customer_window
+
+        used_names: set[str] = set()
+        n1 = ui_customer_window._sanitize_download_name("CON:.pdf", "D1", ".pdf", used_names)
+        n2 = ui_customer_window._sanitize_download_name("CON:.pdf", "D2", ".pdf", used_names)
+        self.assertNotEqual(n1.lower(), n2.lower())
+        self.assertNotIn(":", n1)
+
         from PySide6.QtWidgets import QApplication
         import ui_portal_login
         import ui_customer_window
@@ -918,6 +1287,9 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                 for w_sz, h_sz in ((1400, 860), (820, 620), (580, 480)):
                     cw.resize(w_sz, h_sz)
                     app.processEvents()
+                # Cycle themes including Light ("crystal-mist") cleanly
+                cw._toggle_theme()
+                app.processEvents()
 
                 aw = ui_admin_window.AdminPortalWindow(
                     base_url=stub_url,
@@ -925,6 +1297,7 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                     admin_info={"id": 2, "admin_id": "ADMIN-2", "role": "backup_admin", "is_owner": True},
                 )
                 self.assertIsNotNone(aw)
+                aw._toggle_theme()
                 for w_sz, h_sz in ((1300, 800), (760, 560), (580, 480)):
                     aw.resize(w_sz, h_sz)
                     app.processEvents()
@@ -957,8 +1330,44 @@ class DesktopOffscreenQtTests(unittest.TestCase):
                 gallery.close()
 
                 card = ui_3d_card.CR80CardWidget()
-                card.canvas.set_customer({"user_id": "CUST-4", "full_name": "Design Test", "phone": "+91-9000000000"})
+                card.canvas.set_customer(
+                    {
+                        "user_id": "CUST-4",
+                        "full_name": "Design Test",
+                        "father_name": "Ramesh Kumar",
+                        "mother_name": "Sunita Devi",
+                        "phone": "+91-9000000000",
+                        "profile_order": ["father_name", "mother_name", "phone", "dob"],
+                    }
+                )
+                pm_card = card.canvas.render_card_pixmap(1012, 638)
+                self.assertFalse(pm_card.isNull())
                 card.close()
+
+                import ui_theme
+
+                ring = ui_theme.CircularProgressBadge(36)
+                ring.set_progress(64, "Downloading")
+                ring.post_progress(100, "Done")
+                app.processEvents()
+                pm_ring = ring.grab()
+                self.assertFalse(pm_ring.isNull())
+                ring.close()
+
+                import qr_wifi_engine
+
+                qr_im = qr_wifi_engine.render_qr_id_card(
+                    {
+                        "user_id": "CUST-4",
+                        "full_name": "Design Test",
+                        "father_name": "Ramesh Kumar",
+                        "mother_name": "Sunita Devi",
+                        "phone": "+91-9000000000",
+                        "email": "design@example.com",
+                        "address": "123 Cyber Street, New Delhi",
+                    }
+                )
+                self.assertEqual(qr_im.size, (1050, 640))
 
                 cloud_dlg = ui_cloud_settings.CloudAndUpdaterDialog(default_portal_url=stub_url)
                 cloud_dlg.close()

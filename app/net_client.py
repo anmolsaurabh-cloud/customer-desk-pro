@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     hashes = None  # type: ignore[assignment]
     _HAS_AES = False
 
-USER_AGENT = "CustomerDeskPro-Desktop/4.1"
+USER_AGENT = "CustomerDeskPro-Desktop/4.2"
 _CACHE_MAGIC = b"CDPC2"
 _DPAPI_PREFIX = "CDP_DPAPI1:"
 _DPAPI_ENTROPY = b"CustomerDeskPro-LocalKey-v2"
@@ -284,6 +284,15 @@ class DesktopDiskCache:
                 except OSError:
                     pass
 
+    def delete_bytes(self, key: str) -> None:
+        sk = self._safe(key)
+        for target in (self.blob_dir / sk, self.meta_dir / f"{sk}.json"):
+            try:
+                if target.exists():
+                    target.unlink()
+            except OSError:
+                pass
+
 
 class KeepAliveHttpClient:
     """Thread-safe HTTP/1.1 Keep-Alive + Gzip client enforcing HTTPS/TLSv1.2+ on remote servers."""
@@ -325,6 +334,8 @@ class KeepAliveHttpClient:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 25.0,
+        upload_progress: Callable[[int, int], None] | None = None,
+        download_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, bytes]:
         hdrs = {
             "User-Agent": USER_AGENT,
@@ -342,9 +353,62 @@ class KeepAliveHttpClient:
                 else:
                     self._conn.timeout = timeout
                 try:
-                    self._conn.request(method, target_path, body=body, headers=hdrs)
+                    if upload_progress is not None and body is not None and len(body) > 0:
+                        total_up = len(body)
+                        try:
+                            upload_progress(0, total_up)
+                        except Exception:
+                            pass
+                        self._conn.putrequest(method, target_path)
+                        has_cl = False
+                        for hk, hv in hdrs.items():
+                            if hk.lower() == "content-length":
+                                has_cl = True
+                            self._conn.putheader(hk, hv)
+                        if not has_cl:
+                            self._conn.putheader("Content-Length", str(total_up))
+                        self._conn.endheaders()
+                        chunk_sz = max(2048, min(32768, total_up // 20 or 2048))
+                        sent = 0
+                        mv = memoryview(body)
+                        while sent < total_up:
+                            end = min(total_up, sent + chunk_sz)
+                            self._conn.send(mv[sent:end])
+                            sent = end
+                            try:
+                                upload_progress(sent, total_up)
+                            except Exception:
+                                pass
+                    else:
+                        self._conn.request(method, target_path, body=body, headers=hdrs)
                     resp = self._conn.getresponse()
-                    raw = resp.read()
+                    if download_progress is not None:
+                        cl_hdr = resp.getheader("Content-Length") or "0"
+                        try:
+                            total_dn = max(0, int(cl_hdr))
+                        except ValueError:
+                            total_dn = 0
+                        try:
+                            download_progress(0, total_dn)
+                        except Exception:
+                            pass
+                        chunks = bytearray()
+                        while True:
+                            part = resp.read(16384)
+                            if not part:
+                                break
+                            chunks.extend(part)
+                            try:
+                                download_progress(len(chunks), total_dn or len(chunks))
+                            except Exception:
+                                pass
+                        raw = bytes(chunks)
+                        try:
+                            download_progress(len(raw), max(total_dn, len(raw)))
+                        except Exception:
+                            pass
+                    else:
+                        raw = resp.read()
                     enc = (resp.getheader("Content-Encoding") or "").lower()
                     if enc == "gzip" and raw:
                         raw = gzip.decompress(raw)
@@ -373,13 +437,26 @@ class KeepAliveHttpClient:
         body: dict | None = None,
         *,
         token: str = "",
+        headers: dict[str, str] | None = None,
         timeout: float = 25.0,
+        upload_progress: Callable[[int, int], None] | None = None,
+        download_progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             hdrs["Authorization"] = f"Bearer {token}"
+        if headers:
+            hdrs.update(headers)
         payload = json.dumps(body).encode("utf-8") if body is not None else None
-        status, raw = self.request_raw(method, path, body=payload, headers=hdrs, timeout=timeout)
+        status, raw = self.request_raw(
+            method,
+            path,
+            body=payload,
+            headers=hdrs,
+            timeout=timeout,
+            upload_progress=upload_progress,
+            download_progress=download_progress,
+        )
         txt = raw.decode("utf-8", errors="ignore")
         try:
             obj = json.loads(txt) if txt else {}

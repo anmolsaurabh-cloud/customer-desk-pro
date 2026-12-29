@@ -219,26 +219,59 @@ class CR80CardCanvas(QWidget):
                 p.drawText(inner, Qt.AlignCenter, initials)
 
             tx = av.right() + 20 * s
-            tw = rect.right() - tx - 20 * s
+            tw = rect.right() - tx - 18 * s
             p.setPen(QColor("#ffffff"))
-            p.setFont(QFont("Plus Jakarta Sans", int(15.5 * s), QFont.Bold))
-            p.drawText(QRectF(tx, rect.top() + 44 * s, tw, 28 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("full_name", "Customer")))
+            p.setFont(QFont("Plus Jakarta Sans", int(15.0 * s), QFont.Bold))
+            p.drawText(QRectF(tx, rect.top() + 24 * s, tw, 26 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("full_name", "Customer")))
 
             p.setPen(QColor("#7dd3fc"))
-            p.setFont(QFont("JetBrains Mono", int(11.5 * s), QFont.Bold))
-            p.drawText(QRectF(tx, rect.top() + 74 * s, tw, 22 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("user_id", "")))
+            p.setFont(QFont("JetBrains Mono", int(11.0 * s), QFont.Bold))
+            p.drawText(QRectF(tx, rect.top() + 52 * s, tw, 20 * s), Qt.AlignLeft | Qt.AlignVCenter, str(self.customer.get("user_id", "")))
 
-            y_cur = rect.top() + 106 * s
-            for val, col in (
-                (str(self.customer.get("phone") or "").strip(), "#e2e8f0"),
-                (f"DOB: {self.customer.get('dob')}" if str(self.customer.get("dob") or "").strip() else "", "#94a3b8"),
-                (str(self.customer.get("email") or "").strip(), "#94a3b8"),
-            ):
-                if val:
-                    p.setPen(QColor(col))
-                    p.setFont(QFont("Plus Jakarta Sans", int(9.5 * s)))
-                    p.drawText(QRectF(tx, y_cur, tw, 20 * s), Qt.AlignLeft | Qt.AlignVCenter, val)
-                    y_cur += 22 * s
+            c_dict = self.customer or {}
+            father = str(c_dict.get("father_name") or "").strip()
+            mother = str(c_dict.get("mother_name") or "").strip()
+            cf_list = c_dict.get("custom_fields") or []
+            if isinstance(cf_list, list):
+                for cf in cf_list:
+                    if not isinstance(cf, dict):
+                        continue
+                    ck = str(cf.get("key") or "").strip().lower()
+                    cv = str(cf.get("value") or "").strip()
+                    if not cv:
+                        continue
+                    if not father and any(tok in ck for tok in ("father", "s/o", "d/o")):
+                        father = cv
+                    elif not mother and "mother" in ck:
+                        mother = cv
+
+            field_rows_map = {
+                "father_name": (f"Father: {father}" if father else "", "#cbd5e1"),
+                "mother_name": (f"Mother: {mother}" if mother else "", "#cbd5e1"),
+                "phone": (str(c_dict.get("phone") or "").strip(), "#e2e8f0"),
+                "dob": (f"DOB: {c_dict.get('dob')}" if str(c_dict.get("dob") or "").strip() else "", "#94a3b8"),
+                "email": (str(c_dict.get("email") or "").strip(), "#94a3b8"),
+                "blood_group": (f"Blood: {c_dict.get('blood_group')}" if str(c_dict.get("blood_group") or "").strip() else "", "#fda4af"),
+            }
+            default_keys = ["father_name", "mother_name", "phone", "dob", "email", "blood_group"]
+            raw_order = c_dict.get("profile_order") if isinstance(c_dict.get("profile_order"), list) else []
+            ordered_keys = [k for k in raw_order if k in field_rows_map]
+            for dk in default_keys:
+                if dk not in ordered_keys:
+                    ordered_keys.append(dk)
+
+            y_cur = rect.top() + 80 * s
+            max_y = rect.bottom() - 12 * s
+            for k_row in ordered_keys:
+                val, col = field_rows_map[k_row]
+                if not val:
+                    continue
+                if y_cur + 17 * s > max_y:
+                    break
+                p.setPen(QColor(col))
+                p.setFont(QFont("Plus Jakarta Sans", max(7, int(9.0 * s))))
+                p.drawText(QRectF(tx, y_cur, tw, 18 * s), Qt.AlignLeft | Qt.AlignVCenter, val)
+                y_cur += 19.5 * s
         else:
             # Back Face: Adaptive Auto-Wrapped Full Address (Left) + Crisp QR Code (Right)
             qr_sz = 104 * s

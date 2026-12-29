@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDate, QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import QDate, QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -407,6 +407,68 @@ QListWidget::item:selected {
 
 
 _FONTS_LOADED = False
+_CURRENT_THEME_ID: str | None = None
+
+
+def _theme_pref_path() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "CustomerDeskPro" / "theme.txt"
+
+
+def normalize_theme_id(mode: str | None) -> str:
+    low = str(mode or "").strip().lower()
+    if low == "light":
+        return "crystal-mist"
+    if low == "dark":
+        return "frost-obsidian"
+    return low if low in FROST_THEMES else "frost-obsidian"
+
+
+def load_saved_theme_id(default: str = "frost-obsidian") -> str:
+    if _CURRENT_THEME_ID and _CURRENT_THEME_ID in FROST_THEMES:
+        return _CURRENT_THEME_ID
+    try:
+        p = _theme_pref_path()
+        if p.exists():
+            txt = p.read_text(encoding="utf-8").strip()
+            if txt:
+                return normalize_theme_id(txt)
+    except Exception:
+        pass
+    return normalize_theme_id(default)
+
+
+def get_current_theme_id() -> str:
+    return _CURRENT_THEME_ID or load_saved_theme_id()
+
+
+def hex_rgba(hex_color: str, alpha: float) -> str:
+    c = QColor(hex_color)
+    if not c.isValid():
+        c = QColor("#38BDF8")
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {max(0.0, min(1.0, float(alpha))):.2f})"
+
+
+def theme_tokens(mode: str | None = None) -> dict[str, Any]:
+    tid = normalize_theme_id(mode or get_current_theme_id())
+    t = FROST_THEMES.get(tid) or FROST_THEMES["frost-obsidian"]
+    is_dark = bool(t.get("dark", True))
+    return {
+        **t,
+        "id": tid,
+        "popup_bg": "#0D1528" if is_dark else "#FFFFFF",
+        "alt_row": "rgba(255, 255, 255, 0.035)" if is_dark else "rgba(15, 23, 42, 0.035)",
+        "header_bg": "rgba(255, 255, 255, 0.08)" if is_dark else "#E2E8F0",
+        "sel_bg": hex_rgba(t["accent"], 0.27) if is_dark else "#DBEAFE",
+        "sel_fg": "#F8FAFC" if is_dark else "#0F172A",
+        "danger_fg": "#FB7185" if is_dark else "#E11D48",
+        "toast_bg": "rgba(15, 23, 42, 0.94)" if is_dark else "rgba(255, 255, 255, 0.96)",
+    }
 
 FROST_THEMES: dict[str, dict[str, Any]] = {
     "frost-obsidian": {
@@ -488,9 +550,15 @@ def load_bundled_fonts() -> None:
 
 
 def build_frosted_qss(theme_id: str = "frost-obsidian") -> str:
-    t = FROST_THEMES.get(theme_id) or FROST_THEMES["frost-obsidian"]
+    t = theme_tokens(theme_id)
+    is_dark = bool(t.get("dark", True))
+    dis_fg = "rgba(148, 163, 184, 0.55)" if is_dark else "rgba(100, 116, 139, 0.65)"
+    dis_bg = "rgba(255, 255, 255, 0.04)" if is_dark else "rgba(15, 23, 42, 0.05)"
+    chk_bg = "rgba(15, 23, 42, 0.55)" if is_dark else "#FFFFFF"
+    sb_bg = "rgba(255, 255, 255, 0.05)" if is_dark else "rgba(15, 23, 42, 0.06)"
+    sb_handle = "rgba(148, 163, 184, 0.38)" if is_dark else "rgba(100, 116, 139, 0.42)"
     return f"""
-QMainWindow, QDialog {{
+QMainWindow, QDialog, QMessageBox, QInputDialog {{
     background-color: {t['bg']};
     color: {t['text']};
     font-family: "Plus Jakarta Sans", "Segoe UI", "Noto Sans", sans-serif;
@@ -500,6 +568,33 @@ QWidget {{
     color: {t['text']};
     font-family: "Plus Jakarta Sans", "Segoe UI", "Noto Sans", sans-serif;
     font-size: 13px;
+}}
+QLabel {{
+    background: transparent;
+    color: {t['text']};
+}}
+QScrollArea, QScrollArea > QWidget > QWidget {{
+    background: transparent;
+    border: none;
+}}
+QCheckBox, QRadioButton {{
+    background: transparent;
+    color: {t['text']};
+    spacing: 8px;
+}}
+QCheckBox::indicator, QRadioButton::indicator {{
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    border: 1.5px solid {t['border']};
+    background-color: {chk_bg};
+}}
+QRadioButton::indicator {{
+    border-radius: 9px;
+}}
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+    background-color: {t['accent']};
+    border-color: {t['accent']};
 }}
 QFrame[glass="true"], QGroupBox {{
     background-color: {t['surface']};
@@ -517,16 +612,30 @@ QGroupBox::title {{
     padding: 0 6px;
     color: {t['accent']};
 }}
-QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {{
+QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {{
     background-color: {t['tile']};
     color: {t['text']};
     border: 1px solid {t['border']};
     border-radius: 11px;
     padding: 8px 12px;
     selection-background-color: {t['accent2']};
+    selection-color: #FFFFFF;
 }}
-QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {{
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {{
     border: 1.5px solid {t['accent']};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {t['popup_bg']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    selection-background-color: {t['sel_bg']};
+    selection-color: {t['sel_fg']};
+    outline: none;
 }}
 QPushButton {{
     background-color: {t['tile']};
@@ -538,13 +647,18 @@ QPushButton {{
 }}
 QPushButton:hover {{
     border-color: {t['accent']};
-    background-color: {t['accent']}22;
+    background-color: {hex_rgba(t['accent'], 0.14)};
 }}
 QPushButton:pressed {{
     padding-top: 8px;
     padding-bottom: 6px;
-    background-color: {t['accent']}55;
+    background-color: {hex_rgba(t['accent'], 0.34)};
     border-color: {t['accent']};
+}}
+QPushButton:disabled {{
+    background-color: {dis_bg};
+    color: {dis_fg};
+    border-color: {t['border']};
 }}
 QPushButton[accent="primary"], QPushButton[accent="cyan"] {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t['accent']}, stop:1 {t['accent2']});
@@ -559,10 +673,16 @@ QPushButton[accent="emerald"] {{
     font-weight: 700;
 }}
 QPushButton[accent="danger"] {{
-    background: rgba(225, 29, 72, 0.22);
+    background: rgba(225, 29, 72, 0.16);
     border: 1px solid rgba(251, 113, 133, 0.55);
-    color: #FB7185;
+    color: {t['danger_fg']};
     font-weight: 700;
+}}
+QTabWidget::pane {{
+    background-color: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 14px;
+    top: -1px;
 }}
 QTabBar::tab {{
     background: transparent;
@@ -575,12 +695,89 @@ QTabBar::tab:selected {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t['accent']}, stop:1 {t['accent2']});
     color: #FFFFFF;
 }}
+QListWidget, QTableWidget, QTreeWidget {{
+    background-color: {t['tile']};
+    alternate-background-color: {t['alt_row']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 12px;
+    gridline-color: {t['border']};
+    outline: none;
+}}
+QListWidget::item {{
+    padding: 7px 10px;
+    border-radius: 8px;
+    color: {t['text']};
+}}
+QListWidget::item:hover {{
+    background-color: {hex_rgba(t['accent'], 0.14)};
+}}
+QListWidget::item:selected, QTableWidget::item:selected, QTreeWidget::item:selected {{
+    background-color: {t['sel_bg']};
+    color: {t['sel_fg']};
+}}
+QHeaderView::section, QTableCornerButton::section {{
+    background-color: {t['header_bg']};
+    color: {t['text']};
+    border: none;
+    border-bottom: 1px solid {t['border']};
+    padding: 7px 10px;
+    font-weight: 700;
+}}
+QMenu {{
+    background-color: {t['popup_bg']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    padding: 6px;
+}}
+QMenu::item {{
+    padding: 7px 16px;
+    border-radius: 7px;
+    color: {t['text']};
+}}
+QMenu::item:selected {{
+    background-color: {t['sel_bg']};
+    color: {t['sel_fg']};
+}}
+QMenu::separator {{
+    height: 1px;
+    background: {t['border']};
+    margin: 4px 8px;
+}}
+QToolTip {{
+    background-color: {t['popup_bg']};
+    color: {t['text']};
+    border: 1px solid {t['accent']};
+    border-radius: 8px;
+    padding: 6px 9px;
+}}
+QScrollBar:vertical, QScrollBar:horizontal {{
+    background: {sb_bg};
+    border: none;
+    border-radius: 5px;
+    width: 10px;
+    height: 10px;
+}}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
+    background: {sb_handle};
+    border-radius: 5px;
+    min-height: 28px;
+    min-width: 28px;
+}}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{
+    background: none;
+    border: none;
+    width: 0px;
+    height: 0px;
+}}
 QProgressBar {{
     background-color: {t['tile']};
     border: 1px solid {t['border']};
     border-radius: 8px;
     text-align: center;
     height: 18px;
+    color: {t['text']};
 }}
 QProgressBar::chunk {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t['accent']}, stop:1 {t['accent2']});
@@ -604,7 +801,7 @@ def try_apply_win_acrylic(widget: QWidget) -> None:
 
 
 def paint_aurora_backdrop(widget: QWidget, painter: QPainter, theme_id: str = "frost-obsidian") -> None:
-    t = FROST_THEMES.get(theme_id) or FROST_THEMES["frost-obsidian"]
+    t = theme_tokens(theme_id)
     rect = widget.rect()
     painter.fillRect(rect, QColor(t["bg"]))
     for cx, cy, col, alpha in (
@@ -619,17 +816,52 @@ def paint_aurora_backdrop(widget: QWidget, painter: QPainter, theme_id: str = "f
         painter.fillRect(rect, QBrush(grad))
 
 
-def apply_app_theme(mode: str = "frost-obsidian") -> str:
+def apply_app_theme(mode: str = "frost-obsidian", *, persist: bool = True) -> str:
+    global _CURRENT_THEME_ID
     load_bundled_fonts()
+    low = str(mode or "frost-obsidian").strip().lower()
+    chosen = normalize_theme_id(low)
+    _CURRENT_THEME_ID = chosen
+    if persist:
+        try:
+            p = _theme_pref_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(chosen, encoding="utf-8")
+        except Exception:
+            pass
     app = QApplication.instance()
-    low = str(mode or "frost-obsidian").lower()
-    if low == "light":
-        chosen = "crystal-mist"
-    elif low == "dark":
-        chosen = "frost-obsidian"
-    else:
-        chosen = low if low in FROST_THEMES else "frost-obsidian"
     if app is not None:
+        from PySide6.QtGui import QPalette
+        from PySide6.QtWidgets import QStyleFactory
+
+        try:
+            if app.style() is None or app.style().objectName().lower() != "fusion":
+                fusion = QStyleFactory.create("Fusion")
+                if fusion is not None:
+                    app.setStyle(fusion)
+        except Exception:
+            pass
+        t = theme_tokens(chosen)
+        pal = QPalette()
+        is_dark = bool(t.get("dark", True))
+        base_col = QColor("#0F172A" if is_dark else "#FFFFFF")
+        alt_col = QColor("#162038" if is_dark else "#F8FAFC")
+        btn_col = QColor("#15203A" if is_dark else "#F1F5F9")
+        pal.setColor(QPalette.ColorRole.Window, QColor(t["bg"]))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.Base, base_col)
+        pal.setColor(QPalette.ColorRole.AlternateBase, alt_col)
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(t["popup_bg"]))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.Text, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(t["muted"]))
+        pal.setColor(QPalette.ColorRole.Button, btn_col)
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(t["accent"]))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.Link, QColor(t["accent"]))
+        app.setPalette(pal)
         app.setStyleSheet(build_frosted_qss(chosen))
     return low if low in ("light", "dark") else chosen
 
@@ -669,10 +901,11 @@ class GlowCard(QFrame):
 def show_frosted_toast(parent: QWidget, message: str, kind: str = "info") -> None:
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         return
-    col = "#10B981" if kind == "ok" else ("#FB7185" if kind == "err" else "#38BDF8")
+    t = theme_tokens()
+    col = "#10B981" if kind == "ok" else ("#FB7185" if kind == "err" else t["accent"])
     lbl = QLabel(f"  {message}  ", parent)
     lbl.setStyleSheet(
-        f"background:rgba(15,23,42,0.92);color:#F8FAFC;border:1.5px solid {col};"
+        f"background:{t['toast_bg']};color:{t['text']};border:1.5px solid {col};"
         "border-radius:12px;padding:9px 14px;font-weight:700;"
     )
     lbl.adjustSize()
@@ -869,18 +1102,19 @@ class NavSectionButton(AnimatedButton):
         QPushButton.leaveEvent(self, event)
 
     def _apply_style(self) -> None:
+        t = theme_tokens()
         if self._active:
             self.setStyleSheet(
-                f"QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #172554, stop:1 #1E293B); "
-                f"color: #FFFFFF; border: 2px solid {self._accent}; border-radius: 11px; "
+                f"QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {hex_rgba(self._accent, 0.27)}, stop:1 {hex_rgba(t['accent2'], 0.34)}); "
+                f"color: {t['text']}; border: 2px solid {self._accent}; border-radius: 11px; "
                 f"padding: 8px 16px; font-weight: 700; font-size: 13px; }}"
             )
         else:
             self.setStyleSheet(
-                f"QPushButton {{ background-color: #111A2E; color: #CBD5E1; "
-                f"border: 1px solid #263552; border-radius: 11px; "
+                f"QPushButton {{ background-color: {t['tile']}; color: {t['text']}; "
+                f"border: 1px solid {t['border']}; border-radius: 11px; "
                 f"padding: 8px 16px; font-weight: 600; font-size: 13px; }}"
-                f"QPushButton:hover {{ border-color: {self._accent}; color: #FFFFFF; background-color: #182644; }}"
+                f"QPushButton:hover {{ border-color: {self._accent}; color: {t['text']}; background-color: {hex_rgba(self._accent, 0.14)}; }}"
             )
 
 
@@ -1068,3 +1302,70 @@ class FlowLayout(QLayout):
             line_h = max(line_h, sz.height())
 
         return (y + line_h - rect.y()) + m.bottom()
+
+
+class CircularProgressBadge(QWidget):
+    """Compact high-DPI circular progress donut showing percentage (0%-100%) for uploads/downloads."""
+
+    progressPosted = Signal(int, str)
+
+    def __init__(self, size: int = 36, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._sz = max(24, int(size))
+        self._pct = 0
+        self._caption = ""
+        self.setFixedSize(self._sz, self._sz)
+        self.setToolTip("0%")
+        self.progressPosted.connect(self.set_progress)
+
+    def post_progress(self, pct: int | float, caption: str = "") -> None:
+        """Thread-safe progress update safe to call from background worker threads."""
+        val = max(0, min(100, int(round(float(pct)))))
+        try:
+            self.progressPosted.emit(val, str(caption or ""))
+        except RuntimeError:
+            pass
+
+    def set_progress(self, pct: int | float, caption: str = "") -> None:
+        val = max(0, min(100, int(round(float(pct)))))
+        self._pct = val
+        if caption:
+            self._caption = caption
+            self.setToolTip(f"{caption} ({val}%)")
+        else:
+            self.setToolTip(f"{val}%")
+        self.update()
+
+    def reset(self) -> None:
+        self._pct = 0
+        self._caption = ""
+        self.setToolTip("Ready")
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        tok = theme_tokens(load_saved_theme_id())
+        stroke = max(3.0, self._sz * 0.11)
+        pad = stroke / 2.0 + 2.0
+        rect = QRectF(pad, pad, self.width() - 2 * pad, self.height() - 2 * pad)
+
+        track_col = QColor(148, 163, 184, 58) if tok.get("dark", True) else QColor(100, 116, 139, 55)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(track_col, stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawEllipse(rect)
+
+        if self._pct > 0:
+            accent_hex = "#10B981" if self._pct >= 100 else str(tok.get("accent") or "#38BDF8")
+            pen = QPen(QColor(accent_hex), stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            span_angle = -int(round(360.0 * 16.0 * (self._pct / 100.0)))
+            p.drawArc(rect, 90 * 16, span_angle)
+
+        p.setPen(QColor(str(tok.get("text") or "#F8FAFC")))
+        font = p.font()
+        font.setBold(True)
+        font.setPointSize(max(7, int(self._sz * 0.24)))
+        p.setFont(font)
+        p.drawText(QRectF(0, 0, self.width(), self.height()), Qt.AlignmentFlag.AlignCenter, f"{self._pct}%")
+        p.end()

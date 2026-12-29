@@ -14,10 +14,12 @@ from __future__ import annotations
 import base64
 import gzip
 import hmac
+import io
 import json
 import os
 import sys
 import urllib.parse
+import zipfile
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +30,12 @@ if __package__ in (None, ""):
 
 from portal.crypto_vault import encryption_backend_info
 from portal.database import PortalDatabase
-from portal.doc_processor import process_image_document, render_pdf_page_png
+from portal.doc_processor import (
+    compress_multipage_pdf_document,
+    normalize_image_exif,
+    process_image_document,
+    render_pdf_page_png,
+)
 from portal.security import (
     CONTENT_TYPES,
     MAX_UPLOAD_BYTES,
@@ -218,7 +225,97 @@ class PortalHandler(BaseHTTPRequestHandler):
             return None
         if int(payload.get("tv", 1)) != int(cust.get("token_version", 1)):
             return None
+        is_owner_imp = False
+        if payload.get("is_owner_imp") and payload.get("imp_aid") is not None:
+            adm = PORTAL_DB.get_admin_public(int(payload["imp_aid"]))
+            if adm and adm.get("is_owner") and int(payload.get("imp_tv", 1)) == int(adm.get("token_version", 1)):
+                is_owner_imp = True
+        cust = dict(cust)
+        cust["_is_owner_impersonation"] = is_owner_imp
         return cust
+
+    @staticmethod
+    def _clean_customer(cust: dict[str, Any]) -> dict[str, Any]:
+        out = dict(cust)
+        out.pop("_is_owner_impersonation", None)
+        return out
+
+    def _unlocked_scopes_for_customer(self, cust: dict[str, Any], parsed_query: str = "") -> tuple[bool, set[tuple[str, str]]]:
+        if cust.get("_is_owner_impersonation"):
+            return True, set()
+        raw_tokens: list[str] = []
+        single_hdr = self.headers.get("X-Folder-Token", "").strip()
+        if single_hdr:
+            raw_tokens.append(single_hdr)
+        multi_hdr = self.headers.get("X-Folder-Tokens", "").strip()
+        if multi_hdr:
+            if multi_hdr.startswith("["):
+                try:
+                    arr = json.loads(multi_hdr)
+                    if isinstance(arr, list):
+                        raw_tokens.extend(str(x).strip() for x in arr if str(x).strip())
+                except Exception:
+                    pass
+            else:
+                raw_tokens.extend(t.strip() for t in multi_hdr.split(",") if t.strip())
+        if parsed_query:
+            qs = urllib.parse.parse_qs(parsed_query)
+            for t in qs.get("ftok", []):
+                if str(t).strip():
+                    raw_tokens.append(str(t).strip())
+
+        scopes: set[tuple[str, str]] = set()
+        for tok in raw_tokens:
+            p = verify_session_token(tok, SESSION_SECRET)
+            if not p or p.get("ft") != 1:
+                continue
+            if int(p.get("cid", -1)) != int(cust["id"]):
+                continue
+            if REVOCATION_STORE.is_revoked(str(p.get("jti", ""))):
+                continue
+            scopes.add((str(p.get("cat", "")).strip().lower(), str(p.get("sub", "")).strip().lower()))
+        return False, scopes
+
+    def _doc_is_accessible(
+        self,
+        cust: dict[str, Any],
+        doc: dict[str, Any],
+        owner_all: bool,
+        scopes: set[tuple[str, str]],
+    ) -> bool:
+        if owner_all:
+            return True
+        locks = PORTAL_DB.get_customer_folder_locks(cust["id"])
+        cat_low = str(doc.get("category") or "General").strip().lower()
+        sub_low = str(doc.get("sub_category") or "").strip().lower()
+        locked_cats = {c.lower() for c in locks.get("categories", [])}
+        if cat_low in locked_cats and (cat_low, "") not in scopes:
+            return False
+        if sub_low:
+            for k, subs in (locks.get("sub_categories") or {}).items():
+                if k.lower() == cat_low and sub_low in {s.lower() for s in subs}:
+                    if (cat_low, sub_low) not in scopes:
+                        return False
+        return True
+
+    def _filter_docs_and_counts(
+        self,
+        cust: dict[str, Any],
+        docs: list[dict[str, Any]],
+        owner_all: bool,
+        scopes: set[tuple[str, str]],
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        if owner_all:
+            return docs, {}
+        visible: list[dict[str, Any]] = []
+        locked_counts: dict[str, int] = {}
+        for d in docs:
+            if self._doc_is_accessible(cust, d, owner_all, scopes):
+                visible.append(d)
+            else:
+                cat = str(d.get("category") or "General")
+                locked_counts[cat] = locked_counts.get(cat, 0) + 1
+        return visible, locked_counts
 
     def _require_customer(self) -> dict[str, Any] | None:
         cust = self._current_customer()
@@ -285,7 +382,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "customer-desk-portal",
-                    "version": "4.1.0",
+                    "version": "4.2.0",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -297,7 +394,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "public_register_enabled": ALLOW_PUBLIC_REGISTER,
-                    "version": "4.1.0",
+                    "version": "4.2.0",
                     "encryption": encryption_backend_info(),
                 },
             )
@@ -308,7 +405,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "version": "4.1.0",
+                    "version": "4.2.0",
                     "themes": [
                         {"id": "frost-obsidian", "name": "Frost Obsidian", "dark": True},
                         {"id": "crystal-mist", "name": "Crystal Mist", "dark": False},
@@ -344,7 +441,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "manifest": {
-                        "app_version": "4.0.0",
+                        "app_version": "4.2.0",
                         "patches": [],
                     },
                 },
@@ -359,8 +456,15 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not boot:
                 self._send_json(404, {"ok": False, "error": "Customer not found"})
                 return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            vis_docs, locked_counts = self._filter_docs_and_counts(cust, list(boot.get("documents") or []), owner_all, scopes)
+            boot["customer"] = self._clean_customer(cust)
+            boot["documents"] = vis_docs
+            boot["locked_doc_counts"] = locked_counts
+            boot["owner_unlocked_all"] = owner_all
+            boot["folder_locks"] = boot.get("folder_locks") or PORTAL_DB.get_customer_folder_locks(cust["id"])
             boot["ok"] = True
-            boot["version"] = "4.1.0"
+            boot["version"] = "4.2.0"
             boot["encryption"] = encryption_backend_info()
             self._send_json(200, boot)
             return
@@ -377,6 +481,8 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             docs = PORTAL_DB.list_documents_for_customer(cust["id"])
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            vis_docs, locked_counts = self._filter_docs_and_counts(cust, docs, owner_all, scopes)
             logs = PORTAL_DB.list_audit_for_customer(cust["id"], limit=20)
             cats = PORTAL_DB.list_customer_categories(cust["id"])
             sub_cats = PORTAL_DB.list_customer_sub_categories_map(cust["id"])
@@ -384,9 +490,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "customer": cust,
+                    "customer": self._clean_customer(cust),
                     "categories": cats,
                     "sub_categories": sub_cats,
+                    "folder_locks": PORTAL_DB.get_customer_folder_locks(cust["id"]),
+                    "owner_unlocked_all": owner_all,
+                    "locked_doc_counts": locked_counts,
                     "doc_count": len(docs),
                     "total_bytes": sum(d["size_bytes"] for d in docs),
                     "recent_activity": logs,
@@ -404,6 +513,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "categories": PORTAL_DB.list_customer_categories(cust["id"]),
                     "sub_categories": PORTAL_DB.list_customer_sub_categories_map(cust["id"]),
+                    "folder_locks": PORTAL_DB.get_customer_folder_locks(cust["id"]),
                 },
             )
             return
@@ -413,7 +523,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             docs = PORTAL_DB.list_documents_for_customer(cust["id"])
-            self._send_json(200, {"ok": True, "documents": docs})
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            vis_docs, locked_counts = self._filter_docs_and_counts(cust, docs, owner_all, scopes)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "documents": vis_docs,
+                    "locked_doc_counts": locked_counts,
+                    "folder_locks": PORTAL_DB.get_customer_folder_locks(cust["id"]),
+                    "owner_unlocked_all": owner_all,
+                },
+            )
             return
 
         if path.startswith("/api/documents/") and path.endswith("/preview-image"):
@@ -428,6 +549,10 @@ class PortalHandler(BaseHTTPRequestHandler):
             doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
             if not doc:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            if not self._doc_is_accessible(cust, doc, owner_all, scopes):
+                self._send_json(423, {"ok": False, "locked": True, "error": "Protected folder is locked. Enter folder password to open."})
                 return
             raw = HYBRID_STORAGE.retrieve(
                 customer_id=cust["id"],
@@ -447,13 +572,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": f"PDF preview failed: {exc}"})
                     return
-                self._send_bytes(200, png_bytes, "image/png", cache="private, max-age=3600")
+                self._send_bytes(200, png_bytes, "image/png", cache="no-store")
                 return
+            norm_raw = normalize_image_exif(raw, doc["ext"])
             ctype = CONTENT_TYPES.get(doc["ext"].lower(), "application/octet-stream")
-            self._send_bytes(200, raw, ctype, cache="private, max-age=3600", sandbox_doc=True)
+            self._send_bytes(200, norm_raw, ctype, cache="no-store", sandbox_doc=True)
             return
 
-        if path.startswith("/api/documents/") and (path.endswith("/view") or path.endswith("/download")):
+        if path.startswith("/api/documents/") and (path.endswith("/view") or path.endswith("/download") or path.endswith("/file")):
             cust = self._require_customer()
             if not cust:
                 return
@@ -462,9 +588,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
             doc_uid, mode = parts[2], parts[3]
+            if mode == "file":
+                qs = urllib.parse.parse_qs(parsed.query)
+                mode = "download" if (qs.get("download") or ["0"])[0] == "1" else "view"
             doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
             if not doc:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            if not self._doc_is_accessible(cust, doc, owner_all, scopes):
+                self._send_json(423, {"ok": False, "locked": True, "error": "Protected folder is locked. Enter folder password to access."})
                 return
             raw = HYBRID_STORAGE.retrieve(
                 customer_id=cust["id"],
@@ -629,6 +762,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                     address=str(body.get("address", "")),
                     dob=str(body.get("dob", "")),
                     blood_group=str(body.get("blood_group", "")),
+                    father_name=str(body.get("father_name", "")),
+                    mother_name=str(body.get("mother_name", "")),
                 )
             except ValueError as exc:
                 RECOVERY_LIMITER.record_failure(f"reg:{ip}")
@@ -763,8 +898,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             try:
-                body = self._read_json_body(max_bytes=4096)
-                cats = PORTAL_DB.add_customer_category(cust["id"], str(body.get("name", "")))
+                body = self._read_json_body(max_bytes=8192)
+                cat_name = str(body.get("name", ""))
+                cats = PORTAL_DB.add_customer_category(cust["id"], cat_name)
+                folder_pw = str(body.get("folder_password", "") or "")
+                folder_tok = ""
+                if folder_pw:
+                    PORTAL_DB.set_folder_lock(cust["id"], cat_name, action="set", new_password=folder_pw, bypass_current=bool(cust.get("_is_owner_impersonation")))
+                    folder_tok = create_session_token(
+                        {"ft": 1, "cid": cust["id"], "cat": cat_name.strip().lower(), "sub": ""},
+                        SESSION_SECRET,
+                        ttl_seconds=3600,
+                    )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -781,6 +926,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "categories": cats,
                     "sub_categories": PORTAL_DB.list_customer_sub_categories_map(cust["id"]),
+                    "folder_locks": PORTAL_DB.get_customer_folder_locks(cust["id"]),
+                    "folder_token": folder_tok,
                 },
             )
             return
@@ -790,8 +937,17 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             try:
-                body = self._read_json_body(max_bytes=4096)
-                res = PORTAL_DB.delete_customer_category(cust["id"], str(body.get("name", "")))
+                body = self._read_json_body(max_bytes=8192)
+                folder_pw = str(body.get("folder_password", "") or self.headers.get("X-Folder-Password", ""))
+                res = PORTAL_DB.delete_customer_category(
+                    cust["id"],
+                    str(body.get("name", "")),
+                    folder_password=folder_pw,
+                    bypass_lock=bool(cust.get("_is_owner_impersonation")),
+                )
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "locked": True, "error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -817,11 +973,29 @@ class PortalHandler(BaseHTTPRequestHandler):
                 cat_name = str(body.get("category", "")).strip()
                 raw_names = body.get("names")
                 sub_map: dict[str, list[str]] = {}
+                added_subs: list[str] = []
                 if isinstance(raw_names, list) and raw_names:
                     for item in raw_names:
-                        sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, str(item))
+                        s_item = str(item).strip()
+                        if s_item:
+                            sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, s_item)
+                            added_subs.append(s_item)
                 else:
-                    sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, str(body.get("name", "")))
+                    s_one = str(body.get("name", "")).strip()
+                    sub_map = PORTAL_DB.add_customer_sub_category(cust["id"], cat_name, s_one)
+                    if s_one:
+                        added_subs.append(s_one)
+                folder_pw = str(body.get("folder_password", "") or "")
+                if folder_pw and added_subs:
+                    for added_sub in added_subs:
+                        PORTAL_DB.set_folder_lock(
+                            cust["id"],
+                            cat_name,
+                            sub_category_name=added_sub,
+                            action="set",
+                            new_password=folder_pw,
+                            bypass_current=bool(cust.get("_is_owner_impersonation")),
+                        )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -838,6 +1012,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "categories": PORTAL_DB.list_customer_categories(cust["id"]),
                     "sub_categories": sub_map,
+                    "folder_locks": PORTAL_DB.get_customer_folder_locks(cust["id"]),
                 },
             )
             return
@@ -848,9 +1023,17 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body(max_bytes=8192)
+                folder_pw = str(body.get("folder_password", "") or self.headers.get("X-Folder-Password", ""))
                 res = PORTAL_DB.delete_customer_sub_category(
-                    cust["id"], str(body.get("category", "")), str(body.get("name", ""))
+                    cust["id"],
+                    str(body.get("category", "")),
+                    str(body.get("name", "")),
+                    folder_password=folder_pw,
+                    bypass_lock=bool(cust.get("_is_owner_impersonation")),
                 )
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "locked": True, "error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -862,6 +1045,115 @@ class PortalHandler(BaseHTTPRequestHandler):
                 ip_addr=self._client_ip(),
             )
             self._send_json(200, {"ok": True, **res})
+            return
+
+        if path == "/api/me/folders/lock":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                cat_in = str(body.get("category", "") or "").strip()
+                sub_in = str(body.get("sub_category", "") or "").strip()
+                if not cat_in and body.get("scope_key"):
+                    stype = str(body.get("scope_type", "category") or "category").strip().lower()
+                    skey = str(body.get("scope_key", "") or "").strip()
+                    if stype == "subcategory" and "|" in skey:
+                        cat_in, sub_in = [x.strip() for x in skey.split("|", 1)]
+                    else:
+                        cat_in = skey
+                locks = PORTAL_DB.set_folder_lock(
+                    cust["id"],
+                    cat_in,
+                    sub_category_name=sub_in,
+                    action=str(body.get("action", "set") or "set"),
+                    current_password=str(body.get("current_password", "") or ""),
+                    new_password=str(body.get("new_password", "") or ""),
+                    bypass_current=bool(cust.get("_is_owner_impersonation")),
+                )
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "locked": True, "error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="folder_lock_update",
+                detail=sanitize_plain_text(f"{body.get('action', 'set')} {cat_in}/{sub_in}", max_len=80),
+                ip_addr=self._client_ip(),
+            )
+            self._send_json(200, {"ok": True, "folder_locks": locks})
+            return
+
+        if path == "/api/me/folders/unlock":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=8192)
+                raw_cat = str(body.get("category", "") or "").strip()
+                raw_sub = str(body.get("sub_category", "") or "").strip()
+                if not raw_cat and body.get("scope_key"):
+                    stype = str(body.get("scope_type", "category") or "category").strip().lower()
+                    skey = str(body.get("scope_key", "") or "").strip()
+                    if stype == "subcategory" and "|" in skey:
+                        raw_cat, raw_sub = [x.strip() for x in skey.split("|", 1)]
+                    else:
+                        raw_cat = skey
+                cat = sanitize_plain_text(raw_cat, max_len=40)
+                sub = sanitize_plain_text(raw_sub, max_len=40)
+                pw = str(body.get("password", "") or "")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            if not cat:
+                self._send_json(400, {"ok": False, "error": "Category name is required."})
+                return
+            owner_all = bool(cust.get("_is_owner_impersonation"))
+            if not owner_all and PORTAL_DB.is_folder_locked(cust["id"], cat, sub):
+                if not PORTAL_DB.verify_folder_password(cust["id"], cat, pw, sub_category_name=sub):
+                    self._send_json(403, {"ok": False, "locked": True, "error": "Incorrect folder password."})
+                    return
+            ftok = create_session_token(
+                {"ft": 1, "cid": cust["id"], "cat": cat.lower(), "sub": sub.lower()},
+                SESSION_SECRET,
+                ttl_seconds=3600,
+            )
+            _, existing_scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            merged_scopes = set(existing_scopes)
+            merged_scopes.add((cat.lower(), sub.lower()))
+            all_docs = PORTAL_DB.list_documents_for_customer(cust["id"])
+            folder_docs = [
+                d for d in all_docs
+                if str(d.get("category") or "General").lower() == cat.lower()
+                and (not sub or str(d.get("sub_category") or "").lower() == sub.lower())
+                and self._doc_is_accessible(cust, d, owner_all, merged_scopes)
+            ]
+            self._send_json(200, {"ok": True, "folder_token": ftok, "documents": folder_docs})
+            return
+
+        if path == "/api/me/folders/relock":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=16_384)
+            except Exception:
+                body = {}
+            toks: list[str] = []
+            if body.get("folder_token"):
+                toks.append(str(body["folder_token"]))
+            if isinstance(body.get("folder_tokens"), list):
+                toks.extend(str(t) for t in body["folder_tokens"] if t)
+            if isinstance(body.get("tokens"), list):
+                toks.extend(str(t) for t in body["tokens"] if t)
+            for t in toks:
+                p = verify_session_token(t, SESSION_SECRET)
+                if p and p.get("ft") == 1 and int(p.get("cid", -1)) == int(cust["id"]):
+                    REVOCATION_STORE.revoke(str(p.get("jti", "")), p.get("exp", 0))
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/api/me/password":
@@ -940,6 +1232,67 @@ class PortalHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "photo_base64": photo_b64})
             return
 
+        if path == "/api/documents/download-zip":
+            cust = self._require_customer()
+            if not cust:
+                return
+            try:
+                body = self._read_json_body(max_bytes=65_536)
+                doc_uids = [str(u).strip().upper() for u in (body.get("doc_uids") or []) if str(u).strip()]
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            if not doc_uids:
+                self._send_json(400, {"ok": False, "error": "No documents selected."})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            buf = io.BytesIO()
+            used_names: dict[str, int] = {}
+            added = 0
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for uid in doc_uids:
+                    doc = PORTAL_DB.get_document_for_customer(cust["id"], uid)
+                    if not doc:
+                        continue
+                    if not self._doc_is_accessible(cust, doc, owner_all, scopes):
+                        self._send_json(423, {"ok": False, "locked": True, "error": f"Folder '{doc.get('category')}' is locked. Unlock it first."})
+                        return
+                    raw = HYBRID_STORAGE.retrieve(
+                        customer_id=cust["id"],
+                        stored_name=doc["stored_name"],
+                        tg_primary_file_id=doc.get("tg_primary_file_id", ""),
+                        tg_backup_file_id=doc.get("tg_backup_file_id", ""),
+                    )
+                    if raw is None:
+                        continue
+                    base_name = Path(doc.get("original_name") or f"{uid}{doc.get('ext', '')}").name
+                    clean_name = "".join("_" if ch in '<>:"/\\|?*\r\n' else ch for ch in base_name).strip() or f"{uid}{doc.get('ext', '')}"
+                    stem = Path(clean_name).stem
+                    sfx = Path(clean_name).suffix or str(doc.get("ext") or "")
+                    low_key = clean_name.lower()
+                    if low_key in used_names:
+                        used_names[low_key] += 1
+                        arc_name = f"{stem} ({used_names[low_key]}){sfx}"
+                    else:
+                        used_names[low_key] = 0
+                        arc_name = clean_name
+                    zf.writestr(arc_name, raw)
+                    added += 1
+            if added == 0:
+                self._send_json(404, {"ok": False, "error": "No downloadable files found."})
+                return
+            PORTAL_DB.log_audit(
+                customer_id=cust["id"],
+                user_id=cust["user_id"],
+                action="download_zip",
+                detail=f"Exported {added} document(s)",
+                ip_addr=self._client_ip(),
+            )
+            zbytes = buf.getvalue()
+            zip_fn = f"{cust['user_id']}_documents.zip"
+            self._send_bytes(200, zbytes, "application/zip", disposition=f'attachment; filename="{zip_fn}"')
+            return
+
         if path.startswith("/api/documents/") and path.endswith("/process"):
             cust = self._require_customer()
             if not cust:
@@ -952,6 +1305,10 @@ class PortalHandler(BaseHTTPRequestHandler):
             doc = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
             if not doc:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            if not self._doc_is_accessible(cust, doc, owner_all, scopes):
+                self._send_json(423, {"ok": False, "locked": True, "error": "Protected folder is locked."})
                 return
             try:
                 body = self._read_json_body(max_bytes=16_384)
@@ -973,6 +1330,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 quad_pct = None
                 if isinstance(quad_raw, list) and len(quad_raw) == 4:
                     quad_pct = [(float(pt[0]), float(pt[1])) for pt in quad_raw]
+                ops_raw = body.get("ops")
+                ops_list = ops_raw if isinstance(ops_raw, list) else None
                 save_mode = str(body.get("save_mode", "new_version")).strip().lower()
                 if save_mode not in ("replace", "new_version", "new_file"):
                     save_mode = "new_version"
@@ -987,22 +1346,46 @@ class PortalHandler(BaseHTTPRequestHandler):
                 )
                 if src_bytes is None:
                     raise ValueError("Stored file missing.")
-                if doc["ext"].lower() == ".pdf":
-                    src_bytes = render_pdf_page_png(src_bytes, page=1, dpi=180)
-                out_bytes, new_ext = process_image_document(
-                    src_bytes,
-                    output_format=out_fmt,
-                    rotate_deg=rotate_deg,
-                    target_kb=target_kb,
-                    crop_pct=crop_pct,
-                    quad_pct=quad_pct,
-                    brightness=brightness,
-                    contrast=contrast,
-                    saturation=saturation,
-                    sharpness=sharpness,
-                    smooth=smooth,
-                    grayscale=grayscale,
+                has_geom_ops = bool(
+                    crop_pct
+                    or quad_pct
+                    or (rotate_deg % 360 != 0)
+                    or any(
+                        isinstance(op, dict)
+                        and not (str(op.get("op", "")) == "rotate" and int(op.get("deg", 0) or 0) % 360 == 0)
+                        for op in (ops_list or [])
+                    )
                 )
+                if doc["ext"].lower() == ".pdf" and out_fmt.lower().strip(".") == "pdf" and not has_geom_ops:
+                    out_bytes = compress_multipage_pdf_document(
+                        src_bytes,
+                        target_kb=target_kb,
+                        brightness=brightness,
+                        contrast=contrast,
+                        saturation=saturation,
+                        sharpness=sharpness,
+                        smooth=smooth,
+                        grayscale=grayscale,
+                    )
+                    new_ext = ".pdf"
+                else:
+                    if doc["ext"].lower() == ".pdf":
+                        src_bytes = render_pdf_page_png(src_bytes, page=1, dpi=180)
+                    out_bytes, new_ext = process_image_document(
+                        src_bytes,
+                        output_format=out_fmt,
+                        rotate_deg=rotate_deg,
+                        target_kb=target_kb,
+                        crop_pct=crop_pct,
+                        quad_pct=quad_pct,
+                        ops=ops_list,
+                        brightness=brightness,
+                        contrast=contrast,
+                        saturation=saturation,
+                        sharpness=sharpness,
+                        smooth=smooth,
+                        grayscale=grayscale,
+                    )
                 base_stem = Path(doc["original_name"]).stem
                 new_ver_num = int(doc.get("version_num", 1)) + 1
                 new_filename = f"{base_stem}_v{new_ver_num}{new_ext}"
@@ -1064,7 +1447,15 @@ class PortalHandler(BaseHTTPRequestHandler):
                 detail=f"{doc_uid} -> {new_doc['doc_uid']} ({save_mode}, {out_fmt})",
                 ip_addr=self._client_ip(),
             )
-            self._send_json(200 if save_mode == "replace" else 201, {"ok": True, "document": new_doc})
+            self._send_json(
+                200 if save_mode == "replace" else 201,
+                {
+                    "ok": True,
+                    "document": new_doc,
+                    "output_bytes": len(out_bytes),
+                    "output_kb": round(len(out_bytes) / 1024.0, 1),
+                },
+            )
             return
 
         if path == "/api/documents/upload":
@@ -1076,6 +1467,15 @@ class PortalHandler(BaseHTTPRequestHandler):
                 filename = str(body.get("filename", "")).strip()
                 title = str(body.get("title", "")).strip() or filename
                 category = str(body.get("category", "General")).strip() or "General"
+                sub_category = str(body.get("sub_category", "") or "").strip()
+                owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+                if not owner_all and PORTAL_DB.is_folder_locked(cust["id"], category, sub_category):
+                    cat_low, sub_low = category.lower(), sub_category.lower()
+                    in_scopes = (cat_low, "") in scopes or (sub_low and (cat_low, sub_low) in scopes)
+                    fpw = str(body.get("folder_password", "") or self.headers.get("X-Folder-Password", ""))
+                    if not in_scopes and not (fpw and PORTAL_DB.verify_folder_password(cust["id"], category, fpw, sub_category_name=sub_category)):
+                        self._send_json(423, {"ok": False, "locked": True, "error": f"Folder '{category}' is locked. Unlock it first to upload."})
+                        return
                 content_b64 = str(body.get("content_base64", "")).strip()
                 if "," in content_b64 and content_b64.startswith("data:"):
                     content_b64 = content_b64.split(",", 1)[1]
@@ -1318,9 +1718,17 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust or not cust.get("is_active"):
                 self._send_json(404, {"ok": False, "error": "Active customer not found"})
                 return
-            # Short-lived 1-hour scoped token for admin impersonation
+            # Short-lived 1-hour scoped token for owner admin impersonation (ADMIN-2)
             ctok = create_session_token(
-                {"cid": cust["id"], "uid": cust["user_id"], "tv": cust["token_version"], "imp": owner["admin_id"]},
+                {
+                    "cid": cust["id"],
+                    "uid": cust["user_id"],
+                    "tv": cust["token_version"],
+                    "imp": owner["admin_id"],
+                    "imp_aid": owner["id"],
+                    "imp_tv": owner["token_version"],
+                    "is_owner_imp": True,
+                },
                 SESSION_SECRET,
                 ttl_seconds=3600,
             )
@@ -1568,8 +1976,11 @@ class PortalHandler(BaseHTTPRequestHandler):
                     address=str(body.get("address", "")),
                     dob=str(body.get("dob", "")),
                     blood_group=str(body.get("blood_group", "")),
+                    father_name=str(body.get("father_name", "")),
+                    mother_name=str(body.get("mother_name", "")),
                     tier=str(body.get("tier", "VERIFIED MEMBER")),
                     custom_fields=body.get("custom_fields") if isinstance(body.get("custom_fields"), list) else None,
+                    profile_order=body.get("profile_order") if isinstance(body.get("profile_order"), list) else None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1608,7 +2019,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                     address=body.get("address"),
                     dob=body.get("dob"),
                     blood_group=body.get("blood_group"),
+                    father_name=body.get("father_name"),
+                    mother_name=body.get("mother_name"),
                     custom_fields=body.get("custom_fields") if "custom_fields" in body else None,
+                    profile_order=body.get("profile_order") if "profile_order" in body else None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1634,6 +2048,10 @@ class PortalHandler(BaseHTTPRequestHandler):
             existing = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
             if not existing:
                 self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            if not self._doc_is_accessible(cust, existing, owner_all, scopes):
+                self._send_json(423, {"ok": False, "locked": True, "error": "Protected folder is locked."})
                 return
             try:
                 body = self._read_json_body(max_bytes=16_384)
@@ -1673,8 +2091,11 @@ class PortalHandler(BaseHTTPRequestHandler):
                     address=body.get("address"),
                     dob=body.get("dob"),
                     blood_group=body.get("blood_group"),
+                    father_name=body.get("father_name"),
+                    mother_name=body.get("mother_name"),
                     tier=body.get("tier"),
                     custom_fields=body.get("custom_fields") if "custom_fields" in body else None,
+                    profile_order=body.get("profile_order") if "profile_order" in body else None,
                     new_password=new_pw or None,
                 )
             except ValueError as exc:
@@ -1715,7 +2136,20 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             raw_name = urllib.parse.unquote(path[len("/api/me/categories/") :])
             try:
-                res = PORTAL_DB.delete_customer_category(cust["id"], raw_name)
+                body = self._read_json_body(max_bytes=4096)
+            except Exception:
+                body = {}
+            folder_pw = str(body.get("folder_password", "") or self.headers.get("X-Folder-Password", ""))
+            try:
+                res = PORTAL_DB.delete_customer_category(
+                    cust["id"],
+                    raw_name,
+                    folder_password=folder_pw,
+                    bypass_lock=bool(cust.get("_is_owner_impersonation")),
+                )
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "locked": True, "error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -1734,6 +2168,14 @@ class PortalHandler(BaseHTTPRequestHandler):
             if not cust:
                 return
             doc_uid = path.strip("/").split("/")[-1]
+            existing = PORTAL_DB.get_document_for_customer(cust["id"], doc_uid)
+            if not existing:
+                self._send_json(404, {"ok": False, "error": "Document not found"})
+                return
+            owner_all, scopes = self._unlocked_scopes_for_customer(cust, parsed.query)
+            if not self._doc_is_accessible(cust, existing, owner_all, scopes):
+                self._send_json(423, {"ok": False, "locked": True, "error": "Protected folder is locked."})
+                return
             ok = PORTAL_DB.delete_document_for_customer(cust["id"], doc_uid)
             if not ok:
                 self._send_json(404, {"ok": False, "error": "Document not found"})

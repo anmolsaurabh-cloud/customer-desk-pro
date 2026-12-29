@@ -43,22 +43,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostContainer: FrameLayout
 
     private var pendingPickCallback: ((String, ByteArray) -> Unit)? = null
+    private var pendingMultiPickCallback: ((List<Pair<String, ByteArray>>) -> Unit)? = null
     private var pendingCameraUri: Uri? = null
 
     private val filePickerLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            handlePickedUri(uri)
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            handlePickedUris(uris)
         }
 
     private val galleryPickerLauncher =
-        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            handlePickedUri(uri)
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            handlePickedUris(uris)
         }
 
     private val takePictureLauncher =
         registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
             if (ok) {
-                pendingCameraUri?.let { handlePickedUri(it, overrideName = "camera_${System.currentTimeMillis()}.jpg") }
+                pendingCameraUri?.let {
+                    handlePickedUris(listOf(it), overrideName = "camera_${System.currentTimeMillis()}.jpg")
+                }
             }
         }
 
@@ -130,18 +133,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handlePickedUri(uri: Uri?, overrideName: String? = null) {
-        val cb = pendingPickCallback
+    private fun handlePickedUris(uris: List<Uri>?, overrideName: String? = null) {
+        val cbSingle = pendingPickCallback
+        val cbMulti = pendingMultiPickCallback
         pendingPickCallback = null
-        if (uri == null || cb == null) return
-        val name = overrideName ?: queryFilename(uri)
+        pendingMultiPickCallback = null
+        val picked = uris.orEmpty()
+        if (picked.isEmpty() || (cbSingle == null && cbMulti == null)) return
         uiScope.launch {
             try {
-                val bytes = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("Could not read selected file")
+                val loaded = withContext(Dispatchers.IO) {
+                    val out = mutableListOf<Pair<String, ByteArray>>()
+                    for ((idx, uri) in picked.withIndex()) {
+                        val name = if (idx == 0 && overrideName != null) overrideName else queryFilename(uri)
+                        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: throw IllegalStateException("Could not read selected file")
+                        out.add(name to bytes)
+                    }
+                    out
                 }
-                cb(name, bytes)
+                if (loaded.isEmpty()) return@launch
+                if (cbMulti != null) {
+                    cbMulti(loaded)
+                } else if (cbSingle != null) {
+                    cbSingle(loaded.first().first, loaded.first().second)
+                }
             } catch (ex: Exception) {
                 Toast.makeText(this@MainActivity, "Read error: ${ex.message}", Toast.LENGTH_SHORT).show()
             }
@@ -160,16 +176,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pickFile(cb: (String, ByteArray) -> Unit) {
+        pendingMultiPickCallback = null
         pendingPickCallback = cb
         filePickerLauncher.launch(arrayOf("*/*"))
     }
 
+    private fun pickFilesMulti(cb: (List<Pair<String, ByteArray>>) -> Unit) {
+        pendingPickCallback = null
+        pendingMultiPickCallback = cb
+        filePickerLauncher.launch(arrayOf("*/*"))
+    }
+
     private fun pickGallery(cb: (String, ByteArray) -> Unit) {
+        pendingMultiPickCallback = null
         pendingPickCallback = cb
         galleryPickerLauncher.launch("image/*")
     }
 
+    private fun pickGalleryMulti(cb: (List<Pair<String, ByteArray>>) -> Unit) {
+        pendingPickCallback = null
+        pendingMultiPickCallback = cb
+        galleryPickerLauncher.launch("image/*")
+    }
+
     private fun captureCamera(cb: (String, ByteArray) -> Unit) {
+        pendingMultiPickCallback = null
         pendingPickCallback = cb
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (granted) launchCameraInternal()
@@ -591,6 +622,8 @@ class MainActivity : AppCompatActivity() {
             requestFilePick = { cb -> pickFile(cb) },
             requestGalleryPick = { cb -> pickGallery(cb) },
             requestCameraCapture = { cb -> captureCamera(cb) },
+            requestMultiFilePick = { cb -> pickFilesMulti(cb) },
+            requestMultiGalleryPick = { cb -> pickGalleryMulti(cb) },
             onToggleTheme = {
                 val pNow = UiKit.paletteByName(cache.themeName)
                 UiKit.showThemePickerDialog(this, pNow, cache.themeName) { key ->
@@ -600,7 +633,11 @@ class MainActivity : AppCompatActivity() {
             },
             onLogoutOrClose = {
                 uiScope.launch {
-                    withContext(Dispatchers.IO) { api.logout(isAdmin = false) }
+                    withContext(Dispatchers.IO) {
+                        api.relockFolders(api.folderTokens)
+                        api.folderTokens = emptyList()
+                        api.logout(isAdmin = false)
+                    }
                     cache.clearSession()
                     showLoginScreen()
                 }
@@ -652,10 +689,19 @@ class MainActivity : AppCompatActivity() {
             requestFilePick = { cb -> pickFile(cb) },
             requestGalleryPick = { cb -> pickGallery(cb) },
             requestCameraCapture = { cb -> captureCamera(cb) },
+            requestMultiFilePick = { cb -> pickFilesMulti(cb) },
+            requestMultiGalleryPick = { cb -> pickGalleryMulti(cb) },
             onToggleTheme = null,
             onLogoutOrClose = { dlg.dismiss() },
             closeLabel = "Close Vault",
         )
+        dlg.setOnDismissListener {
+            val toks = custApi.folderTokens
+            if (toks.isNotEmpty()) {
+                custApi.folderTokens = emptyList()
+                uiScope.launch(Dispatchers.IO) { custApi.relockFolders(toks) }
+            }
+        }
         dlg.setContentView(presenter.buildRootView())
         dlg.window?.let {
             WindowCompat.setDecorFitsSystemWindows(it, true)

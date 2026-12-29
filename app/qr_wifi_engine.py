@@ -562,18 +562,32 @@ def render_qr_id_card(
     draw.rectangle((16, 70, w - 17, 95), fill=(15, 23, 42, 165))
     draw.line((36, 95, w - 37, 95), fill=(99, 102, 241, 140), width=2)
 
-    code = str(customer.get("customer_code") or "CUST-0000")
-    name = str(customer.get("name") or "Customer")
+    code = str(customer.get("customer_code") or customer.get("user_id") or "CUST-0000")
+    name = str(customer.get("name") or customer.get("full_name") or "Customer")
     phone = str(customer.get("phone") or "Not provided")
     email = str(customer.get("email") or "Not provided")
     address = str(customer.get("address") or "Address not recorded")
+    father = str(customer.get("father_name") or "").strip()
+    mother = str(customer.get("mother_name") or "").strip()
+    if not father or not mother:
+        for cf in (customer.get("custom_fields") or []):
+            if not isinstance(cf, dict):
+                continue
+            ck = str(cf.get("key") or "").strip().lower()
+            cv = str(cf.get("value") or "").strip()
+            if not cv:
+                continue
+            if not father and any(tok in ck for tok in ("father", "s/o", "d/o")):
+                father = cv
+            elif not mother and "mother" in ck:
+                mother = cv
 
     f_brand = _load_font(20, bold=True)
     f_sub = _load_font(14, bold=False)
     f_badge = _load_font(20, bold=True, mono=True)
-    f_name = _load_font(36, bold=True)
-    f_lbl = _load_font(14, bold=True)
-    f_val = _load_font(21, bold=False)
+    f_name = _load_font(34, bold=True)
+    f_lbl = _load_font(13, bold=True)
+    f_val = _load_font(19, bold=False)
     f_qr_cap = _load_font(15, bold=True)
 
     draw.text((48, 36), "CUSTOMER DESK PRO", fill=(248, 250, 252, 255), font=f_brand)
@@ -616,28 +630,35 @@ def render_qr_id_card(
     info_x = 292
     max_info_w = 435
     name_lines = _wrap_text(draw, name, f_name, max_info_w, max_lines=2)
-    cur_y = 136
+    cur_y = 128
     for line in name_lines:
         draw.text((info_x, cur_y), line, fill=(255, 255, 255, 255), font=f_name)
-        cur_y += 44
+        cur_y += 40
 
-    cur_y += 14
+    cur_y += 8
     draw.line((info_x, cur_y, info_x + max_info_w, cur_y), fill=(148, 163, 184, 65), width=1)
-    cur_y += 20
+    cur_y += 14
 
-    fields = [
+    fields: list[tuple[str, str]] = []
+    if father:
+        fields.append(("FATHER'S NAME", father))
+    if mother:
+        fields.append(("MOTHER'S NAME", mother))
+    fields.extend([
         ("MOBILE", phone),
         ("EMAIL", email),
         ("ADDRESS", address),
-    ]
+    ])
     for label, val in fields:
+        if cur_y > 575:
+            break
         draw.text((info_x, cur_y), label, fill=(56, 189, 248, 255), font=f_lbl)
-        cur_y += 22
+        cur_y += 19
         max_l = 2 if label == "ADDRESS" else 1
         for vline in _wrap_text(draw, val, f_val, max_info_w, max_lines=max_l):
             draw.text((info_x, cur_y), vline, fill=(226, 232, 240, 255), font=f_val)
-            cur_y += 29
-        cur_y += 14
+            cur_y += 25
+        cur_y += 9
 
     # Right QR white container
     qr_box_x0, qr_box_y0 = 758, 134

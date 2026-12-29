@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFile, ImageOps
+
+ImageFile.MAXBLOCK = max(getattr(ImageFile, "MAXBLOCK", 65536), 8 * 1024 * 1024)
 
 SUPPORTED_OUTPUT_FORMATS = ["JPEG", "PNG", "WEBP", "TIFF", "PDF"]
 
@@ -226,40 +228,83 @@ def _fit_lossy_to_kb(im: Image.Image, fmt: str, target_bytes: int, min_quality: 
 
 
 def _fit_lossless_to_kb(im: Image.Image, fmt: str, target_bytes: int) -> Tuple[bytes, Image.Image]:
-    """Fit PNG/TIFF under target_bytes via resolution scaling (and palette quantization for PNG)."""
+    """Fit PNG/TIFF under target_bytes via palette quantization and progressive resolution scaling."""
     work = im
+    last_data = b""
     for _ in range(14):
         data = _encode_image_bytes(work, fmt)
+        last_data = data
         if len(data) <= target_bytes:
             return data, work
-        if fmt.upper() == "PNG" and work.width <= 1200:
-            q_im = _flatten_rgb(work).quantize(colors=128, method=Image.Quantize.MEDIANCUT)
-            q_buf = io.BytesIO()
-            q_im.save(q_buf, format="PNG", optimize=True, compress_level=9)
-            if len(q_buf.getvalue()) <= target_bytes:
-                return q_buf.getvalue(), work
-        new_w = max(64, int(work.width * 0.86))
-        new_h = max(64, int(work.height * 0.86))
+        if fmt.upper() == "PNG":
+            rgb_w = _flatten_rgb(work)
+            for n_colors in (256, 128, 64, 32):
+                try:
+                    q_im = rgb_w.quantize(colors=n_colors, method=Image.Quantize.MEDIANCUT)
+                    q_buf = io.BytesIO()
+                    q_im.save(q_buf, format="PNG", optimize=True, compress_level=9)
+                    q_data = q_buf.getvalue()
+                    last_data = q_data
+                    if len(q_data) <= target_bytes:
+                        return q_data, work
+                except Exception:
+                    pass
+        new_w = max(48, int(work.width * 0.84))
+        new_h = max(48, int(work.height * 0.84))
         if new_w == work.width and new_h == work.height:
             break
         work = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    return _encode_image_bytes(work, fmt), work
+    return last_data or _encode_image_bytes(work, fmt), work
 
 
 def _pages_to_pdf_bytes(pages: list[Image.Image], jpeg_quality: int = 85) -> bytes:
-    """Pack pages as JPEG-encoded streams inside a clean PDF via Pillow."""
-    compressed_pages: list[Image.Image] = []
+    """Pack pages cleanly as JPEG DCTDecode streams inside a compact PDF."""
+    objs: list[bytes] = []
+    kids: list[str] = []
+    next_id = 3
+    dpi = 150.0
     for pg in pages:
+        rgb = _flatten_rgb(pg)
         jbuf = io.BytesIO()
-        _flatten_rgb(pg).save(jbuf, format="JPEG", quality=jpeg_quality, optimize=True)
-        jbuf.seek(0)
-        with Image.open(jbuf) as jim:
-            compressed_pages.append(jim.copy())
-
-    out = io.BytesIO()
-    first, rest = compressed_pages[0], compressed_pages[1:]
-    first.save(out, format="PDF", save_all=True, append_images=rest, resolution=150.0)
-    return out.getvalue()
+        rgb.save(jbuf, format="JPEG", quality=max(5, min(95, int(jpeg_quality))), optimize=True)
+        jpg = jbuf.getvalue()
+        w_pt = round(rgb.width * 72.0 / dpi, 2)
+        h_pt = round(rgb.height * 72.0 / dpi, 2)
+        pid, iid, cid = next_id, next_id + 1, next_id + 2
+        next_id += 3
+        kids.append(f"{pid} 0 R")
+        cmd = f"q {w_pt} 0 0 {h_pt} 0 0 cm /Im0 Do Q\n".encode("ascii")
+        objs.append(
+            f"{pid} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt} {h_pt}] "
+            f"/Resources << /XObject << /Im0 {iid} 0 R >> >> /Contents {cid} 0 R >>\nendobj\n".encode("ascii")
+        )
+        objs.append(
+            f"{iid} 0 obj\n<< /Type /XObject /Subtype /Image /Width {rgb.width} /Height {rgb.height} "
+            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jpg)} >>\nstream\n".encode("ascii")
+            + jpg
+            + b"\nendstream\nendobj\n"
+        )
+        objs.append(
+            f"{cid} 0 obj\n<< /Length {len(cmd)} >>\nstream\n".encode("ascii")
+            + cmd
+            + b"endstream\nendobj\n"
+        )
+    header = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        f"2 0 obj\n<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>\nendobj\n".encode("ascii"),
+    ]
+    all_objs = header + objs
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offs = [0]
+    for o in all_objs:
+        offs.append(len(out))
+        out.extend(o)
+    xr = len(out)
+    out.extend(f"xref\n0 {len(all_objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offs[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(all_objs) + 1} /Root 1 0 R >>\nstartxref\n{xr}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
 
 
 def _fit_pdf_pages_to_kb(pages: list[Image.Image], target_bytes: int) -> Tuple[bytes, int, int]:

@@ -128,7 +128,7 @@ export function renderCr80Card(container, cust) {
   const info = document.createElement("div");
   info.style.minWidth = "0";
   const nm = document.createElement("div");
-  nm.style.fontSize = "1.14rem";
+  nm.style.fontSize = "1.06rem";
   nm.style.fontWeight = "700";
   nm.style.whiteSpace = "nowrap";
   nm.style.overflow = "hidden";
@@ -136,15 +136,45 @@ export function renderCr80Card(container, cust) {
   nm.textContent = cust.full_name || "Customer";
   const uid = document.createElement("div");
   uid.className = "mono";
-  uid.style.fontSize = "0.82rem";
+  uid.style.fontSize = "0.78rem";
   uid.style.color = "#7dd3fc";
   uid.textContent = cust.user_id || "CUST-ID";
-  const ph = document.createElement("div");
-  ph.style.fontSize = "0.75rem";
-  ph.style.color = "#cbd5e1";
-  ph.style.marginTop = "2px";
-  ph.textContent = cust.phone || "—";
-  info.append(nm, uid, ph);
+  info.append(nm, uid);
+
+  let father = String(cust.father_name || "").trim();
+  let mother = String(cust.mother_name || "").trim();
+  for (const cf of cust.custom_fields || []) {
+    const ck = String(cf?.key || "").trim().toLowerCase();
+    const cv = String(cf?.value || "").trim();
+    if (!cv) continue;
+    if (!father && (ck.includes("father") || ck.includes("s/o") || ck.includes("d/o"))) father = cv;
+    else if (!mother && ck.includes("mother")) mother = cv;
+  }
+
+  const cardRows = {
+    father_name: father ? `Father: ${father}` : "",
+    mother_name: mother ? `Mother: ${mother}` : "",
+    phone: cust.phone ? String(cust.phone) : "",
+    email: cust.email ? String(cust.email) : "",
+  };
+  const defOrder = ["father_name", "mother_name", "phone", "email"];
+  const prefOrder = Array.isArray(cust.profile_order) ? cust.profile_order : [];
+  const frontOrder = [...prefOrder.filter((k) => k in cardRows), ...defOrder.filter((k) => !prefOrder.includes(k))];
+  let added = 0;
+  for (const fk of frontOrder) {
+    const txt = cardRows[fk];
+    if (!txt || added >= 3) continue;
+    const rowEl = document.createElement("div");
+    rowEl.style.fontSize = "0.71rem";
+    rowEl.style.color = fk === "phone" ? "#e2e8f0" : "#cbd5e1";
+    rowEl.style.marginTop = "2px";
+    rowEl.style.whiteSpace = "nowrap";
+    rowEl.style.overflow = "hidden";
+    rowEl.style.textOverflow = "ellipsis";
+    rowEl.textContent = txt;
+    info.appendChild(rowEl);
+    added += 1;
+  }
   mid.append(photoWrap, info);
 
   const bot = document.createElement("div");
@@ -260,14 +290,40 @@ export async function downloadCr80Png(cust) {
 
   const tx = 255;
   ctx.fillStyle = "#ffffff";
-  ctx.font = "bold 40px Plus Jakarta Sans, sans-serif";
-  ctx.fillText(String(cust.full_name || "Customer").slice(0, 26), tx, 195);
+  ctx.font = "bold 38px Plus Jakarta Sans, sans-serif";
+  ctx.fillText(String(cust.full_name || "Customer").slice(0, 26), tx, 180);
   ctx.fillStyle = "#7dd3fc";
-  ctx.font = "bold 28px JetBrains Mono, monospace";
-  ctx.fillText(cust.user_id || "CUST-ID", tx, 244);
+  ctx.font = "bold 26px JetBrains Mono, monospace";
+  ctx.fillText(cust.user_id || "CUST-ID", tx, 224);
+
+  let fatherPng = String(cust.father_name || "").trim();
+  let motherPng = String(cust.mother_name || "").trim();
+  for (const cf of cust.custom_fields || []) {
+    const ck = String(cf?.key || "").trim().toLowerCase();
+    const cv = String(cf?.value || "").trim();
+    if (!cv) continue;
+    if (!fatherPng && (ck.includes("father") || ck.includes("s/o") || ck.includes("d/o"))) fatherPng = cv;
+    else if (!motherPng && ck.includes("mother")) motherPng = cv;
+  }
   ctx.fillStyle = "#cbd5e1";
-  ctx.font = "24px Plus Jakarta Sans, sans-serif";
-  ctx.fillText(cust.phone || "—", tx, 290);
+  ctx.font = "23px Plus Jakarta Sans, sans-serif";
+  let yLine = 266;
+  if (fatherPng) {
+    ctx.fillText(`Father: ${fatherPng}`.slice(0, 38), tx, yLine);
+    yLine += 34;
+  }
+  if (motherPng) {
+    ctx.fillText(`Mother: ${motherPng}`.slice(0, 38), tx, yLine);
+    yLine += 34;
+  }
+  ctx.fillStyle = "#f1f5f9";
+  ctx.fillText(cust.phone || "—", tx, yLine);
+  yLine += 34;
+  if (cust.email && yLine < 470) {
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(String(cust.email).slice(0, 42), tx, yLine);
+  }
+  ctx.fillStyle = "#cbd5e1";
   ctx.fillText(`DOB: ${cust.dob || "—"}   |   BLOOD: ${cust.blood_group || "O+"}`, 48, 576);
   ctx.strokeStyle = "rgba(255,255,255,0.28)";
   ctx.lineWidth = 4;

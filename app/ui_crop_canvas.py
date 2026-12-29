@@ -110,6 +110,22 @@ class CropCanvasWidget(QWidget):
         self.cropChanged.emit(None)
         self.update()
 
+    def set_crop_norm(self, box: Tuple[float, float, float, float] | None) -> None:
+        if box is None:
+            self.clear_crop()
+            return
+        x1, y1, x2, y2 = box
+        nx1 = max(0.0, min(0.95, float(x1)))
+        ny1 = max(0.0, min(0.95, float(y1)))
+        nx2 = max(nx1 + 0.02, min(1.0, float(x2)))
+        ny2 = max(ny1 + 0.02, min(1.0, float(y2)))
+        if nx1 <= 0.001 and ny1 <= 0.001 and nx2 >= 0.999 and ny2 >= 0.999:
+            self._crop_norm = None
+        else:
+            self._crop_norm = (nx1, ny1, nx2, ny2)
+        self.cropChanged.emit(self._crop_norm)
+        self.update()
+
     def crop_norm(self) -> Tuple[float, float, float, float] | None:
         return self._crop_norm
 
@@ -157,7 +173,7 @@ class CropCanvasWidget(QWidget):
             return
         self._img_rect = self._compute_image_rect()
         pt = event.position()
-        if not self._img_rect.contains(pt):
+        if not self._img_rect.adjusted(-18, -18, 18, 18).contains(pt):
             return
 
         if self._mode == MODE_CORNERS:
@@ -288,8 +304,12 @@ class CropCanvasWidget(QWidget):
                 painter.setBrush(QColor("#38BDF8"))
                 painter.setPen(QPen(QColor("#0F172A"), 2))
                 painter.drawEllipse(wp, 8.0, 8.0)
+                badge_rect = QRectF(wp.x() + 9, wp.y() - 18, 28, 17)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(15, 23, 42, 215))
+                painter.drawRoundedRect(badge_rect, 4.0, 4.0)
                 painter.setPen(QColor("#FDE68A"))
-                painter.drawText(QPointF(wp.x() + 10, wp.y() - 6), labels[idx])
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, labels[idx])
             # 4x circular magnifier loupe while dragging a corner
             dc = self._active_corner
             if 0 <= dc < len(self._corners) and self._pixmap and not self._pixmap.isNull():

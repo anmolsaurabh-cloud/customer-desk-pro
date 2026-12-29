@@ -137,9 +137,12 @@ class LocalVaultCache(context: Context) {
         sealFile(previewFile(docUid, page), bytes, "prev:${safeKey(docUid)}:$page")
     }
 
-    fun getDocOrFetch(docUid: String, api: PortalApiClient): ByteArray {
-        getDocOrNull(docUid)?.let { return it }
-        val fresh = api.downloadDocumentBytes(docUid)
+    fun getDocOrFetch(docUid: String, api: PortalApiClient, onProgress: ((Int) -> Unit)? = null): ByteArray {
+        getDocOrNull(docUid)?.let {
+            onProgress?.invoke(100)
+            return it
+        }
+        val fresh = api.downloadDocumentBytes(docUid, onProgress = onProgress)
         putDoc(docUid, fresh)
         return fresh
     }

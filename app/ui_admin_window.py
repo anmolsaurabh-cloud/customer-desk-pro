@@ -9,6 +9,7 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import html
 from pathlib import Path
 
@@ -25,12 +26,15 @@ try:
     from ui_customer_window import CustomerPortalWindow
     from ui_icons import svg_icon
     from ui_theme import (
+        CircularProgressBadge,
         FROST_THEMES,
         FlowLayout,
         GlowCard,
         apply_app_theme,
+        load_saved_theme_id,
         paint_aurora_backdrop,
         show_frosted_toast,
+        theme_tokens,
         try_apply_win_acrylic,
     )
 except ImportError:
@@ -46,12 +50,15 @@ except ImportError:
     from app.ui_customer_window import CustomerPortalWindow  # type: ignore[no-redef]
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
     from app.ui_theme import (  # type: ignore[no-redef]
+        CircularProgressBadge,
         FROST_THEMES,
         FlowLayout,
         GlowCard,
         apply_app_theme,
+        load_saved_theme_id,
         paint_aurora_backdrop,
         show_frosted_toast,
+        theme_tokens,
         try_apply_win_acrylic,
     )
 
@@ -71,6 +78,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -126,7 +134,7 @@ class AdminPortalWindow(QDialog):
         self._sync_timer.start()
         self._refresh_gen = 0
         self._had_cache = False
-        self._theme_mode = apply_app_theme("frost-obsidian")
+        self._theme_mode = apply_app_theme(load_saved_theme_id())
         try_apply_win_acrylic(self)
         self.legacy_db_path: Path | None = find_default_legacy_db()
         self.legacy_customers: list[dict] = []
@@ -151,31 +159,28 @@ class AdminPortalWindow(QDialog):
         hdr_top = QHBoxLayout()
         hdr_top.setContentsMargins(0, 0, 0, 0)
         hdr_top.setSpacing(8)
-        title = QLabel(
-            f"<b style='font-size:15px'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
-            f" &nbsp; <span style='color:#7DD3FC'>v4.1.0</span>"
-        )
-        title.setStyleSheet("border:none;background:transparent;")
-        hdr_top.addWidget(title)
+        self.hdr_title = QLabel("")
+        self.hdr_title.setStyleSheet("border:none;background:transparent;")
+        hdr_top.addWidget(self.hdr_title)
 
         self.sync_status_lbl = QLabel("Ready")
-        self.sync_status_lbl.setStyleSheet("color:#7dd3fc;font-size:12px;padding:0 10px;border:none;background:transparent;")
+        self.sync_status_lbl.setStyleSheet(f"color:{theme_tokens(self._theme_mode)['accent']};font-size:12px;padding:0 10px;border:none;background:transparent;")
         hdr_top.addWidget(self.sync_status_lbl, 1)
         hdr_col.addLayout(hdr_top)
 
         hdr = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
-        self.btn_theme = QPushButton("Theme")
-        self.btn_theme.setIcon(svg_icon("palette", "#38BDF8", 16))
+        self.btn_theme = QPushButton(FROST_THEMES[self._theme_mode]["label"])
+        self.btn_theme.setIcon(svg_icon("palette", theme_tokens(self._theme_mode)["accent"], 16))
         self.btn_theme.clicked.connect(self._toggle_theme)
         btn_upd = QPushButton("Updates")
-        btn_upd.setIcon(svg_icon("download", "#38BDF8", 16))
+        btn_upd.setIcon(svg_icon("download", theme_tokens(self._theme_mode)["accent"], 16))
         btn_upd.clicked.connect(lambda: CloudAndUpdaterDialog(self, default_portal_url=self.base_url).exec())
         btn_ref = QPushButton("Sync")
         btn_ref.setIcon(svg_icon("refresh", "#FFFFFF", 16))
         btn_ref.setProperty("accent", "cyan")
         btn_ref.clicked.connect(lambda _c=False: self.refresh_all(silent=False))
         btn_out = QPushButton("Sign Out")
-        btn_out.setIcon(svg_icon("logout", "#FB7185", 16))
+        btn_out.setIcon(svg_icon("logout", theme_tokens(self._theme_mode)["danger_fg"], 16))
         btn_out.setProperty("accent", "danger")
         btn_out.clicked.connect(self._handle_sign_out)
 
@@ -187,10 +192,6 @@ class AdminPortalWindow(QDialog):
         self.warn_banner = QLabel("")
         self.warn_banner.setWordWrap(True)
         self.warn_banner.setVisible(False)
-        self.warn_banner.setStyleSheet(
-            "background:rgba(251,191,36,0.14); border:1px solid #F59E0B; border-radius:10px; "
-            "color:#FDE68A; padding:8px 12px; font-size:12px;"
-        )
         root.addWidget(self.warn_banner)
 
         tabs = QTabWidget()
@@ -203,31 +204,27 @@ class AdminPortalWindow(QDialog):
         self.cust_search.textChanged.connect(self._render_customers)
         cl.addWidget(self.cust_search)
         self.cust_list = QListWidget()
-        self.cust_list.setStyleSheet(
-            "QListWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
-            "QListWidget::item { padding:4px; border-radius:10px; margin-bottom:4px; }"
-            "QListWidget::item:selected { background:#1d4ed8; }"
-        )
         self.cust_list.itemDoubleClicked.connect(
             lambda _it: self.open_vault_direct() if self.is_owner else self.unlock_customer()
         )
         cl.addWidget(self.cust_list, 1)
         c_btns = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
+        b_adm_up = QPushButton("+ Upload Docs (Multi)"); b_adm_up.setProperty("accent", "primary"); b_adm_up.clicked.connect(self.upload_docs_for_customer)
         if self.is_owner:
             b_new = QPushButton("+ New Customer"); b_new.setProperty("accent", "emerald"); b_new.clicked.connect(self.new_customer)
-            b_edit = QPushButton("Edit / Assign Username & PW"); b_edit.setProperty("accent", "primary"); b_edit.clicked.connect(self.edit_customer)
+            b_edit = QPushButton("Edit / Assign Username && PW"); b_edit.setProperty("accent", "primary"); b_edit.clicked.connect(self.edit_customer)
             b_open = QPushButton("Open Vault (Direct)"); b_open.setProperty("accent", "cyan"); b_open.clicked.connect(self.open_vault_direct)
             b_del = QPushButton("Trash"); b_del.setProperty("accent", "danger"); b_del.clicked.connect(self.delete_customer)
             b_trash = QPushButton("Trash / Recover"); b_trash.clicked.connect(self.open_trash_dialog)
             b_adm = QPushButton("Manage Admins"); b_adm.clicked.connect(self.open_manage_admins)
-            for b in (b_new, b_edit, b_open, b_del, b_trash, b_adm):
+            for b in (b_new, b_edit, b_open, b_adm_up, b_del, b_trash, b_adm):
                 c_btns.addWidget(b)
         else:
             b_new1 = QPushButton("+ New Customer"); b_new1.setProperty("accent", "emerald"); b_new1.clicked.connect(self.new_customer)
             b_unlock = QPushButton("Unlock Vault (Password)"); b_unlock.setProperty("accent", "cyan"); b_unlock.clicked.connect(self.unlock_customer)
             b_del = QPushButton("Trash"); b_del.setProperty("accent", "danger"); b_del.clicked.connect(self.delete_customer)
             b_trash = QPushButton("Trash / Recover"); b_trash.clicked.connect(self.open_trash_dialog)
-            for b in (b_new1, b_unlock, b_del, b_trash):
+            for b in (b_new1, b_unlock, b_adm_up, b_del, b_trash):
                 c_btns.addWidget(b)
         cl.addLayout(c_btns)
         tabs.addTab(cust_tab, "Customers")
@@ -247,13 +244,13 @@ class AdminPortalWindow(QDialog):
         t_btns.addWidget(b_add_t)
         t_btns.addWidget(b_done_t)
         tl.addLayout(t_btns)
-        tabs.addTab(task_tab, "Tasks & Calendar")
+        tabs.addTab(task_tab, "Tasks && Calendar")
 
         # ── Tab 3: Payments & History ───────────────────────────────────────
         pay_tab = QWidget()
         pl = QVBoxLayout(pay_tab)
         self.pay_total_lbl = QLabel("Total Collection: ₹0.00")
-        self.pay_total_lbl.setStyleSheet("font-size:15px;font-weight:bold;color:#34d399;")
+        self.pay_total_lbl.setStyleSheet("font-size:15px;font-weight:bold;color:#10B981;")
         pl.addWidget(self.pay_total_lbl)
         self.pay_list = QListWidget()
         pl.addWidget(self.pay_list, 1)
@@ -261,18 +258,15 @@ class AdminPortalWindow(QDialog):
         b_add_p.setProperty("accent", "emerald")
         b_add_p.clicked.connect(self.add_payment)
         pl.addWidget(b_add_p)
-        tabs.addTab(pay_tab, "Payments & History")
+        tabs.addTab(pay_tab, "Payments && History")
 
         # ── Tab 4: Categories & Sub-Categories (ADMIN-2 ONLY) ───────────────
         if self.is_owner:
             cat_tab = QWidget()
             cat_lay = QVBoxLayout(cat_tab)
-            cat_hdr = QLabel(
-                "<b>Categories &amp; Sub-Categories</b><br>"
-                "<span style='color:#94A3B8;font-size:12px'>Manage global categories and sub-categories across vaults.</span>"
-            )
-            cat_hdr.setWordWrap(True)
-            cat_lay.addWidget(cat_hdr)
+            self._cat_hdr_lbl = QLabel("")
+            self._cat_hdr_lbl.setWordWrap(True)
+            cat_lay.addWidget(self._cat_hdr_lbl)
 
             g_row = QHBoxLayout()
             self.ed_adm_cat = QLineEdit()
@@ -313,7 +307,7 @@ class AdminPortalWindow(QDialog):
         ol = QVBoxLayout(old_tab)
         db_hdr = FlowLayout(margin=0, h_spacing=6, v_spacing=6)
         self.legacy_db_lbl = QLabel(f"Local DB: {self.legacy_db_path or 'Not detected'}")
-        self.legacy_db_lbl.setStyleSheet("color:#94a3b8;font-size:12px;")
+        self.legacy_db_lbl.setStyleSheet(f"color:{theme_tokens(self._theme_mode)['muted']};font-size:12px;")
         db_hdr.addWidget(self.legacy_db_lbl)
         b_pick_db = QPushButton("Choose .db File...")
         b_pick_db.clicked.connect(self.choose_legacy_db)
@@ -335,17 +329,9 @@ class AdminPortalWindow(QDialog):
         self.legacy_live_banner = QLabel(
             "Select an old customer and click 'Assign ID / Password' — popup closes immediately while files back up in background."
         )
-        self.legacy_live_banner.setStyleSheet(
-            "color:#7dd3fc;background:#0b1222;border:1px solid #1e2d4a;border-radius:8px;padding:7px 10px;font-size:12px;"
-        )
         ol.addWidget(self.legacy_live_banner)
 
         self.legacy_list = QListWidget()
-        self.legacy_list.setStyleSheet(
-            "QListWidget { background:#0e1628; border:1px solid #1e2d4a; border-radius:12px; padding:6px; }"
-            "QListWidget::item { padding:4px; border-radius:10px; margin-bottom:4px; }"
-            "QListWidget::item:selected { background:#1d4ed8; }"
-        )
         self.legacy_list.itemDoubleClicked.connect(lambda _it: self.assign_and_sync_legacy_customer())
         ol.addWidget(self.legacy_list, 1)
 
@@ -361,6 +347,7 @@ class AdminPortalWindow(QDialog):
         self.legacy_tab_idx = tabs.addTab(old_tab, "Old Local Customers")
 
         root.addWidget(tabs, 1)
+        self._apply_theme_colors()
         self._load_cached_first()
         self._refresh_legacy_customers()
         self.refresh_all(silent=True)
@@ -370,12 +357,49 @@ class AdminPortalWindow(QDialog):
         paint_aurora_backdrop(self, p, self._theme_mode)
         p.end()
 
+    def _apply_theme_colors(self) -> None:
+        t = theme_tokens(self._theme_mode)
+        is_dark = bool(t.get("dark", True))
+        self.btn_theme.setText(t["label"])
+        self.btn_theme.setIcon(svg_icon("palette", t["accent"], 16))
+        self.hdr_title.setText(
+            f"<b style='font-size:15px;color:{t['text']}'>{html.escape(str(self.admin_info.get('display_name', self.admin_id)))}</b>"
+            f" &nbsp; <span style='color:{t['accent']}'>v4.2.0</span>"
+        )
+        warn_fg = "#FDE68A" if is_dark else "#92400E"
+        warn_bg = "rgba(251,191,36,0.14)" if is_dark else "rgba(245,158,11,0.14)"
+        self.warn_banner.setStyleSheet(
+            f"background:{warn_bg}; border:1px solid #F59E0B; border-radius:10px; "
+            f"color:{warn_fg}; padding:8px 12px; font-size:12px;"
+        )
+        list_qss = (
+            f"QListWidget {{ background:{t['tile']}; border:1px solid {t['border']}; border-radius:12px; padding:6px; }}"
+            "QListWidget::item { padding:4px; border-radius:10px; margin-bottom:4px; }"
+            f"QListWidget::item:selected {{ background:{t['sel_bg']}; color:{t['sel_fg']}; }}"
+        )
+        self.cust_list.setStyleSheet(list_qss)
+        self.legacy_list.setStyleSheet(list_qss)
+        self.legacy_db_lbl.setStyleSheet(f"color:{t['muted']};font-size:12px;")
+        self.legacy_live_banner.setStyleSheet(
+            f"color:{t['accent']};background:{t['tile']};border:1px solid {t['border']};border-radius:8px;padding:7px 10px;font-size:12px;"
+        )
+        if hasattr(self, "_cat_hdr_lbl"):
+            self._cat_hdr_lbl.setText(
+                f"<b>Categories &amp; Sub-Categories</b><br>"
+                f"<span style='color:{t['muted']};font-size:12px'>Manage global categories and sub-categories across vaults.</span>"
+            )
+        if self.customers:
+            self._render_customers()
+        if self.legacy_customers:
+            self._render_legacy_customers()
+
     def _toggle_theme(self) -> None:
         keys = list(FROST_THEMES.keys())
         idx = (keys.index(self._theme_mode) + 1) % len(keys) if self._theme_mode in keys else 0
         self._theme_mode = apply_app_theme(keys[idx])
-        self.btn_theme.setText(FROST_THEMES[self._theme_mode]["label"])
+        self._apply_theme_colors()
         self.update()
+        show_frosted_toast(self, f"Theme: {FROST_THEMES[self._theme_mode]['label']}", "info")
 
     def _handle_sign_out(self) -> None:
         try:
@@ -671,46 +695,49 @@ class AdminPortalWindow(QDialog):
         )
 
         is_pending = False
+        t = theme_tokens(self._theme_mode)
+        ok_col = "#10B981"
+        ok_sub = "#059669" if not t.get("dark", True) else "#a7f3d0"
         if live and live.get("state") in ("assigned", "syncing"):
             uid_s = esc(str(live.get("uid", old_uid)))
             d_done = int(live.get("docs_done", 0))
             d_tot = int(live.get("docs_total", docs_n))
             msg = esc(str(live.get("text", f"Backing up {d_done}/{d_tot} files...")))
             status_html = (
-                f"<span style='color:#38bdf8;font-weight:bold'>ASSIGNED ✓ [{uid_s}]</span>"
-                f" &nbsp; <span style='color:#fbbf24;font-weight:bold'>⏳ Files Backed Up: {d_done}/{d_tot}</span>"
+                f"<span style='color:{t['accent']};font-weight:bold'>ASSIGNED ✓ [{uid_s}]</span>"
+                f" &nbsp; <span style='color:#D97706;font-weight:bold'>⏳ Files Backed Up: {d_done}/{d_tot}</span>"
             )
             sub_line = f"{msg}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
         elif live and live.get("state") == "error":
             is_pending = True
-            status_html = f"<span style='color:#fb7185;font-weight:bold'>SYNC FAILED — {esc(str(live.get('error', 'Retry')))}</span>"
+            status_html = f"<span style='color:{t['danger_fg']};font-weight:bold'>SYNC FAILED — {esc(str(live.get('error', 'Retry')))}</span>"
             sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Click to retry"
         elif migrated:
             d_done = int(migrated.get("docs_uploaded", 0))
             d_tot = int(migrated.get("docs_total", docs_n))
             uid_s = esc(str(migrated.get("cloud_user_id") or matched_cloud or old_uid))
             status_html = (
-                f"<span style='color:#34d399;font-weight:bold'>ASSIGNED &amp; BACKED UP ✓ [{uid_s}]</span>"
-                f" &nbsp; <span style='color:#a7f3d0;font-weight:bold'>📦 Files: {d_done}/{d_tot} Synced</span>"
+                f"<span style='color:{ok_col};font-weight:bold'>ASSIGNED &amp; BACKED UP ✓ [{uid_s}]</span>"
+                f" &nbsp; <span style='color:{ok_sub};font-weight:bold'>📦 Files: {d_done}/{d_tot} Synced</span>"
             )
             sub_line = (
                 f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  "
                 f"Tasks: {migrated.get('tasks_synced', tasks_n)}  •  Payments: {migrated.get('pays_synced', pays_n)}  •  Cloud ✓"
             )
         elif matched_cloud:
-            status_html = f"<span style='color:#34d399;font-weight:bold'>ASSIGNED ✓ [{esc(matched_cloud)}]</span>"
+            status_html = f"<span style='color:{ok_col};font-weight:bold'>ASSIGNED ✓ [{esc(matched_cloud)}]</span>"
             sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
         else:
             is_pending = True
-            status_html = "<span style='color:#fbbf24;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
+            status_html = "<span style='color:#D97706;font-weight:bold'>PENDING ID &amp; CLOUD SYNC</span>"
             sub_line = f"{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  Docs: {docs_n}  •  Tasks: {tasks_n}  •  Payments: {pays_n}"
 
         h = (
             f"<div style='line-height:1.48'>"
-            f"<b style='color:#f8fafc;font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
-            f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[Old: {esc(old_uid)}]</span>"
+            f"<b style='color:{t['text']};font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
+            f" &nbsp; <span style='color:{t['accent']};font-size:11px'>[Old: {esc(old_uid)}]</span>"
             f" &nbsp;&nbsp; {status_html}<br>"
-            f"<span style='color:#cbd5e1;font-size:11px'>{sub_line}</span>"
+            f"<span style='color:{t['muted']};font-size:11px'>{sub_line}</span>"
             f"</div>"
         )
         return h, matched_cloud, is_pending
@@ -764,9 +791,10 @@ class AdminPortalWindow(QDialog):
             item_data["_synced_cloud_uid"] = matched_cloud
             self.filtered_legacy.append(item_data)
 
+            t = theme_tokens(self._theme_mode)
             it = QListWidgetItem(self.legacy_list)
             card = QLabel(tile_html)
-            card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
+            card.setStyleSheet(f"background:{t['tile']}; border:1px solid {t['border']}; border-radius:10px; padding:10px 14px;")
             card.setMinimumHeight(64)
             sh = card.sizeHint()
             sh.setHeight(max(68, sh.height() + 12))
@@ -978,16 +1006,17 @@ class AdminPortalWindow(QDialog):
         ]
         self.cust_list.clear()
         esc = html.escape
+        t = theme_tokens(self._theme_mode)
         for c in self.filtered_customers:
             it = QListWidgetItem(self.cust_list)
             card = QLabel(
                 f"<div style='line-height:1.45'>"
-                f"<b style='color:#f8fafc;font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
-                f" &nbsp; <span style='color:#7dd3fc;font-size:11px'>[{esc(str(c.get('user_id', '')))}]</span><br>"
-                f"<span style='color:#94a3b8;font-size:11px'>{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  {c.get('doc_count', 0)} docs</span>"
+                f"<b style='color:{t['text']};font-size:13px'>{esc(str(c.get('full_name', '')))}</b>"
+                f" &nbsp; <span style='color:{t['accent']};font-size:11px'>[{esc(str(c.get('user_id', '')))}]</span><br>"
+                f"<span style='color:{t['muted']};font-size:11px'>{esc(str(c.get('phone', 'No phone') or 'No phone'))}  •  {c.get('doc_count', 0)} docs</span>"
                 f"</div>"
             )
-            card.setStyleSheet("background:#111c33; border:1px solid #24365a; border-radius:10px; padding:10px 14px;")
+            card.setStyleSheet(f"background:{t['tile']}; border:1px solid {t['border']}; border-radius:10px; padding:10px 14px;")
             card.setMinimumHeight(62)
             sh = card.sizeHint()
             sh.setHeight(max(66, sh.height() + 12))
@@ -1024,6 +1053,8 @@ class AdminPortalWindow(QDialog):
             def _ok(res: dict) -> None:
                 dlg.accept()
                 CustomerPortalWindow(self.base_url, res["token"], res["customer"], self, embedded_admin=True).exec()
+                self._theme_mode = apply_app_theme(load_saved_theme_id(), persist=False)
+                self._apply_theme_colors()
 
             def _err(msg: str) -> None:
                 btn.setEnabled(True)
@@ -1044,12 +1075,130 @@ class AdminPortalWindow(QDialog):
         def _ok(res: dict) -> None:
             self.sync_status_lbl.setText(f"⚡ Synced ({len(self.customers)} customers)")
             CustomerPortalWindow(self.base_url, res["token"], res["customer"], self, embedded_admin=True).exec()
+            self._theme_mode = apply_app_theme(load_saved_theme_id(), persist=False)
+            self._apply_theme_colors()
 
         def _err(msg: str) -> None:
             self.sync_status_lbl.setText("Error")
             QMessageBox.warning(self, "Error", msg)
 
         run_bg(self, lambda: self._api("POST", "/api/admin/impersonate", {"customer_id": cust["id"]}), _ok, _err)
+
+    def upload_docs_for_customer(self) -> None:
+        cust = self._selected_customer()
+        if not cust:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            f"Upload Documents for {cust.get('full_name', '')}",
+            "",
+            "Documents (*.pdf *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.txt)",
+        )
+        if not paths:
+            return
+        files = [Path(p) for p in paths if Path(p).is_file()]
+        if not files:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Upload {len(files)} Document(s) — {cust.get('user_id', '')}")
+        dlg.setMinimumWidth(420)
+        form = QFormLayout(dlg)
+        lbl_f = QLabel(f"{len(files)} file(s): " + ", ".join(p.name for p in files[:4]) + (f" (+{len(files)-4})" if len(files) > 4 else ""))
+        lbl_f.setWordWrap(True)
+        ed_prefix = QLineEdit()
+        if len(files) == 1:
+            ed_prefix.setText(files[0].stem)
+        else:
+            ed_prefix.setPlaceholderText("Optional title prefix (blank = use filenames)")
+        cb_cat = QComboBox()
+        cb_cat.addItems(self.categories or ["General"])
+        if "General" in self.categories:
+            cb_cat.setCurrentText("General")
+        cb_sub = QComboBox()
+
+        def _sync_subs(c_name: str) -> None:
+            cb_sub.clear()
+            cb_sub.addItem("— Optional —", "")
+            for s in (self.sub_categories or {}).get(c_name, []):
+                cb_sub.addItem(s, s)
+
+        cb_cat.currentTextChanged.connect(_sync_subs)
+        _sync_subs(cb_cat.currentText())
+        pbar = QProgressBar(); pbar.setVisible(False)
+        ring_adm = CircularProgressBadge(38, dlg)
+        ring_adm.setVisible(False)
+        prog_row = QHBoxLayout()
+        prog_row.addWidget(ring_adm)
+        prog_row.addWidget(pbar, 1)
+        ring_adm.progressPosted.connect(lambda p, _s: pbar.setValue(p))
+        btn = QPushButton(f"Upload {len(files)} File(s)")
+        btn.setProperty("accent", "emerald")
+        form.addRow("Files:", lbl_f)
+        form.addRow("Title:" if len(files) == 1 else "Prefix:", ed_prefix)
+        form.addRow("Category:", cb_cat)
+        form.addRow("Sub-Category:", cb_sub)
+        form.addRow("", prog_row)
+        form.addRow("", btn)
+
+        def _go() -> None:
+            oversized = [f.name for f in files if f.stat().st_size > 25 * 1024 * 1024]
+            if oversized:
+                QMessageBox.warning(dlg, "File Too Large", "Under 25 MB required:\n" + "\n".join(oversized[:6]))
+                return
+            btn.setEnabled(False)
+            pbar.setRange(0, 100)
+            pbar.setValue(0)
+            pbar.setVisible(True)
+            ring_adm.set_progress(0, "Starting...")
+            ring_adm.setVisible(True)
+            cat_n = cb_cat.currentText() or "General"
+            sub_n = str(cb_sub.currentData() or "")
+            pref = ed_prefix.text().strip()
+
+            def _work() -> dict:
+                ok_n = 0
+                errs: list[str] = []
+                tot_f = max(1, len(files))
+                for idx_f, fp in enumerate(files, start=1):
+                    try:
+                        raw = fp.read_bytes()
+                        title = (pref or fp.stem) if len(files) == 1 else (f"{pref} — {fp.stem}" if pref else fp.stem)
+                        self._api(
+                            "POST",
+                            f"/api/admin/customers/{cust['id']}/upload",
+                            {
+                                "filename": fp.name,
+                                "title": title,
+                                "category": cat_n,
+                                "sub_category": sub_n,
+                                "content_base64": base64.b64encode(raw).decode("ascii"),
+                            },
+                            timeout=90.0,
+                        )
+                        ok_n += 1
+                        ring_adm.post_progress(int(idx_f * 100 / tot_f), f"{idx_f}/{tot_f}")
+                    except Exception as exc:
+                        errs.append(f"{fp.name}: {exc}")
+                return {"ok": ok_n, "errors": errs}
+
+            def _done(res: dict) -> None:
+                ring_adm.set_progress(100, "Done")
+                pbar.setValue(100)
+                errs = res.get("errors") or []
+                if errs:
+                    btn.setEnabled(True)
+                    QMessageBox.warning(dlg, "Partial Upload", f"Uploaded {res['ok']}, failed {len(errs)}:\n" + "\n".join(errs[:5]))
+                    if res["ok"]:
+                        self.refresh_all(silent=True)
+                    return
+                dlg.accept()
+                show_frosted_toast(self, f"Uploaded {res['ok']} doc(s) for {cust.get('user_id', '')}", "ok")
+                self.refresh_all(silent=True)
+
+            run_bg(self, _work, _done, lambda m: (btn.setEnabled(True), QMessageBox.warning(dlg, "Upload Failed", m)))
+
+        btn.clicked.connect(_go)
+        dlg.exec()
 
     def open_manage_admins(self) -> None:
         dlg = QDialog(self)
@@ -1187,14 +1336,16 @@ class AdminPortalWindow(QDialog):
     def new_customer(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Create New Customer")
-        dlg.setMinimumWidth(420)
+        dlg.setMinimumWidth(440)
         form = QFormLayout(dlg)
-        u, n, ph, em, addr, dob, bg, pw = (QLineEdit() for _ in range(8))
+        u, n, fn, mn, ph, em, addr, dob, bg, pw = (QLineEdit() for _ in range(10))
         dob.setPlaceholderText("YYYY-MM-DD")
         pw.setEchoMode(QLineEdit.Password)
         pw.setPlaceholderText("Min 8 chars (letters + numbers)")
         form.addRow("Assign User ID:", u)
         form.addRow("Full Name *:", n)
+        form.addRow("Father's Name:", fn)
+        form.addRow("Mother's Name:", mn)
         form.addRow("Mobile:", ph)
         form.addRow("DOB:", dob)
         form.addRow("Email:", em)
@@ -1209,6 +1360,8 @@ class AdminPortalWindow(QDialog):
             payload = {
                 "user_id": u.text().strip(),
                 "full_name": n.text().strip(),
+                "father_name": fn.text().strip(),
+                "mother_name": mn.text().strip(),
                 "phone": ph.text().strip(),
                 "dob": dob.text().strip(),
                 "email": em.text().strip(),
@@ -1233,10 +1386,12 @@ class AdminPortalWindow(QDialog):
             return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Edit / Assign Username & PW — {cust.get('user_id', '')}")
-        dlg.setMinimumWidth(440)
+        dlg.setMinimumWidth(460)
         form = QFormLayout(dlg)
         u = QLineEdit(str(cust.get("user_id", "")))
         n = QLineEdit(str(cust.get("full_name", "")))
+        fn = QLineEdit(str(cust.get("father_name", "")))
+        mn = QLineEdit(str(cust.get("mother_name", "")))
         ph = QLineEdit(str(cust.get("phone", "")))
         dob = QLineEdit(str(cust.get("dob", "")))
         em = QLineEdit(str(cust.get("email", "")))
@@ -1245,6 +1400,8 @@ class AdminPortalWindow(QDialog):
         pw = QLineEdit(); pw.setEchoMode(QLineEdit.Password); pw.setPlaceholderText("Leave blank to keep current (min 8 chars)")
         form.addRow("User ID:", u)
         form.addRow("Full Name (Constant):", n)
+        form.addRow("Father's Name:", fn)
+        form.addRow("Mother's Name:", mn)
         form.addRow("Mobile (Constant):", ph)
         form.addRow("DOB (Constant):", dob)
         form.addRow("Address (Constant):", addr)
@@ -1259,6 +1416,8 @@ class AdminPortalWindow(QDialog):
             payload = {
                 "user_id": u.text().strip(),
                 "full_name": n.text().strip(),
+                "father_name": fn.text().strip(),
+                "mother_name": mn.text().strip(),
                 "phone": ph.text().strip(),
                 "dob": dob.text().strip(),
                 "email": em.text().strip(),

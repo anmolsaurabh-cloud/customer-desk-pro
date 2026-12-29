@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -28,6 +29,7 @@ try:
     from hotpatch import fetch_and_apply_portal_hotpatch
     from net_client import KeepAliveHttpClient, run_bg
     from ui_icons import svg_icon
+    from ui_theme import load_saved_theme_id, paint_aurora_backdrop, theme_tokens
     from updater import (
         CURRENT_VERSION,
         DEFAULT_GITHUB_REPO,
@@ -40,6 +42,7 @@ except ImportError:  # pragma: no cover
     from app.hotpatch import fetch_and_apply_portal_hotpatch  # type: ignore[no-redef]
     from app.net_client import KeepAliveHttpClient, run_bg  # type: ignore[no-redef]
     from app.ui_icons import svg_icon  # type: ignore[no-redef]
+    from app.ui_theme import load_saved_theme_id, paint_aurora_backdrop, theme_tokens  # type: ignore[no-redef]
     from app.updater import (  # type: ignore[no-redef]
         CURRENT_VERSION,
         DEFAULT_GITHUB_REPO,
@@ -83,7 +86,8 @@ class CloudAndUpdaterDialog(QDialog):
         cloud_form.addRow("Admin Key:", self.admin_key_edit)
 
         self.conn_status = QLabel("Ready")
-        self.conn_status.setStyleSheet("color: #94a3b8;")
+        t = theme_tokens()
+        self.conn_status.setStyleSheet(f"color: {t['muted']};")
         test_btn = QPushButton("Test Connection")
         test_btn.setIcon(svg_icon("cloud", "#38BDF8", 16))
         test_btn.clicked.connect(self._test_portal)
@@ -157,12 +161,18 @@ class CloudAndUpdaterDialog(QDialog):
         scroll.setWidget(host)
         outer.addWidget(scroll)
 
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        paint_aurora_backdrop(self, p, load_saved_theme_id())
+        p.end()
+
     def _handle_close(self) -> None:
         self._cancel_dl = True
         self.accept()
 
     def _test_portal(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")
+        t = theme_tokens()
         if not base:
             self.conn_status.setText("Enter a valid URL.")
             return
@@ -170,13 +180,13 @@ class CloudAndUpdaterDialog(QDialog):
             data = KeepAliveHttpClient(base).request_json("GET", "/api/health", timeout=8.0)
             if data.get("ok"):
                 self.conn_status.setText(f"Online · v{data.get('version', '?')}")
-                self.conn_status.setStyleSheet("color: #34D399; font-weight: bold;")
+                self.conn_status.setStyleSheet("color: #10B981; font-weight: bold;")
             else:
                 self.conn_status.setText("Unexpected response.")
                 self.conn_status.setStyleSheet("color: #F59E0B;")
         except Exception as exc:
             self.conn_status.setText(f"Offline: {exc}")
-            self.conn_status.setStyleSheet("color: #FB7185;")
+            self.conn_status.setStyleSheet(f"color: {t['danger_fg']};")
 
     def _recover_admin(self) -> None:
         base = self.url_edit.text().strip().rstrip("/")

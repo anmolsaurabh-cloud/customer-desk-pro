@@ -372,7 +372,9 @@ class LocalSyncQueue:
         token: str,
         op_tag: str = "sync",
         user_scope: str | None = None,
+        headers: dict[str, str] | None = None,
         timeout: float = 45.0,
+        upload_progress: Any = None,
     ) -> dict[str, Any]:
         """Execute mutation live over HTTPS, or encrypt & queue FIFO if network/cloud is unreachable."""
         with self._flush_lock:
@@ -394,7 +396,9 @@ class LocalSyncQueue:
                     endpoint,
                     payload,
                     token=token,
+                    headers=headers,
                     timeout=timeout,
+                    upload_progress=upload_progress,
                 )
             except Exception as exc:
                 if is_transient_sync_error(exc):

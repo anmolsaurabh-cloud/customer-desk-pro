@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-CURRENT_VERSION = "4.1.0"
+CURRENT_VERSION = "4.2.0"
 DEFAULT_GITHUB_REPO = "anmolsaurabh-cloud/customer-desk-pro"
 
 
@@ -57,7 +57,7 @@ def check_latest_release(
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.1"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "CustomerDeskPro-Updater/4.2"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -93,7 +93,7 @@ def check_latest_release(
         try:
             sreq = urllib.request.Request(
                 str(sum_asset["browser_download_url"]),
-                headers={"User-Agent": "CustomerDeskPro-Updater/4.1"},
+                headers={"User-Agent": "CustomerDeskPro-Updater/4.2"},
             )
             with urllib.request.urlopen(sreq, timeout=10) as sresp:
                 for line in sresp.read().decode("utf-8", errors="ignore").splitlines():
@@ -138,7 +138,7 @@ def download_file_with_progress(
         raise ValueError("Blocked non-HTTPS update download URL.")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "CustomerDeskPro-Updater/4.2"})
     downloaded = 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         total = int(resp.headers.get("Content-Length") or 0)

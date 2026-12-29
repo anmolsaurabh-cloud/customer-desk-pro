@@ -1,8 +1,8 @@
-# Project State: Customer Desk Pro (v4.1.0 Modular Frosted Studio Edition)
+# Project State: Customer Desk Pro (v4.2.0 Cyber Cafe Studio & Live Progress Edition)
 
-Last updated: 2026-12-29 (v4.1.0 Security + Windows Installer Edition)
+Last updated: 2026-12-29 (v4.2.0 Cyber Cafe Compression + Family ID Card + Live Progress Release)
 Workspace: `/home/yuvarudransh/Projects/customer-desk`
-GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`)
+GitHub Repo: `https://github.com/anmolsaurabh-cloud/customer-desk-pro` (`branch: main`, tags: `v4.0.0`, `v4.1.0`, `v4.2.0`)
 Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service ID: `srv-dcogglec6qcc73853k6g`)
 
 ---
@@ -52,14 +52,20 @@ Live Portal (Render): `https://customer-desk-pro.onrender.com` (Render Service I
 
 ---
 
-## 2. Verification Status
+## 2. v4.2.0 Enhancements & Bugfixes
+- **Digital ID Card & Parent Details (`father_name`, `mother_name`)**: Added AES-256-GCM encrypted `father_name_enc`, `mother_name_enc`, and `profile_order_json` across SQLite/PostgreSQL (`portal/database.py`, `portal/server.py`); displayed Father's Name & Mother's Name on Digital CR80 ID cards & printable QR passes across Desktop (`ui_3d_card.py`, `qr_wifi_engine.py`), Web (`card3d.js` + PNG download), and Android (`UiKit.Cr80IdCardView`) with graceful `custom_fields` fallback.
+- **Profile Field Display Arrangement (`▲` / `▼`)**: Users can reorder core profile fields & custom fields up/down in Edit Profile across Desktop (`ui_customer_window.py`), Web (`index.html`/`app.js`), and Android (`CustomerVaultPresenter.kt`), synced via `/api/me/profile` (`profile_order`).
+- **Exact Cyber Cafe Target-KB Studio Compression (`<= target_kb`)**: Upgraded `portal/doc_processor.py` & `app/doc_engine.py` with `ImageFile.MAXBLOCK` expansion, binary quality search + Lanczos progressive downscaling for JPG/PNG, and compact `/DCTDecode` stream encoding for single & multi-page PDF (`compress_multipage_pdf_document`). Fixed Web Studio payload keys (`format`, filter tone params, `save_mode`, output KB feedback).
+- **Circular `%` Upload/Download Progress Rings**: Added live radial donut progress rings across Desktop (`CircularProgressBadge` + chunked `KeepAliveHttpClient`), Web (SVG `.ring-svg` + `XMLHttpRequest` upload + `ReadableStream` download), and Android (`CircularProgressRingView` + streaming `PortalApiClient`).
+
+## 3. Verification Status
 - `python3 -m py_compile` across `portal/*.py`, `app/*.py`, `tests/*.py`: PASS.
-- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 23/23 PASS (including `test_05_v41_perspective_replace_notes_todos_and_unified_recover` & `test_https_enforced_and_encrypted_offline_sync_queue`).
-- Static Kotlin audit across all 9 `.kt` files (`ANDROID_STATIC_AUDIT_CLEAN`): 0 missing drawables/fonts/symbols, 0 gray `MaterialAlertDialogBuilder` calls, balanced braces.
-- `v4.0.0` & `v4.1.0` GitHub Actions verified green across Linux, Windows (`CustomerDeskPro-Windows-Setup.exe` & `CustomerDeskPro-Portable-Windows-x64.zip`), and persistently signed Android APK (`CustomerDeskPro.apk`).
+- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v`: 25/25 PASS (including `test_07_v42_target_kb_compression_and_profile_order`).
+- Static JS (`node --check`) & Kotlin brace/paren audit across all 9 `.kt` files: PASS.
+- Linux tarball `dist/CustomerDeskPro-Linux-x64.tar.gz` + GitHub Actions release `v4.2.0` across Linux, Windows (`Setup.exe` & portable `.zip`), and Android (`CustomerDeskPro.apk`).
 
 ---
 
-## 3. Live Deployment Notes
+## 4. Live Deployment Notes
 1. **Live Render Deployment Verified (`dep-dcpaujnb9u1s73am3ev0`)**: `https://customer-desk-pro.onrender.com/api/auth/config` reports `version: "4.1.0"` and `public_register_enabled: true`.
 2. **Optional Hot-Patch Signing Helper**: Use `~/.local/share/customer-desk/signing/hotpatch_ed25519.key` to sign modular zip patches served via `PORTAL_PATCH_MANIFEST` for zero-reinstall desktop module updates.

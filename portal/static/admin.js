@@ -430,9 +430,10 @@
     }
   });
 
-  $("cust-docs-close").addEventListener("click", () => {
+  $("cust-docs-close").addEventListener("click", async () => {
     $("cust-panel-frame").src = "";
     $("cust-docs-modal").classList.add("hidden");
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
   });
   $("unlock-close").addEventListener("click", () => $("unlock-modal").classList.add("hidden"));
   $("unlock-form").addEventListener("submit", async (e) => {

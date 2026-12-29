@@ -50,29 +50,31 @@ try:
     from . import vault_ops_engine
     from .db import Database
     from .ui_theme import (
-        STUDIO_QSS,
         AnimatedButton,
         animate_window_entrance,
+        apply_app_theme,
         apply_glow_shadow,
+        load_saved_theme_id,
     )
     from .ui_widgets import PaymentDialog
 except ImportError:  # pragma: no cover - direct script execution fallback
     import vault_ops_engine  # type: ignore
     from db import Database  # type: ignore
     from ui_theme import (  # type: ignore
-        STUDIO_QSS,
         AnimatedButton,
         animate_window_entrance,
+        apply_app_theme,
         apply_glow_shadow,
+        load_saved_theme_id,
     )
     from ui_widgets import PaymentDialog  # type: ignore
 
 
 def _ensure_studio_theme() -> None:
-    """Apply STUDIO_QSS if the QApplication does not already have a theme stylesheet."""
+    """Apply the saved theme if the QApplication does not already have a theme stylesheet."""
     app = QApplication.instance()
     if app is not None and not app.styleSheet():
-        app.setStyleSheet(STUDIO_QSS)
+        apply_app_theme(load_saved_theme_id(), persist=False)
 
 
 def _make_kpi_tile(title: str, value: str, sub: str, accent: str) -> tuple[QFrame, QLabel, QLabel]:

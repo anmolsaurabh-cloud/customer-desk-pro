@@ -678,11 +678,13 @@ class AdminSupportPresenter(
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val (uTil, uEd) = UiKit.inputBox(context, p, "Customer User ID")
         val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name")
+        val (fnTil, fnEd) = UiKit.inputBox(context, p, "Father's Name")
+        val (mnTil, mnEd) = UiKit.inputBox(context, p, "Mother's Name")
         val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number")
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email")
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address")
         val (pwTil, pwEd) = UiKit.inputBox(context, p, "Password (min 8 chars, mixed types)", password = true)
-        listOf(uTil, nTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
+        listOf(uTil, nTil, fnTil, mnTil, phTil, emTil, adTil, pwTil).forEach { col.addView(it) }
 
         UiKit.frostedDialog(
             ctx = context,
@@ -696,12 +698,14 @@ class AdminSupportPresenter(
                         try {
                             withContext(Dispatchers.IO) {
                                 api.adminCreateCustomer(
-                                    uEd.text?.toString().orEmpty(),
-                                    nEd.text?.toString().orEmpty(),
-                                    phEd.text?.toString().orEmpty(),
-                                    emEd.text?.toString().orEmpty(),
-                                    adEd.text?.toString().orEmpty(),
-                                    pwEd.text?.toString().orEmpty(),
+                                    userId = uEd.text?.toString().orEmpty(),
+                                    fullName = nEd.text?.toString().orEmpty(),
+                                    phone = phEd.text?.toString().orEmpty(),
+                                    email = emEd.text?.toString().orEmpty(),
+                                    address = adEd.text?.toString().orEmpty(),
+                                    password = pwEd.text?.toString().orEmpty(),
+                                    fatherName = fnEd.text?.toString().orEmpty(),
+                                    motherName = mnEd.text?.toString().orEmpty(),
                                 )
                             }
                             toast("Customer created")
@@ -720,6 +724,8 @@ class AdminSupportPresenter(
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val (uTil, uEd) = UiKit.inputBox(context, p, "User ID", cust.optString("user_id"))
         val (nTil, nEd) = UiKit.inputBox(context, p, "Full Name", cust.optString("full_name"))
+        val (fnTil, fnEd) = UiKit.inputBox(context, p, "Father's Name", cust.optString("father_name"))
+        val (mnTil, mnEd) = UiKit.inputBox(context, p, "Mother's Name", cust.optString("mother_name"))
         val (phTil, phEd) = UiKit.inputBox(context, p, "Mobile Number", cust.optString("phone"))
         val (emTil, emEd) = UiKit.inputBox(context, p, "Email", cust.optString("email"))
         val (dobTil, dobEd) = UiKit.inputBox(context, p, "Date of Birth (YYYY-MM-DD)", cust.optString("dob"))
@@ -727,7 +733,7 @@ class AdminSupportPresenter(
         val (bgTil, bgEd) = UiKit.inputBox(context, p, "Blood Group", cust.optString("blood_group"))
         val (adTil, adEd) = UiKit.inputBox(context, p, "Address", cust.optString("address"))
         val (pwTil, pwEd) = UiKit.inputBox(context, p, "New Password (optional, min 8 chars)", password = true)
-        listOf(uTil, nTil, phTil, emTil, dobTil, bgTil, adTil, pwTil).forEach { col.addView(it) }
+        listOf(uTil, nTil, fnTil, mnTil, phTil, emTil, dobTil, bgTil, adTil, pwTil).forEach { col.addView(it) }
 
         UiKit.frostedDialog(
             ctx = context,
@@ -741,15 +747,17 @@ class AdminSupportPresenter(
                         try {
                             withContext(Dispatchers.IO) {
                                 api.adminUpdateCustomer(
-                                    cust.getInt("id"),
-                                    uEd.text?.toString().orEmpty(),
-                                    nEd.text?.toString().orEmpty(),
-                                    phEd.text?.toString().orEmpty(),
-                                    emEd.text?.toString().orEmpty(),
-                                    adEd.text?.toString().orEmpty(),
-                                    pwEd.text?.toString().orEmpty(),
-                                    dobEd.text?.toString()?.trim(),
-                                    bgEd.text?.toString()?.trim(),
+                                    customerId = cust.getInt("id"),
+                                    userId = uEd.text?.toString().orEmpty(),
+                                    fullName = nEd.text?.toString().orEmpty(),
+                                    phone = phEd.text?.toString().orEmpty(),
+                                    email = emEd.text?.toString().orEmpty(),
+                                    address = adEd.text?.toString().orEmpty(),
+                                    newPassword = pwEd.text?.toString().orEmpty(),
+                                    dob = dobEd.text?.toString()?.trim(),
+                                    bloodGroup = bgEd.text?.toString()?.trim(),
+                                    fatherName = fnEd.text?.toString()?.trim(),
+                                    motherName = mnEd.text?.toString()?.trim(),
                                 )
                             }
                             toast("Customer updated")

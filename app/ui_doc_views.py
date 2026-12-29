@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, Qt, Signal
+from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -18,8 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui_icons import svg_icon, svg_pixmap
-from ui_theme import FlowLayout, GlowCard
+try:
+    from ui_icons import svg_icon, svg_pixmap
+    from ui_theme import FlowLayout, GlowCard, hex_rgba, theme_tokens
+except ImportError:  # pragma: no cover
+    from app.ui_icons import svg_icon, svg_pixmap  # type: ignore[no-redef]
+    from app.ui_theme import FlowLayout, GlowCard, hex_rgba, theme_tokens  # type: ignore[no-redef]
 
 
 class _DocCardTile(GlowCard):
@@ -38,7 +44,9 @@ class _DocCardTile(GlowCard):
     ) -> None:
         super().__init__(parent)
         self.doc = doc
+        self._mode = mode
         self._on_menu_action = on_menu_action
+        t = theme_tokens()
         uid = str(doc.get("doc_uid") or "")
         ext = str(doc.get("ext") or "").upper()
         title = str(doc.get("title") or uid)
@@ -48,7 +56,9 @@ class _DocCardTile(GlowCard):
         ver = int(doc.get("version_num") or 1)
 
         if selected:
-            self.setStyleSheet("QFrame[glass='true'] { border: 1.5px solid #38BDF8; background: rgba(56, 189, 248, 0.16); }")
+            self.setStyleSheet(
+                f"QFrame[glass='true'] {{ border: 1.5px solid {t['accent']}; background: {hex_rgba(t['accent'], 0.16)}; }}"
+            )
 
         self.setCursor(Qt.PointingHandCursor)
 
@@ -59,7 +69,7 @@ class _DocCardTile(GlowCard):
         self.chk.toggled.connect(lambda on: self.selectToggled.emit(uid, on))
 
         more_btn = QPushButton()
-        more_btn.setIcon(svg_icon("more_vert", "#94A3B8", 16))
+        more_btn.setIcon(svg_icon("more_vert", t["muted"], 16))
         more_btn.setFixedSize(30, 30)
         more_btn.setToolTip("Document actions")
         more_btn.clicked.connect(lambda _c=False: self._show_menu(more_btn))
@@ -71,13 +81,18 @@ class _DocCardTile(GlowCard):
         meta_parts = [ext.lstrip(".") or "DOC", f"{kb} KB", f"v{ver}", cat]
         if sub:
             meta_parts.append(sub)
+        if doc.get("pending_sync") or str(uid).startswith("LOCAL-"):
+            meta_parts.append("Pending Sync")
         m_lbl = QLabel(" · ".join(meta_parts))
-        m_lbl.setStyleSheet("font-size:11px;color:#94A3B8;border:none;background:transparent;")
+        m_lbl.setStyleSheet(f"font-size:11px;color:{t['muted']};border:none;background:transparent;")
 
         art = QLabel()
         art.setAlignment(Qt.AlignCenter)
-        art.setPixmap(svg_pixmap(icon_name, "#38BDF8", 34 if mode == "grid" else 26))
-        art.setStyleSheet("border:none;background:rgba(56,189,248,0.10);border-radius:12px;padding:10px;")
+        art.setPixmap(svg_pixmap(icon_name, t["accent"], 34 if mode == "grid" else 26))
+        art.setStyleSheet(
+            f"border:none;background:{hex_rgba(t['accent'], 0.10)};border-radius:12px;padding:6px;"
+        )
+        self.art = art
 
         if mode == "grid":
             lay = QVBoxLayout(self)
@@ -116,15 +131,29 @@ class _DocCardTile(GlowCard):
             lay.addWidget(m_lbl, 2)
             lay.addWidget(more_btn)
 
-    def _show_menu(self, anchor: QWidget) -> None:
+    def set_thumbnail(self, pm: QPixmap) -> None:
+        if pm.isNull():
+            return
+        if self._mode == "grid":
+            tw, th = 168, 76
+        elif self._mode == "tile":
+            tw, th = 48, 48
+        else:
+            tw, th = 30, 30
+        scaled = pm.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.art.setPixmap(scaled)
+
+    def _show_menu(self, anchor: QWidget, global_pos=None) -> None:
+        t = theme_tokens()
         menu = QMenu(self)
-        act_view = menu.addAction(svg_icon("eye", "#38BDF8", 15), "View")
-        act_studio = menu.addAction(svg_icon("sliders", "#818CF8", 15), "Edit Studio")
-        act_edit = menu.addAction(svg_icon("edit", "#F8FAFC", 15), "Rename / Move")
-        act_dl = menu.addAction(svg_icon("download", "#34D399", 15), "Download")
+        act_view = menu.addAction(svg_icon("eye", t["accent"], 15), "View")
+        act_studio = menu.addAction(svg_icon("sliders", t["accent2"], 15), "Edit Studio")
+        act_edit = menu.addAction(svg_icon("edit", t["text"], 15), "Rename / Move")
+        act_dl = menu.addAction(svg_icon("download", "#10B981", 15), "Download")
         menu.addSeparator()
-        act_del = menu.addAction(svg_icon("trash", "#FB7185", 15), "Delete")
-        chosen = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        act_del = menu.addAction(svg_icon("trash", t["danger_fg"], 15), "Delete")
+        pos = global_pos if global_pos is not None else anchor.mapToGlobal(anchor.rect().bottomLeft())
+        chosen = menu.exec(pos)
         if chosen == act_view:
             self._on_menu_action("view", self.doc)
         elif chosen == act_studio:
@@ -135,6 +164,9 @@ class _DocCardTile(GlowCard):
             self._on_menu_action("download", self.doc)
         elif chosen == act_del:
             self._on_menu_action("delete", self.doc)
+
+    def contextMenuEvent(self, event) -> None:
+        self._show_menu(self, event.globalPos())
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -153,6 +185,7 @@ class VaultDocGallery(QWidget):
     docSelected = Signal(dict)
     docActivated = Signal(dict)
     batchAction = Signal(str, list)  # action, list[dict]
+    _thumbLoaded = Signal(str, int, bytes)
 
     def __init__(self, on_menu_action: Callable[[str, dict[str, Any]], None], parent=None) -> None:
         super().__init__(parent)
@@ -162,6 +195,11 @@ class VaultDocGallery(QWidget):
         self.selected_uids: set[str] = set()
         self.current_doc: dict[str, Any] | None = None
         self._last_cols = 0
+        self._thumb_fetcher: Callable[[dict[str, Any]], bytes | None] | None = None
+        self._thumb_pix: dict[str, QPixmap] = {}
+        self._thumb_inflight: set[str] = set()
+        self._card_map: dict[str, _DocCardTile] = {}
+        self._thumbLoaded.connect(self._on_thumb_loaded)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -218,21 +256,85 @@ class VaultDocGallery(QWidget):
         self.view_mode = mode if mode in ("grid", "tile", "list") else "grid"
         self.set_docs(self.docs)
 
+    def set_thumbnail_fetcher(self, fetcher: Callable[[dict[str, Any]], bytes | None] | None) -> None:
+        self._thumb_fetcher = fetcher
+
+    def invalidate_thumb(self, doc_uid: str) -> None:
+        prefix = f"{doc_uid}:"
+        for k in list(self._thumb_pix.keys()):
+            if k.startswith(prefix):
+                self._thumb_pix.pop(k, None)
+        for k in list(self._thumb_inflight):
+            if k.startswith(prefix):
+                self._thumb_inflight.discard(k)
+
+    def clear_thumbs(self) -> None:
+        self._thumb_pix.clear()
+        self._thumb_inflight.clear()
+
+    def _on_thumb_loaded(self, uid: str, ver: int, raw_bytes: bytes) -> None:
+        tkey = f"{uid}:{ver}"
+        self._thumb_inflight.discard(tkey)
+        if not raw_bytes:
+            return
+        buf = QBuffer()
+        buf.setData(raw_bytes)
+        buf.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(buf)
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if img.isNull():
+            return
+        pm = QPixmap.fromImage(img)
+        if pm.isNull():
+            return
+        self._thumb_pix[tkey] = pm
+        card = self._card_map.get(uid)
+        if card is not None and int(card.doc.get("version_num") or 1) == ver:
+            card.set_thumbnail(pm)
+
+    def _request_thumb_async(self, doc: dict[str, Any]) -> None:
+        if self._thumb_fetcher is None:
+            return
+        uid = str(doc.get("doc_uid") or "")
+        ver = int(doc.get("version_num") or 1)
+        tkey = f"{uid}:{ver}"
+        if not uid or tkey in self._thumb_pix or tkey in self._thumb_inflight:
+            return
+        self._thumb_inflight.add(tkey)
+        fetcher = self._thumb_fetcher
+
+        def _worker() -> None:
+            try:
+                raw = fetcher(doc) or b""
+            except Exception:
+                raw = b""
+            try:
+                self._thumbLoaded.emit(uid, ver, raw)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def set_docs(self, docs: list[dict[str, Any]]) -> None:
         self.docs = list(docs or [])
         valid = {str(d.get("doc_uid") or "") for d in self.docs}
         self.selected_uids.intersection_update(valid)
+        self._card_map.clear()
 
         while self.grid_lay.count():
             it = self.grid_lay.takeAt(0)
             w = it.widget()
             if w:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
+        t = theme_tokens()
         if not self.docs:
             empty = QLabel("No documents found.\nClick Upload to store encrypted documents.")
             empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet("color:#94A3B8;padding:48px;font-size:13px;")
+            empty.setStyleSheet(f"color:{t['muted']};padding:48px;font-size:13px;")
             self.grid_lay.addWidget(empty, 0, 0)
             self._update_batch_bar()
             return
@@ -241,6 +343,7 @@ class VaultDocGallery(QWidget):
         self._last_cols = cols
         for idx, doc in enumerate(self.docs):
             uid = str(doc.get("doc_uid") or "")
+            ver = int(doc.get("version_num") or 1)
             card = _DocCardTile(
                 doc,
                 self.view_mode,
@@ -250,7 +353,13 @@ class VaultDocGallery(QWidget):
             card.clicked.connect(self._on_card_clicked)
             card.doubleClicked.connect(lambda d: self.docActivated.emit(d))
             card.selectToggled.connect(self._on_sel_toggled)
+            self._card_map[uid] = card
             self.grid_lay.addWidget(card, idx // cols, idx % cols)
+            cached_pm = self._thumb_pix.get(f"{uid}:{ver}")
+            if cached_pm is not None:
+                card.set_thumbnail(cached_pm)
+            elif str(doc.get("ext") or "").lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf"):
+                self._request_thumb_async(doc)
 
         self.grid_lay.setRowStretch((len(self.docs) // cols) + 1, 1)
         self._update_batch_bar()
